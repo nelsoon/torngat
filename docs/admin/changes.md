@@ -346,6 +346,9 @@ image](#updating-a-nodes-operating-system) first, and one controller at a time: 
 
 What else changes:
 
+- The program that nodes connect to can no longer write what only the operators' API writes: the platform's identity
+  providers, the administrator keys, join tokens, the TPM and boot settings. So that nothing is left from before, look once
+  after the update at `torngat provider list --platform`: each provider there is one that you or another operator made.
 - It starts, stops and restarts with the controller program: do not enable or start it yourself. What the operators' API logs is in
   `journalctl -u torngat-controller-platform`, no longer in that of `torngat-controller-serve`: change the alerts you have on
   those lines.

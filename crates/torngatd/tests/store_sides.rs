@@ -1,15 +1,15 @@
-//! Which of the controller's three programs makes each store call, and which keys each touches
-//! (#144 step 2, S2-1 and S2-2; docs/ARCHITECTURE.md, "The controller's three programs").
+//! Which of the controller's programs makes each store call, and which keys each touches
+//! (#144 step 2, S2-1 and S2-2; #571; docs/ARCHITECTURE.md, "The controller's three programs").
 //!
-//! Step 2 splits the controller: the store and the keys stay in the controller program; the API,
-//! the control and join endpoints and the node index are the serving program's (`torngatd serve`,
-//! a process of its own since S2-6e); the leader's passes over resources go to the scheduling
-//! program (`torngatd schedule`, a process of its own since S2-8c, over a socket of
-//! their own). The two reach the store only through the controller program, each under a list of
-//! the key prefixes it may read and write, and the keys only through named operations. Since S2-2
-//! the serving code reaches the store through its handle, `torngat_seam::Seam`, whose calls are
-//! checked against the serving program's lists (`torngat_seam::SERVING_READS`,
-//! `SERVING_WRITES`), in the controller program since S2-5.
+//! Step 2 splits the controller: the store and the keys stay in the controller program; the control
+//! and join endpoints and the node index are the serving program's (`torngatd serve`, a process of
+//! its own since S2-6e); the leader's passes over resources go to the scheduling program (`torngatd
+//! schedule`, a process of its own since S2-8c); and the two sides of the API to a program each
+//! (`torngatd tenant` and `torngatd platform`, since #571). The four reach the store only through the
+//! controller program, each over a socket of its own and under a list of the key prefixes it may read
+//! and write, and the keys only through named operations. Their code reaches the store through its
+//! handle, `torngat_seam::Seam`, whose calls are checked in the controller program against its
+//! caller's lists (`torngat_seam::Caller::reads`, `writes`).
 //!
 //! This file is the map for that split, kept true by the code itself:
 //! - every function outside `crates/store` that calls the store, or names a store key, has a side
@@ -17,13 +17,14 @@
 //!   one in a file without a path there, fails `every_store_call_site_has_a_side` (a path is a
 //!   prefix: a new file under a directory's path, or a new function in a file with a path, takes
 //!   that side without failing);
-//! - the key prefixes the serving and the scheduling sides read and write are pinned
-//!   ([`SERVING_READS`] and the three others); a change fails
-//!   `the_key_prefixes_of_each_side_are_pinned`, and so does a store call of either side that
+//! - the key prefixes that the serving program, the API's two and the scheduling program read and
+//!   write are pinned ([`SERVING_READS`] and the five others); a change fails
+//!   `the_key_prefixes_of_each_side_are_pinned`, and so does a store call of one of them that
 //!   touches keys and names none, unless [`KEYLESS`] says where its keys come from;
-//! - a function of the serving side calls no method of the store and names no store, only its
-//!   handle (`the_serving_side_calls_no_store_but_through_the_seam`), and the serving side's keys
-//!   are on the handle's lists (`the_serving_side_s_keys_are_on_the_seam_s_lists`);
+//! - a function of the serving side or of the API calls no method of the store and names no store,
+//!   only its handle (`the_serving_side_calls_no_store_but_through_the_seam`); the serving side's keys
+//!   are its handle's lists, each way (`the_serving_side_s_keys_are_on_the_seam_s_lists`), and the
+//!   API's are on those of its callers (`the_api_s_sides_keys_are_on_their_callers_lists`);
 //! - the serving code hands the store to nothing: the accessor of the operations not built yet,
 //!   `Seam::unbuilt_operation`, went with S2-3c, and a use of it would be listed with the pull
 //!   request that removes it ([`UNBUILT`], empty,
@@ -366,6 +367,13 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "crates/controller/src/service.rs",
         "create_first_node",
         &[Controller],
+    ),
+    // What ends a delete's operation, in its caller's write: the last step of a volume's delete is the
+    // serving program's (`remove_volume`), an instance's and an image's are passes.
+    (
+        "crates/controller/src/ops.rs",
+        "finish",
+        &[Serving, Scheduling],
     ),
     // Storage: the report handlers are the serving program's; two helpers serve both.
     (
@@ -2312,15 +2320,19 @@ fn every_store_call_site_has_a_side() {
     }
 }
 
+/// Functions that make a write and leave it to their caller to send: what they name is written, though
+/// they write nothing themselves: (file, function).
+const MADE_FOR_THE_CALLER: &[(&str, &str)] = &[("crates/controller/src/ops.rs", "finish")];
+
 /// The families a side reads (every key its functions name) and writes (those of its functions
-/// that write).
+/// that write, or make a write for their caller: [`MADE_FOR_THE_CALLER`]).
 fn families(side: Side) -> (Vec<String>, Vec<String>) {
     let mut reads = BTreeSet::new();
     let mut writes = BTreeSet::new();
     for ((f, g), s) in &SCAN.sites {
         if sides_of(f, g).is_some_and(|sides| sides.contains(&side)) {
             reads.extend(s.families.iter().cloned());
-            if s.writes {
+            if s.writes || MADE_FOR_THE_CALLER.contains(&(f.as_str(), g.as_str())) {
                 writes.extend(s.families.iter().cloned());
             }
         }
@@ -2328,8 +2340,8 @@ fn families(side: Side) -> (Vec<String>, Vec<String>) {
     (reads.into_iter().collect(), writes.into_iter().collect())
 }
 
-/// S2-1: the key prefixes the serving and the scheduling programs read and write today, as the
-/// scan finds them (docs/ARCHITECTURE.md, "The controller's three programs", for each list and
+/// S2-1: the key prefixes the serving program, the API's and the scheduling program read and write
+/// today, as the scan finds them (docs/ARCHITECTURE.md, "The controller's three programs", for each list and
 /// how it differs from the lists the seam will enforce). A change of what a side touches fails
 /// here, so that it is seen in review and the seam's lists follow.
 #[test]
@@ -2432,7 +2444,7 @@ const CONDITION_ONLY: &[(&str, &str, &str)] = &[
 /// S2-3c (#144).
 const BUILT_BY: &[(&str, &str)] = &[];
 
-/// S2-2 (spec-144-step2 5.3, test 2's ground): no function of the serving side calls a method of
+/// S2-2 (spec-144-step2 5.3, test 2's ground): no function of the serving side or the API calls a method of
 /// the store itself or names a store (the type, a field or a binding of one): it reaches the
 /// store through its handle, `torngat_seam::Seam`, whose every call is checked against its lists
 /// (since S2-3c there is no accessor for an operation not built yet). Functions shared with another
@@ -4375,12 +4387,13 @@ fn an_iam_key_is_its_part_or_the_whole_keyspace() {
         let site = &sites[&(path.to_string(), function.to_string())];
         assert!(site.writes, "{function}");
         for fam in &site.families {
-            // Of the API alone since #571: the serving program holds nothing of `iam`.
+            // Of the API alone since #571: the serving program holds nothing of `iam`. By the key
+            // itself, as the customers' write of `iam/orgs` leaves the platform's organization out.
             let pinned = [API_READS, API_WRITES].map(|l| l.contains(&fam.as_str()));
             assert_eq!(pinned, listed, "{function}: {fam}");
             let api = [Caller::Tenant, Caller::Platform];
             let held = [Caller::reads, Caller::writes]
-                .map(|list| api.iter().any(|c| list(*c).holds_prefix(fam)));
+                .map(|list| api.iter().any(|c| list(*c).holds_key(fam)));
             assert_eq!(held, listed, "{fam}");
             let seam = [&torngat_seam::SERVING_READS, &torngat_seam::SERVING_WRITES];
             assert_eq!(seam.map(|l| l.holds_prefix(fam)), [false; 2], "{fam}");

@@ -1430,7 +1430,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   its write, and when one fails it answers `ProofMoved`, nothing written, and the request is decided again as
   above. The end of a wait that clears the node's report time writes twice, each time with them: moved in
   between, the time is cleared and there is no mark, and the same request finishes it. Each key must be on
-  the serving program's read list. An answer that writes nothing does not look at the proof: a hold already
+  the caller's read list. An answer that writes nothing does not look at the proof: a hold already
   as asked, a refusal. The four operations that make a member record follow its node's
   roles and address are given these conditions only when the update of the node changed nothing,
   and then the first write alone, which is one of them (`Authorized::operate_in_turn`) or the node's own address
@@ -2365,12 +2365,13 @@ operators' API ([below](#the-operators-program)); the rest of step 2 is being bu
 passes). Since S2-2 the serving code (the control service, the
 node index and its `Sync` streams, and since S2-3a-2 the join endpoint) reaches the store only
 through the serving program's handle, `torngat_seam::Seam` (`crates/seam`), which checks every
-call against the serving program's lists below, and does the three operations of S2-2, the two
-of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
-`Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
-(S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
+call against its caller's lists below, and does the named operations through it: the serving
+program `Volume.DestroyKey` (S2-2), the two of S2-3a-1, the join's five of S2-3a-2, a voter's
+`Server.Certificate` (Q364 c) and `Volume.Key` (S2-3b); the operators' API, since it is a program
+(#571), the two others of S2-2, the six on member records, `AdminKeys.Replace` and `Level.Hold`
+(S2-3c). Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 19 since #558's client secrets (18 is #555's pages, 17 is #571's, 12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
+(`crates/proto/proto/seam.proto`, protocol 24 since the serving program's calls were cut (#571; 19 is #558's client secrets, 18 is #555's pages, 17 is #571's, 12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e
@@ -2672,6 +2673,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   (`Fault::OtherCaller`); its bounds are its caller's (`bounds::Bounds::of`: the scheduling
   caller's are 192 calls in flight on a connection, the scheduler's two windows of 64 and 64 more
   for the round's passes, and 8 watches; the operators' API's 256 calls and 2 full readings;
+  the serving caller's (#571) and
   the customers' API's no backup; the rest as the serving caller's). The fence's pair and
   the lead cross with each barrier and pinned write (`Fence`, a run's 16 bytes and the view's
   number; `Lead`, the token's two parts, `LeadToken::parts`, which is the whole of it); the
@@ -2719,9 +2721,9 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   the signing two, the join's five, `Server.Certificate`, `Volume.Key` and `Backup.Make`; the
   S2-3c eight since S2-5d, `Node.ProveBoot` since S2-6b in a service of its own, `Relay`, and
   `Project.End` since #555 R3-3c (pinned by
-  `the_list_of_operations_is_pinned`). It takes the serving program's word for the rest (Q286 a): a taken-over
-  operators' program can do what the administrator can, and so can a serving program for as long as its lists hold the
-  operators' calls, which it no longer makes (#571).
+  `the_list_of_operations_is_pinned`). It takes its caller's word for the rest (Q286 a): a taken-over
+  operators' program can do what the administrator can. A serving program no longer can since its lists were cut to
+  what it does (#571): what one that is taken over can still do is in docs/SECURITY-NOTES.md, call by call.
 - **The operations of S2-2** (no key involved; owner's decisions Q320 a, Q322 a, Q323 a,
   Q332 a; built, in `crates/seam/src/operations/`): `Volume.DestroyKey` (the last step of a
   volume's deletion: refused unless the uid's key record, when there is one, names the volume
@@ -2732,10 +2734,11 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   removed, one with no identity, and a record the API does not make) and `Node.Remove` (the last step of a node's removal:
   refused for the controller's own node, a node not decommissioned and a node anything is still
   on, checked again on its own reads; then the identity, the boot record, the record and the
-  removal record of `compute` go in one write). Limit (Q330 a): the serving program writes the
-  records these checks read (a volume's phase, a node's phase, what is on a node), so a
-  taken-over serving program can have a volume's key destroyed or a node removed by writing
-  them first; what it cannot do is write a key record or an identity itself.
+  removal record of `compute` go in one write). Limit (Q330 a): the program that asks writes
+  records these checks read, so one that is taken over can write them first: the serving program a
+  volume's phase, and so have a volume's key destroyed; the operators' program a node's phase, and
+  so have a node removed (#571: `Node.Remove` and `Node.RenewalToken` are that program's alone).
+  What neither can do is write a key record or an identity itself.
 - **The end of a project** (#555 R3-3c; built, `crates/seam/src/operations/project.rs`):
   `Project.End` takes a project, its uid and the revision its state key got when it was marked
   `deleting`, and on its own reads checks the state key, that no suspension is on the project, that no
@@ -2834,7 +2837,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   must still renew. Limit (S2-N7): the operation checks the CSR and nothing else and has no
   bound, so a taken-over program can have its own names signed for a key of its own, as
   often as it asks: the operators' program `platform.torngat`, the customers' `api.torngat`, the serving program
-  `controller.torngat` and, until its lists are cut, `platform.torngat`, whose key it no longer holds. The member's form (a member without the CA,
+  `controller.torngat`. The member's form (a member without the CA,
   which asks the leader on its peer connection) is on the seam since S2-6b
   (`torngat_seam::FromLeader`), and its operators' program uses it since #571.
 - **The operation that uses the platform key** (S2-3b, owner's decisions Q363 a, Q365 c,
@@ -2958,7 +2961,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
 
 **The lists, today and planned.** `every_store_call_site_has_a_side` gives every function
 outside `crates/store` that calls the store or names a store key a side: the controller
-program, one of its named operations, the serving program or the scheduling program. Sides are
+program, one of its named operations, the serving program, the API's two programs or the scheduling program. Sides are
 given by path prefix, then by function. What fails until it is given a side: such a function in
 a new file that no path prefix covers, or a new function in a file without a path entry (those
 listed function by function). A path prefix covers a whole directory for the API
@@ -2967,8 +2970,8 @@ begin `node_index` or `sync_` in the controller: a new file there, like a new fu
 with a path entry, takes that side without failing. The daemon (`crates/torngatd/src/`) and the
 other controller modules have one entry per file, so a new file there fails (`serve.rs` is the serving program's;
 `schedule.rs`, S2-8c, makes no store call and is listed for the scans of names). `the_key_prefixes_of_each_side_are_pinned` pins
-the key prefixes the serving and the scheduling sides read and write today, so a new key on
-either side fails whichever file it is in. It also fails on a store call of either side that
+the key prefixes that the serving side, the API and the scheduling side read and write today, so a new key on
+one of them fails whichever file it is in. It also fails on a store call of one of them that
 touches keys and names none (a key from a parameter, a dump, a `read_prefixes` of a prefix
 given), unless the call is listed with where its keys come from (`KEYLESS`). Both are scans of
 the source, not of types; the file says what they miss. They are a review aid, not a boundary.
@@ -2978,16 +2981,18 @@ through it (`the_scheduling_side_calls_no_store_but_through_the_seam`), that its
 lists, and that the two rounds have one side each (`each_round_has_one_side`).
 
 Since S2-2 the serving side's boundary is the handle: `Seam` checks each call against
-`torngat_seam::SERVING_READS`, `SERVING_WRITES` and `SERVING_LOCAL_GETS` when it is made, and
+its caller's lists (`torngat_seam::SERVING_READS` and `SERVING_WRITES`; since #571 `TENANT_READS`,
+`TENANT_WRITES`, `PLATFORM_READS` and `PLATFORM_WRITES` for the API) when it is made, and
 refuses one off them (`StoreError::Refused`) before the store sees it: a key or a prefix to read
 that the read list does not hold, a read of a prefix wider than a listed one (`platform/raft`,
 `platform/`), a write off the write list, and a transaction with any condition off the read list
 or any write off the write list (nothing of it written). `LocalGet` reads the administrator keys
-only. Three more scans of `store_sides.rs` hold the source to it:
+only, for the API's two programs only (`API_LOCAL_GETS`). Three more scans of `store_sides.rs` hold the source to it:
 `the_serving_side_calls_no_store_but_through_the_seam` (a serving function names no `Store` and
 calls the store only through the handle),
 `the_serving_side_s_keys_are_on_the_seam_s_lists` (each key a serving function reads is on the
-handle's read list, and each it writes on its write list), and
+handle's read list, and each it writes on its write list; and since the API is no part of it, #571, each
+place of the lists is one that the code touches), and
 `each_unbuilt_operation_is_listed_with_the_pr_that_builds_it` (each use of the accessor the
 operations not built yet had, with the pull request that removes it: none since S2-3c, which
 removed the accessor), and `the_serving_program_names_no_key_and_no_store_file` (since S2-3c:
@@ -2998,30 +3003,39 @@ streams read Raft's view through `Seam::view` (this replica's id, the leader it 
 it votes, its group and progress, a wait for an applied index, and the changes). The lists of
 the planned seam are the step 2 spec's; the scan shows where the code differs from them:
 
-| Prefix | Serving, planned | Serving, today | Scheduling, planned | Scheduling, today |
-|---|---|---|---|---|
-| `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
-| `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
-| `tenancy/` | read, write | read, write (#555) | no | no |
-| `holds/orgs/` (the operator's suspensions, #552) | read, write | read, write | read | read |
-| `holds/ended/`, `platform/holdnotes/` (suspensions resumed, the operator's notes) | read, write | read, write | no | no |
-| `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
-| `iam/emergency/orgs/` (the codes of super admin accounts, #557; the customers' API reads it and never writes it) | read, write | read; write by the operators' API alone | no | no |
-| `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); write of its `providers`, `providerchange` and `state`, for the platform's identity providers (#557) | no | no |
-| `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
-| `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |
-| `platform/hostnetworks/` | read, write | read, write | read | no |
-| `platform/noderegistrations/`, `platform/jointokens/`, `platform/synchistory` | read, write | read, write | no | no |
-| `platform/settings/` but `adminkeys`, `level`, `tpmroots` and `admintoken` | read, write | read, write | no | no |
-| `platform/settings/tpmroots` (the TPM vendor roots a join checks EK chains against), `platform/settings/admintoken` (a former version's admin token) | no | no (the roots are read by the join operation; the token is only deleted by `set-admin-key` and left out by `restore`) | no | no |
-| `platform/settings/adminkeys`, `platform/settings/level` | read | read (written by operations) | no | no |
-| `platform/nodeidentities/` | read | read (written by `Node.RenewalToken`, `Node.Remove` and the join; named in the conditions of a join token bound to a name and of a registration) | no | no |
-| `platform/bootchecks/` | not in the spec's lists | read (deleted by `Node.Remove`) | no | no |
-| `platform/raft/` members, the id counter, the first controller, cleared marks | read | read, those four prefixes only (`torngat_members::read_view`, Q324 a; written by operations) | no | no |
-| `platform/raft/recovery` (the recovery record) | read | no (the controller program reads it; Q324 a) | no | no |
-| `platform/raft/peerkeys/` | no | read, for two things only: the node index tells a joining member the leader's pin (a digest of its public peer key, not a secret), and `Register` reads a member's own pin to choose its removal step (`takes_a_removal_step`) | no | no |
-| `keys/volumes/` | no | no (a volume's deletion ends with `Volume.DestroyKey`) | no | no (since S2-4b a volume's placement asks the controller program whether its key was destroyed) |
-| `keys/` otherwise | no | no | no | no |
+| Prefix | Serving, planned (with the API) | Serving, today | The API's two programs, today (#571) | Scheduling, planned | Scheduling, today |
+|---|---|---|---|---|---|
+| `compute/`, `storage/`, `images/` | read, write | read, write | read, write | read, write | read, write |
+| `network/` | read, write | read, its `orgs/` and `allocations/` | read, write | read, write | read, write |
+| `ops/` | read, write | read and write, its `operations/` alone | read, write | read, write | read, write |
+| `platform/nodes/`, `platform/storagepools/` | read, write | read, write | read, write | read, write | read, write |
+| `platform/roleremovals/` | read, write | read | read, write | read, write | read, write |
+| `tenancy/` | read, write | no | read, write (#555) | no | no |
+| `holds/orgs/` (the operator's suspensions, #552) | read, write | read | read, write | read | read |
+| `holds/ended/`, `platform/holdnotes/` (suspensions resumed, the operator's notes) | read, write | no | read, write | no | no |
+| `quotas/` (#145) | not in the spec's lists | no | read, write | no | no |
+| `iam/orgs/`, `iam/gone/orgs/` | read, write | no | read, write (#557) | no | no |
+| `iam/emergency/orgs/` (the codes of super admin accounts, #557; the customers' API reads it and never writes it) | read, write | no | read; write by the operators' API alone | no | no |
+| `iam/platform/`, `iam/gone/platform/` | read, write | no | read, for the gate's decisions (#556); write of its `providers`, `providerchange` and `state`, for the platform's identity providers (#557) | no | no |
+| `platform/providernetworks/` | read, write | read | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
+| `platform/volumetypes/` | read, write | read | read, write | read | read (the scan also counts it written) |
+| `platform/hostnetworks/` | read, write | read | read, write | read | no |
+| `platform/noderegistrations/`, `platform/jointokens/` | read, write | no | read, write | no | no |
+| `platform/synchistory` | read, write | read, write | no | no | no |
+| `platform/settings/` but `adminkeys`, `level`, `tpmroots` and `admintoken` | read, write | read `images`, `nodestreams` and `nodewrites` | read, write | no | no |
+| `platform/settings/tpmroots` (the TPM vendor roots a join checks EK chains against), `platform/settings/admintoken` (a former version's admin token) | no | no (the roots are read by the join operation; the token is only deleted by `set-admin-key` and left out by `restore`) | no | no | no |
+| `platform/settings/adminkeys`, `platform/settings/level` | read | no | read (written by operations) | no | no |
+| `platform/nodeidentities/` | read | read | read (written by `Node.RenewalToken`, `Node.Remove` and the join; named in the conditions of a join token bound to a name and of a registration) | no | no |
+| `platform/bootchecks/` | not in the spec's lists | no | read (deleted by `Node.Remove`) | no | no |
+| `platform/raft/` members, the id counter, the first controller, cleared marks | read | read, those four prefixes only (`torngat_members::read_view`, Q324 a; written by operations) | read, the same | no | no |
+| `platform/raft/recovery` (the recovery record) | read | no (the controller program reads it; Q324 a) | no | no | no |
+| `platform/raft/peerkeys/` | no | read, for two things only: the node index tells a joining member the leader's pin (a digest of its public peer key, not a secret), and `Register` reads a member's own pin to choose its removal step (`takes_a_removal_step`) | no | no | no |
+| `keys/volumes/` | no | no (a volume's deletion ends with `Volume.DestroyKey`) | no | no | no (since S2-4b a volume's placement asks the controller program whether its key was destroyed) |
+| `keys/` otherwise | no | no | no | no | no |
+
+The API's column is both programs' together: each has a part of it, pinned whole by
+`the_callers_lists_known_answer` (`crates/seam/tests/callers.rs`), as the serving program's is by
+`the_serving_caller_s_lists_known_answer`.
 
 The differences the scan found were settled by the pull requests that moved the calls, by an
 operation or a change of the list; none is left since S2-4b. S2-2 settled the serving program's: its writes of identities, boot
