@@ -794,7 +794,7 @@ mod tests {
             text.lines().filter(|l| l.contains(what)).count()
         };
         let wrong = || said("no consoles for the customers' program");
-        let again = || said("the consoles' socket is served again");
+        let again = || said("the consoles' socket of the customers' program is served again");
 
         let retry = Duration::from_secs(30);
         let (stop, stopped) = Stop::new();
@@ -816,8 +816,9 @@ mod tests {
         };
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join(CONSOLES), "in its way").unwrap();
-        let bound = bind_consoles(Some(&dir));
-        let kept = keep_consoles(Some(&dir), bound, retry, stopped, serve);
+        let side = Side::Customers;
+        let bound = bind_consoles(Some(&dir), side);
+        let kept = keep_consoles(Some(&dir), side, bound, retry, stopped, serve);
         let seen = async {
             tokio::time::sleep(retry * 9 / 2).await;
             assert_eq!((times.get(), wrong(), again()), (0, 1, 0), "in its way");

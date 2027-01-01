@@ -20,7 +20,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use torngat_api::{Name, Scope};
 pub use torngat_seam::channel::consoles::Session;
-use torngat_seam::channel::consoles::{Client, InstancePath, Refused};
+use torngat_seam::channel::consoles::{Client, InstancePath, MAX_OUTPUTS, MAX_SESSIONS, Refused};
 use uuid::Uuid;
 
 use crate::answer::{Stream, Upgrade};

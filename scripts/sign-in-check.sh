@@ -99,8 +99,9 @@ trusted+=,$(openssl s_client -connect "$providers" -servername idp.test </dev/nu
 
 keep agent run --controller-external --control "$at:$control" --data "$data"
 keep controller controller --control "$at:$control" --data "$data-controller" --socket "$tmp/a.run/agent.sock" --seam-dir "$seam"
-keep serve serve --control "$at:$control" --join "$at:$join" --platform-api "$at:$operators" \
-  --platform-api-tls "$at:$operators_tls" --data "$data-controller-serve" --seam-dir "$seam"
+keep serve serve --control "$at:$control" --join "$at:$join" --data "$data-controller-serve" --seam-dir "$seam"
+keep platform platform --platform-api "$at:$operators" --platform-api-tls "$at:$operators_tls" \
+  --data "$data-controller-platform" --seam-dir "$seam"
 keep schedule schedule --seam-dir "$seam"
 keep tenant tenant --api-tls "$at:$api" --api-browsers "$at:$browsers" --sites "$sites" \
   --seam-dir "$seam" --data "$data-controller-tenant" --providers-at "$providers"

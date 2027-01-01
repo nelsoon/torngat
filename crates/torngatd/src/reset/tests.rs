@@ -2164,15 +2164,15 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     let (standby, c, mut operators) = standby_with_api(&leader, cluster, d, at, |_| {}).await;
     // Its serving program has the operators' pair and, of one that was a controller, the customers'
     // and the uploads, from before #571.
-    let kept = d.join("serve");
+    let before = d.join("serve");
     let old: Vec<_> = [
         torngat_pki::ServerRole::Api,
         torngat_pki::ServerRole::Platform,
     ]
     .into_iter()
     .flat_map(|role| <[&str; 2]>::from(crate::certs::files(role)))
-    .map(|f| kept.join("tls").join(f))
-    .chain([kept.join("uploads").join("image").join("part")])
+    .map(|f| before.join("tls").join(f))
+    .chain([before.join("uploads").join("image").join("part")])
     .collect();
     for f in &old {
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -2180,7 +2180,7 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     }
     let (control, join) = (address(ip(1)), address(ip(1)));
     let mut serving = tokio::spawn(crate::serve::start(crate::serve::Args {
-        data: kept.clone(),
+        data: before.clone(),
         control,
         join,
         with_parent: false,
@@ -2234,7 +2234,7 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
         old.iter().all(|f| !f.exists()),
         "what served the API before"
     );
-    assert!(!kept.join("uploads").exists());
+    assert!(!before.join("uploads").exists());
     for closed in [control, join] {
         assert!(tokio::net::TcpStream::connect(closed).await.is_err());
     }
