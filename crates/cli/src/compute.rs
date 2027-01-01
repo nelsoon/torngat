@@ -89,7 +89,7 @@ pub(crate) enum ImageCmd {
     /// Import an image from an https URL
     #[command(alias = "create")]
     Import(ImageImport),
-    /// Create an image from a local file: its SHA-256 is taken before it is sent and checked by the
+    /// Create an image from a local file: its checksum is taken before it is sent and checked by the
     /// API after. Run again, it takes up an upload that ended early
     Upload(crate::upload::ImageUpload),
 }
@@ -116,13 +116,16 @@ pub(crate) struct ImageImport {
     pub(crate) wait: WaitArgs,
 }
 
+/// What `--sha256` or `--sha512` gives; the command line takes one of them.
+pub(crate) fn checksum(sha256: Option<&String>, sha512: Option<&String>) -> Option<Checksum> {
+    let sha256 = sha256.cloned().map(Checksum::Sha256);
+    sha256.or_else(|| sha512.cloned().map(Checksum::Sha512))
+}
+
 /// The body of an image import, checked as the API checks it.
 pub(crate) fn image_body(a: &ImageImport) -> Result<Value, String> {
-    let checksum = match (&a.sha256, &a.sha512) {
-        (Some(h), None) => Checksum::Sha256(h.clone()),
-        (None, Some(h)) => Checksum::Sha512(h.clone()),
-        _ => return Err("give --sha256 or --sha512".into()),
-    };
+    let checksum = checksum(a.sha256.as_ref(), a.sha512.as_ref());
+    let checksum = checksum.ok_or("give --sha256 or --sha512")?;
     let spec = ImageSpec {
         source: ImageSource {
             url: Some(a.url.clone()),

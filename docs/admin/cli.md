@@ -947,7 +947,7 @@ torngat operation wait ID --project acme/web --timeout 30m
   than 30 days ago, or its project was deleted.
 
 **`--wait`** makes the command that begins an operation wait for it: `instance create`, `instance delete`, `volume delete`,
-`image import` and `image delete`, also of the platform's images.
+`image import`, `image upload` and `image delete`, also of the platform's images.
 
 ```sh
 torngat instance delete vm-1 --project acme/web --wait --timeout 30m
@@ -1040,20 +1040,34 @@ torngat --project acme/web image delete mine
 - `upload NAME FILE --type TYPE` makes an image from a local file (qcow2 or raw), with `--description` if you like:
   `torngat --project acme/web image upload mine ./debian.qcow2 --type fast`, or `torngat image --platform upload
   debian-13 ./debian.qcow2 --type fast`.
-  - It reads the file once to take its SHA-256, which the image is created with. With `--checksum` (the publisher's
-    SHA-256, 64 hex digits) it compares first, and sends nothing when they differ.
+  - It reads the file once to take its checksum, which the image is created with. With `--sha256` or `--sha512` (the
+    publisher's, lowercase hex, as `import` takes them) it compares first, and sends nothing when they differ. The image
+    is created with the one you give, else with the SHA-256.
   - It refuses a folder, a device, an empty file and a file larger than an upload can be (625 GiB; with `--platform`,
     also the operator's image size limit if you may read it) before it creates anything. A project's limit is
-    checked by the API when the upload is finished.
+    checked by the API only when the upload is finished: an image over it is refused then, after all of it was sent, and
+    is yours to delete.
   - It sends the file in parts of 16 MiB (larger ones for a file over 156 GiB), one at a time, and shows progress
-    when standard error is a terminal. A part that fails because the API is busy or was not reached is sent again.
-  - After the upload it says `the API's check matched` and shows the SHA-256, on standard error. Then it prints the
+    when standard error is a terminal.
+  - A part, or the finish, that fails or does not reach the API is sent again for up to 2 minutes. While the API is busy, a
+    part is sent again for up to 5 minutes and the finish for up to an hour, as it may wait for other images that are being
+    finished. It waits as long as the API says between two tries. A try that began is not cut by this: the API has 15
+    minutes to answer a part, and an hour for the finish, which reads the whole image.
+  - If parts are missing at the finish (the service moved to another machine meanwhile), it sends them again, up to twice.
+  - After the upload it says `the API's check matched` and shows the checksum, on standard error. Then it prints the
     operation, as `import` does, or waits with `--wait` and `--timeout`, with the same exit codes.
-  - If the file changes while it is sent, the command says so, deletes the image and exits with 1.
-  - A run that was cut, or failed, is taken up by running the same command again: parts the API already has are not
-    sent again. The message of a failure says what is left and gives the command that removes the image. An upload in
-    which nothing changed for a day is removed by the service.
+  - If the file changes while it is sent, the command says so and exits with 1. No image comes of it: delete what is
+    there with the command shown. The client never deletes an image by itself.
+  - A run that was cut, or failed, is taken up by running the same command again, with the same file, `--type` and
+    `--description`. Parts the API already has, by number and size, are not sent again; what is in them is checked only
+    at the finish. The message of a failure says what is left. An upload in which nothing changed for a day is removed
+    by the service, and the next run sends all of it.
+  - Run again for an image that was uploaded already, it says so and exits with 0. It prints the operation, or the image
+    itself once that is `ready`. For one that `failed` it says why.
   - If the API's check does not match, delete the image with the command shown and upload the file again.
+  - Do not delete the image and make another of its name while an upload of it runs: parts are sent by the image's name, so
+    some can reach the new one. The command notices it before it says that anything matched, and the new image's own
+    checksum refuses what is not its file.
 
 See the [user guide](../user/README.md#images) for the upload's API.
 

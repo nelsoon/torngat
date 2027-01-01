@@ -18,9 +18,11 @@
 //! before any handler; not one that names a reason and no time, a bound of the organization's: that
 //! is the answer), or `503` to a `GET` or `HEAD` (a read changes nothing). Any other answer, a
 //! `503` to a write included (its outcome may be unknown), is the answer; so is a write sent whose
-//! answer is lost, with a note that it may have been made. After a round of every address in which
-//! nothing was done and one said `Retry-After`, it waits that long (at most [`MAX_RETRY_WAIT`]) and
-//! makes one more round. A controller that does not lead sends the
+//! answer is lost, with a note that it may have been made. What does no harm when it is made twice
+//! counts as a read in this ([`can_repeat`]): among it a part of an image's upload and the upload's
+//! finish, which [`crate::upload`] also sends again after the answer, for a bounded time. After a
+//! round of every address in which nothing was done and one said `Retry-After`, it waits that long
+//! (at most [`MAX_RETRY_WAIT`]) and makes one more round. A controller that does not lead sends the
 //! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times (past them,
 //! nothing was done: the next address), only to `https://` at an IP address and the same path
 //! and query, under the same checks as any address of its side (the cluster CA, the side's name,
@@ -74,6 +76,8 @@ pub struct ApiError {
     /// full), a `401` that says that the session is over, or a session that gives no token until the
     /// person does something.
     pub settled: bool,
+    /// How long the API said to wait before asking again, if it did.
+    pub retry_after: Option<Duration>,
 }
 
 impl ApiError {
@@ -111,6 +115,7 @@ pub(crate) fn local(text: String) -> ApiError {
         status: 0,
         text,
         settled: false,
+        retry_after: None,
     }
 }
 
@@ -362,9 +367,9 @@ enum Failed {
     /// with it (too many key checks in flight, or requests served, at once): said before any
     /// handler, so nothing was done. Or `503` with it from the create or the delete of a project or
     /// an organization, while what a deleted one left is still being removed: a part of that was
-    /// removed, nothing else was done, and the request sent again goes on. Its wait, in seconds as
-    /// the server said it.
-    ComeBack(ApiError, Duration),
+    /// removed, nothing else was done, and the request sent again goes on. Its wait is the error's
+    /// `retry_after`.
+    ComeBack(ApiError),
     /// The request was sent and refused, or its outcome is not known: never sent again, but a
     /// read answered `503` to the next address.
     Sent(ApiError),
@@ -742,8 +747,8 @@ impl Client {
     /// Says once, before it is sent, in which organization a request changes something, and with what. The
     /// path's, as that is where it is done.
     fn say_organization(&self, method: &Method, path: &str) {
-        // A part of an upload is a change, though it can be sent again.
-        if can_repeat(method, path) && !is_upload_part(method, path) {
+        // An upload is a change, though its requests can be sent again.
+        if can_repeat(method, path) && !is_upload(method, path) {
             return;
         }
         if let (Some(org), Some(with)) = (customer_in(path), &self.acts_with)
@@ -786,17 +791,17 @@ impl Client {
             .await
     }
 
-    /// [`Client::fetch`] of a body that is not copied, for one that is large or sent again; the
-    /// answer is read and dropped.
+    /// [`Client::fetch`] of a body that is not copied, for one that is large or sent again, and the
+    /// answer's body.
     pub async fn send_bytes(
         &self,
         method: &str,
         path: &str,
         body: Option<Bytes>,
         within: Duration,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Bytes, ApiError> {
         let answer = self.fetch_bytes(method, path, body, within).await?;
-        answer.bytes().await.map(drop)
+        answer.bytes().await
     }
 
     async fn fetch_bytes(
@@ -854,6 +859,7 @@ impl Client {
             },
             text: format!("{refused}; {why}"),
             settled: why.settled,
+            retry_after: why.retry_after,
         })?;
         let sent = Some(&shown.token);
         self.rounds(&method, path, body, within, sent).await
@@ -935,9 +941,9 @@ impl Client {
             match self.follow(api, method, path, body, within, token).await {
                 Ok(answer) => return Ok(answer),
                 Err(Failed::NothingDone(e)) => failed.push(e),
-                Err(Failed::ComeBack(e, after)) => {
+                Err(Failed::ComeBack(e)) => {
+                    wait = wait.max(e.retry_after);
                     failed.push(e);
-                    wait = wait.max(Some(after));
                 }
                 Err(Failed::Sent(e)) if read && e.status == 503 => {
                     failed.push(e);
@@ -957,6 +963,7 @@ impl Client {
             status,
             text,
             settled: false,
+            retry_after: wait,
         };
         Err((e, wait.filter(|_| nothing_done)))
     }
@@ -1070,9 +1077,10 @@ impl Client {
                     status,
                     text,
                     settled: settles && after.is_none(),
+                    retry_after: after,
                 };
                 return Err(match (status, after) {
-                    (503 | 429, Some(after)) => Failed::ComeBack(e, after),
+                    (503 | 429, Some(_)) => Failed::ComeBack(e),
                     (503, None) if !can_repeat(method, path) && !nothing_done => {
                         e.text.push_str(UNKNOWN_OUTCOME);
                         Failed::Sent(e)
@@ -1126,7 +1134,7 @@ impl Client {
             .uri(path)
             .header(HOST, &api.authority);
         if body.is_some() {
-            let content = if is_upload_part(method, path) {
+            let content = if is_upload(method, path) {
                 "application/octet-stream"
             } else {
                 "application/json"
@@ -1193,18 +1201,25 @@ fn is_read(method: &Method) -> bool {
     *method == Method::GET || *method == Method::HEAD
 }
 
-/// Whether the request sends a part of an image's upload: `.../upload/parts/{n}`.
-fn is_upload_part(method: &Method, path: &str) -> bool {
-    let of = path.rsplit_once('/').map(|(of, _)| of);
-    *method == Method::PUT && of.is_some_and(|of| of.ends_with("/upload/parts"))
+/// Whether the request sends a part of an image's upload, `.../images/{image}/upload/parts/{n}`, or
+/// finishes it, `.../images/{image}/upload:finish`.
+fn is_upload(method: &Method, path: &str) -> bool {
+    let path: Vec<_> = path.split('/').collect();
+    match path[..] {
+        ["", "v1", .., "images", _, "upload", "parts", _] => *method == Method::PUT,
+        ["", "v1", .., "images", _, "upload:finish"] => *method == Method::POST,
+        _ => false,
+    }
 }
 
 /// Whether the request does no harm when it is made twice: any `503` to it is passed over to the
 /// next address. A read; a sign-in, or a session, handed in for a session (one whose answer was lost is
 /// nobody's, and ends by itself); the end of a session; a formula tried or a permission asked
-/// about, which change nothing; and a part of an upload, which takes the place of one of its number.
+/// about, which change nothing; a part of an upload, which takes the place of one of its number; and
+/// the upload's finish, which takes what matches the image's checksum and nothing else, and once it did
+/// takes nothing more.
 fn can_repeat(method: &Method, path: &str) -> bool {
-    if is_upload_part(method, path) {
+    if is_upload(method, path) {
         return true;
     }
     let path: Vec<_> = path.split('/').collect();
@@ -1885,6 +1900,22 @@ mod tests {
         assert!(asks("/v1/orgs/acme/policy:troubleshoot"));
         assert!(!asks("/v1/orgs/acme/roleBindings"));
         assert!(!asks("/v1/orgs/acme/projects/policy:troubleshoot"));
+    }
+
+    /// Of an image, only the requests of its upload are made twice: not its create, nor its delete.
+    #[test]
+    fn a_part_and_a_finish_of_an_upload_can_be_repeated() {
+        for images in ["/v1/orgs/acme/projects/web/images", "/v1/platform/images"] {
+            let can = |method, rest: &str| can_repeat(&method, &format!("{images}{rest}"));
+            assert!(can(Method::PUT, "/debian/upload/parts/1"));
+            assert!(can(Method::POST, "/debian/upload:finish"));
+            assert!(!can(Method::POST, "?image_id=debian"));
+            assert!(!can(Method::DELETE, "/debian"));
+            assert!(!can(Method::DELETE, "/debian/upload/parts/1"));
+            assert!(!can(Method::PATCH, "/upload:finish"));
+        }
+        let other = "/v1/orgs/acme/projects/web/instances/vm/upload/parts/1";
+        assert!(!can_repeat(&Method::PUT, other));
     }
 
     /// The commands that show the custom constraints are given for those alone, and never with a

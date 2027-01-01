@@ -5,13 +5,16 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::IntoResponse as _;
 use serde_json::json;
+use torngat_api::image::Checksum;
+use torngat_api::{Name, Scope};
 use torngat_apiserver::{Listener, testing};
-use torngat_store::{Key, Precondition};
+use torngat_store::{Key, Precondition, Store};
 
 use super::{CA, Env, Fails, IN_ACME, Out, command, serve_app};
 
@@ -70,6 +73,94 @@ async fn shown(e: &Env, name: &str) -> serde_json::Value {
         .json()
 }
 
+/// The key of the image `name` of the project.
+fn key(name: &str) -> Key {
+    let [org, project, name] = ["acme", "web", name].map(|n| Name::new(n).unwrap());
+    torngat_seam::record::image_key(&Scope::Project { org, project }, &name).unwrap()
+}
+
+/// Changes what the store holds of the image `name`, as the controller or another client would.
+async fn change(store: &Store, name: &str, change: impl FnOnce(&mut serde_json::Value)) {
+    let held = store.get(&key(name)).await.unwrap().unwrap();
+    let mut image = serde_json::from_slice(&held.value).unwrap();
+    change(&mut image);
+    let image = serde_json::to_vec(&image).unwrap();
+    let at = Precondition::Revision(held.revision);
+    store.put(key(name), image, at).await.unwrap();
+}
+
+/// The directory of the parts of the image `name`.
+async fn parts_of(e: &Env, name: &str) -> PathBuf {
+    let image = shown(e, name).await;
+    let uid = image["metadata"]["uid"].as_str().unwrap();
+    e.dir.path().join("uploads").join(uid)
+}
+
+/// A server of [`Env`]'s API that gives the name of the image `debian` to another image, or to none,
+/// when a request whose path ends with `at` comes: before it is served, or after, and then its answer
+/// is lost.
+async fn passing_on(e: &Env, at: &'static str, to_another: bool, after: bool) -> String {
+    let pass_on = async move |store: &Store| {
+        if to_another {
+            let uid = "0193a5b0-7e00-7000-8000-000000000001";
+            change(store, "debian", |i| i["metadata"]["uid"] = json!(uid)).await;
+        } else {
+            store
+                .delete(key("debian"), Precondition::None)
+                .await
+                .unwrap();
+        }
+    };
+    let store = e.store.clone();
+    let app = testing::both_sides(testing::state(&e.store, e.dir.path())).layer(
+        axum::middleware::from_fn(move |req: Request, next: Next| {
+            let store = store.clone();
+            async move {
+                if !req.uri().path().ends_with(at) {
+                    return next.run(req).await;
+                }
+                if !after {
+                    pass_on(&store).await;
+                    return next.run(req).await;
+                }
+                let served = next.run(req).await;
+                if !served.status().is_success() {
+                    return served;
+                }
+                pass_on(&store).await;
+                axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+        }),
+    );
+    serve(e, app).await
+}
+
+/// A server of [`Env`]'s API that loses the parts `lost` of every upload when a finish comes, `times`
+/// times, as when the lead passed to a controller that does not have them. Beside it, how many parts
+/// were sent.
+async fn losing_api(
+    e: &Env,
+    lost: &'static [&'static str],
+    times: usize,
+) -> (String, Arc<AtomicUsize>) {
+    let (sent, finishes) = (Arc::new(AtomicUsize::new(0)), AtomicUsize::new(0));
+    let (count, uploads) = (sent.clone(), e.dir.path().join("uploads"));
+    let fails: Fails = Arc::new(move |_, path, _| {
+        if path.contains("/upload/parts/") {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        if path.ends_with("/upload:finish") && finishes.fetch_add(1, Ordering::SeqCst) < times {
+            for dir in std::fs::read_dir(&uploads).unwrap() {
+                let dir = dir.unwrap().path();
+                for part in lost {
+                    std::fs::remove_file(dir.join(part)).unwrap();
+                }
+            }
+        }
+        None
+    });
+    (e.api_failing(fails).await, sent)
+}
 /// A server of [`Env`]'s API that answers a part with what `answer` says of it, if anything, once it
 /// read the part, as the API does: `answer` gets the part's number and how many were sent before.
 /// Beside it, how many parts were sent.
@@ -161,23 +252,29 @@ async fn what_cannot_be_uploaded_is_refused_before_anything_is_made() {
     );
 
     let good = good.to_str().unwrap();
-    let other = torngat_pki::hex_sha256(b"another image");
-    let o = e
-        .run(&upload("debian", good, &["--checksum", &other]))
-        .await;
+    let of_another = torngat_pki::hex_sha256(b"another image");
+    let of_512 = "0".repeat(128);
     let is = torngat_pki::hex_sha256(b"an image");
-    assert!(
-        o.code == 1 && o.stderr.contains(&is) && o.stderr.contains("nothing was sent"),
-        "{}",
-        o.stderr
-    );
-    let o = e.run(&upload("debian", good, &["--checksum", "abc"])).await;
-    // Refused by the command line, before the file is read.
-    assert!(
-        o.code == 2 && o.stderr.contains("64 hex digits"),
-        "{}",
-        o.stderr
-    );
+    for (given, code, why) in [
+        (&["--sha256", &of_another][..], 1, is.as_str()),
+        (&["--sha256", &of_another], 1, "Nothing was sent"),
+        (&["--sha512", &of_512], 1, "Nothing was sent"),
+        // As the API takes one, before the file is read.
+        (&["--sha256", "abc"], 1, "must be lowercase hex"),
+        (&["--sha512", &is], 1, "must be lowercase hex"),
+        (
+            &["--sha256", &is, "--sha512", &of_512],
+            2,
+            "cannot be used with",
+        ),
+    ] {
+        let o = e.run(&upload("debian", good, given)).await;
+        assert!(
+            o.code == code && o.stderr.contains(why),
+            "{given:?}: {}",
+            o.stderr
+        );
+    }
     let o = e
         .run(&["image", "upload", "debian", good, "--type", "fast"])
         .await;
@@ -197,8 +294,7 @@ async fn an_image_is_made_from_a_file() {
     let path = file(&e, "debian.qcow2", &data);
     let path = path.to_str().unwrap();
     let (api, sent) = parts_api(&e, |_, _| None).await;
-    let upper = sha256.to_ascii_uppercase();
-    let more = ["--checksum", &upper, "--description", "Debian 13"];
+    let more = ["--sha256", &sha256, "--description", "Debian 13"];
     let o = run_at(&e, &api, &upload("debian", path, &more)).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(sent.load(Ordering::SeqCst), 3);
@@ -223,8 +319,260 @@ async fn an_image_is_made_from_a_file() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.json()["id"], op["id"]);
     assert_eq!(sent.load(Ordering::SeqCst), 3);
+    assert!(o.stderr.contains("is uploaded already"), "{}", o.stderr);
 }
 
+/// The publisher's SHA-512 is what the API checks then, and a run without it knows the upload again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_is_made_with_the_sha512_that_is_given() {
+    let e = env().await;
+    let path = file(&e, "d", b"abc");
+    let path = path.to_str().unwrap();
+    // FIPS 180-4's example.
+    let sha512 = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+                  2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
+    let o = e.run(&upload("debian", path, &["--sha512", sha512])).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let matched = format!("check matched: SHA-512 {sha512}\n");
+    assert!(o.stderr.ends_with(&matched), "{}", o.stderr);
+    let checksum = &shown(&e, "debian").await["spec"]["source"]["checksum"];
+    assert_eq!(*checksum, json!({"sha512": sha512}));
+    let o = e.run(&upload("debian", path, &[])).await;
+    assert!(
+        o.code == 0 && o.stderr.contains("is uploaded already: SHA-512"),
+        "{}",
+        o.stderr
+    );
+}
+
+/// The same file again, whatever became of its image: one that can be used is never said to be in
+/// the way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rerun_says_what_became_of_the_image() {
+    let e = env().await;
+    let path = file(&e, "d", b"an image");
+    let path = path.to_str().unwrap();
+    let op = e.ok(&upload("debian", path, &[])).await.json();
+
+    change(&e.store, "debian", |i| {
+        i["status"]["phase"] = json!("importing");
+    })
+    .await;
+    let o = e.run(&upload("debian", path, &[])).await;
+    assert_eq!((o.code, &o.json()["id"]), (0, &op["id"]), "{}", o.stderr);
+    let wait = ["--wait", "--timeout", "0"];
+    let o = e.run(&upload("debian", path, &wait)).await;
+    // It is waited for as ever: nothing imports it here.
+    assert_eq!(o.code, 3, "{}", o.stderr);
+
+    change(&e.store, "debian", |i| {
+        i["status"]["phase"] = json!("ready");
+        i["status"]["pending_operation"].take();
+    })
+    .await;
+    for more in [&[][..], &wait, &["--description", "x"]] {
+        let o = e.run(&upload("debian", path, more)).await;
+        assert!(
+            o.code == 0 && o.stderr.contains("is uploaded already") && !o.stderr.contains("delete"),
+            "{}",
+            o.stderr
+        );
+        assert_eq!(o.json()["status"]["phase"], "ready");
+        let stays = o.stderr.contains("its description is not changed");
+        assert_eq!(stays, more.contains(&"--description"), "{}", o.stderr);
+    }
+    // Another file's: in the way, and in use.
+    let other = file(&e, "other", b"another image");
+    let o = e.run(&upload("debian", other.to_str().unwrap(), &[])).await;
+    assert!(
+        o.code == 1 && o.stderr.contains("exists already") && !o.stderr.contains("delete"),
+        "{}",
+        o.stderr
+    );
+
+    change(&e.store, "debian", |i| {
+        i["status"]["phase"] = json!("failed");
+        i["status"]["message"] = json!("it is no qcow2");
+    })
+    .await;
+    let o = e.run(&upload("debian", path, &[])).await;
+    for said in ["failed: it is no qcow2", "torngat image delete debian"] {
+        assert!(o.code == 1 && o.stderr.contains(said), "{}", o.stderr);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_platform_upload_that_ended_early_is_taken_up() {
+    let e = env().await;
+    let path = file(&e, "d", &bytes(THREE_PARTS));
+    let path = path.to_str().unwrap();
+    let args = [
+        "image",
+        "--platform",
+        "upload",
+        "debian",
+        path,
+        "--type",
+        "fast",
+    ];
+    let (broken, _) = parts_api(&e, |part, _| (part == "2").then_some(400)).await;
+    let o = run_at(&e, &broken, &args).await;
+    assert!(
+        o.code == 1 && o.stderr.contains("torngat image --platform delete debian"),
+        "{}",
+        o.stderr
+    );
+    let (api, sent) = parts_api(&e, |_, _| None).await;
+    for said in ["check matched", "is uploaded already"] {
+        let o = run_at(&e, &api, &args).await;
+        assert!(o.code == 0 && o.stderr.contains(said), "{}", o.stderr);
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// A part, and a finish, that one address answers `503` go to the next at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_and_a_finish_go_on_at_the_next_address() {
+    let e = env().await;
+    let path = file(&e, "d", b"an image");
+    let fails: Fails = Arc::new(|_, path, _| path.contains("/upload").then_some(503));
+    let apis = format!("{},{}", e.api_failing(fails).await, e.api);
+    let o = run_at(&e, &apis, &upload("debian", path.to_str().unwrap(), &[])).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(!o.stderr.contains("sending again"), "{}", o.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_is_not_sent_again_before_the_api_said() {
+    let e = env().await;
+    let path = file(&e, "d", b"an image");
+    let tries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = tries.clone();
+    let fails: Fails = Arc::new(move |_, path, _| {
+        if !path.ends_with("/upload/parts/1") {
+            return None;
+        }
+        let mut seen = seen.lock().unwrap();
+        seen.push(Instant::now());
+        // The client makes a second round of its addresses by itself.
+        (seen.len() <= 2).then_some(503)
+    });
+    let api = e.api_failing_after(fails, Some("4")).await;
+    let o = run_at(&e, &api, &upload("debian", path.to_str().unwrap(), &[])).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let tries = tries.lock().unwrap();
+    assert_eq!(tries.len(), 3);
+    assert!(tries[2] - tries[1] >= Duration::from_secs(4), "{tries:?}");
+}
+
+/// The lead passed to a controller that holds none, or not all, of what was sent: what is missing is
+/// sent, but not for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_that_are_gone_at_the_finish_are_sent_again() {
+    let e = env().await;
+    let path = file(&e, "d", &bytes(THREE_PARTS));
+    let path = path.to_str().unwrap();
+    for (name, lost, sent) in [
+        ("one", &["part-00001"][..], 4),
+        ("all", &["part-00001", "part-00002", "part-00003"], 6),
+    ] {
+        let (api, count) = losing_api(&e, lost, 1).await;
+        let o = run_at(&e, &api, &upload(name, path, &[])).await;
+        assert!(
+            o.code == 0 && o.stderr.contains("check matched"),
+            "{}",
+            o.stderr
+        );
+        assert_eq!(count.load(Ordering::SeqCst), sent);
+        // Else the next one's are looked for here too.
+        std::fs::remove_dir_all(parts_of(&e, name).await).unwrap();
+    }
+    let small = file(&e, "small", b"an image");
+    let (api, count) = losing_api(&e, &["part-00001"], usize::MAX).await;
+    let o = run_at(&e, &api, &upload("small", small.to_str().unwrap(), &[])).await;
+    assert!(
+        o.code == 1 && o.stderr.contains("run the same command again"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+/// The API took the parts as the upload and could not write it in the image: it shows no part and
+/// takes none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_that_was_not_recorded_is_gone_on_with() {
+    let e = env().await;
+    let path = file(&e, "d", b"an image");
+    let path = path.to_str().unwrap();
+    let fails: Fails = Arc::new(|_, path, _| path.ends_with(":finish").then_some(400));
+    let broken = e.api_failing(fails).await;
+    let o = run_at(&e, &broken, &upload("debian", path, &[])).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    let uid = shown(&e, "debian").await["metadata"]["uid"].take();
+    let uploads = testing::state(&e.store, e.dir.path()).uploads.unwrap();
+    let checksum = Checksum::Sha256(torngat_pki::hex_sha256(b"an image"));
+    let uid = serde_json::from_value(uid).unwrap();
+    uploads.finish(uid, &checksum, u64::MAX).await.unwrap();
+
+    let (api, sent) = parts_api(&e, |_, _| None).await;
+    let o = run_at(&e, &api, &upload("debian", path, &[])).await;
+    assert!(
+        o.code == 0 && o.stderr.contains("check matched"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+}
+
+/// Another image of the name is neither this upload, done, nor one to delete.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_whose_name_passed_on_is_not_taken_for_the_upload() {
+    for (at, to_another, after) in [
+        ("/upload/parts/1", true, false),
+        ("/upload/parts/1", false, false),
+        ("/upload:finish", true, false),
+        ("/upload:finish", false, false),
+        // `uploaded`, but another's.
+        ("/upload:finish", true, true),
+    ] {
+        let e = env().await;
+        let path = file(&e, "d", b"an image");
+        let api = passing_on(&e, at, to_another, after).await;
+        let o = run_at(&e, &api, &upload("debian", path.to_str().unwrap(), &[])).await;
+        assert!(
+            o.code == 1
+                && o.stderr.contains("another one has its name now")
+                && !o.stderr.contains("check matched")
+                && !o.stderr.contains("image delete"),
+            "{at} {to_another} {after}: {}",
+            o.stderr
+        );
+    }
+}
+
+/// A project does not read the operator's limit: it is the finish that is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_over_the_limit_is_not_to_be_sent_again() {
+    let e = env().await;
+    let path = file(&e, "d", b"an image");
+    let limit = serde_json::to_vec(&json!({"max_image_gib": 0})).unwrap();
+    let settings = Key::new("platform", ["settings", "images"]).unwrap();
+    e.store
+        .put(settings, limit, Precondition::Absent)
+        .await
+        .unwrap();
+    let o = e.run(&upload("debian", path.to_str().unwrap(), &[])).await;
+    let delete = "delete it with: torngat image delete debian --project acme/web";
+    assert!(
+        o.code == 1
+            && o.stderr.contains("the upload is larger than 0 bytes")
+            && o.stderr.contains(delete)
+            && !o.stderr.contains("command again"),
+        "{}",
+        o.stderr
+    );
+}
 #[tokio::test(flavor = "multi_thread")]
 async fn a_platform_image_is_uploaded_and_waited_for() {
     let e = env().await;
@@ -257,11 +605,14 @@ async fn a_platform_image_is_uploaded_and_waited_for() {
 async fn a_part_that_fails_is_sent_again() {
     let e = env().await;
     let path = file(&e, "d", &bytes(THREE_PARTS));
-    let (api, sent) = parts_api(&e, |_, before| (before == 1).then_some(503)).await;
-    let o = run_at(&e, &api, &upload("debian", path.to_str().unwrap(), &[])).await;
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(sent.load(Ordering::SeqCst), 4);
-    assert!(o.stderr.contains("sending again"), "{}", o.stderr);
+    // `408`: it did not arrive in time.
+    for (name, code) in [("one", 503), ("two", 408)] {
+        let (api, sent) = parts_api(&e, move |_, before| (before == 1).then_some(code)).await;
+        let o = run_at(&e, &api, &upload(name, path.to_str().unwrap(), &[])).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(sent.load(Ordering::SeqCst), 4);
+        assert!(o.stderr.contains("sending again"), "{}", o.stderr);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -283,11 +634,8 @@ async fn an_upload_that_ended_early_is_taken_up() {
     }
 
     // A part past the file's last, which another client sent: it could not be taken out.
-    let uid = shown(&e, "debian").await["metadata"]["uid"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let past = e.dir.path().join("uploads").join(uid).join("part-00004");
+    let parts = parts_of(&e, "debian").await;
+    let past = parts.join("part-00004");
     std::fs::write(&past, b"x").unwrap();
     let o = e.run(&upload("debian", path, &[])).await;
     assert!(
@@ -299,9 +647,14 @@ async fn an_upload_that_ended_early_is_taken_up() {
 
     // Another file, or another --type, is not that upload.
     let other = file(&e, "other", b"another image");
+    e.ok(&["volume-type", "create", "slow", "--pool", "n1-data"])
+        .await;
+    let mut slow = upload("debian", path, &[]);
+    *slow.last_mut().unwrap() = "slow";
     for args in [
         upload("debian", other.to_str().unwrap(), &[]),
         upload("debian", path, &["--description", "x"]),
+        slow,
     ] {
         let o = e.run(&args).await;
         assert!(
@@ -311,6 +664,8 @@ async fn an_upload_that_ended_early_is_taken_up() {
         );
     }
 
+    // Of another size than this command sends: it is not the part.
+    std::fs::write(parts.join("part-00002"), b"x").unwrap();
     let (api, sent) = parts_api(&e, |part, _| (part == "1").then_some(400)).await;
     let o = run_at(&e, &api, &upload("debian", path, &[])).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
@@ -342,12 +697,18 @@ async fn a_file_that_changes_while_it_is_sent_makes_no_image() {
         assert_eq!(o.code, 1, "{}", o.stderr);
         assert!(
             o.stderr.contains("changed while it was being sent")
-                && o.stderr.contains("the upload is cancelled"),
+                && o.stderr
+                    .contains("torngat image delete debian --project acme/web"),
             "{}",
             o.stderr
         );
         assert!(!o.stderr.contains("check matched"), "{}", o.stderr);
-        assert_eq!(images(&e, false).await, 0);
+        // It never becomes an image that can be used, and is the user's to delete.
+        let image = shown(&e, "debian").await;
+        assert_eq!(image["status"]["phase"], "pending");
+        assert_eq!(image["status"]["uploaded"], json!(null));
+        e.ok(&["image", "delete", "debian", "--project", PROJECT])
+            .await;
     }
 }
 
