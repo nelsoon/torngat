@@ -1,6 +1,6 @@
-//! The lists of the two callers for the API and of the serving program's (#571), written out: here and not beside the lists, as a
-//! file under `src/` that names a join's registration is one of the platform's
-//! (`a_registration_is_named_only_by_the_join_and_the_api`, `crates/controller/src/join.rs`).
+//! The lists of the two callers for the API and of the serving program's (#571), written out: here
+//! and not beside the lists, as a file under `src/` that names a join's registration is one of the
+//! platform's (`a_registration_is_named_only_by_the_join_and_the_api`, `crates/controller/src/join.rs`).
 
 use std::collections::BTreeSet;
 

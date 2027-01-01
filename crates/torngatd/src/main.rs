@@ -5920,10 +5920,7 @@ mod tests {
         let code = code_of(&text);
         let keys = item(code, "\nasync fn start_keys_side(");
         let at = |s: &str| keys.find(s).expect(s);
-        assert!(
-            at(".with_ca(ca.clone())")
-                < at("serving: ctl\n            .seam\n            .clone()")
-        );
+        assert!(at(".with_ca(ca.clone())") < at("serving: ctl.seam.clone()"));
         assert!(!keys.contains("Signing") && !code.contains("JoinService::new("));
         let serve = serve_code();
         let serving = item(&serve, "\nasync fn services(");
