@@ -617,6 +617,62 @@ async fn a_refused_caller_with_a_body_in_flight_is_closed_at_once() {
     }
 }
 
+/// The head of a write that announces `length` bytes of JSON.
+fn write_of(length: usize) -> Vec<u8> {
+    format!(
+        "POST /v1/platform/joinTokens HTTP/1.1\r\nHost: api\r\n\
+         Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// A request whose key cannot be checked now (`503`), answered before its body has come: what then
+/// comes of the body is dropped, so the connection is not reset, the client has its answer, and the
+/// connection takes the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_cannot_be_checked_is_answered_to_a_client_that_still_sends() {
+    let s = server(Listener::Network).await;
+    s.store.shutdown().await.unwrap();
+    let body = vec![b' '; 8 << 10];
+    for key in [admin(), other()] {
+        let mut c = s.connect(key).await;
+        for i in 0..3 {
+            c.write_all(&write_of(body.len())).await.unwrap();
+            let answer = read_answer(&mut c).await;
+            assert_eq!(answer, "HTTP/1.1 503 Service Unavailable", "{i}");
+            c.write_all(&body).await.unwrap();
+        }
+    }
+}
+
+/// What a caller that is not known sends after that answer is read for a short time and up to a
+/// small size: one that announces a body and sends none of it, and one that sends without an end,
+/// both lose their connection long before a silent one does ([`HEAD_TIMEOUT`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_body_after_a_key_that_cannot_be_checked_is_bounded() {
+    let s = server(Listener::Network).await;
+    s.store.shutdown().await.unwrap();
+    for sends in [false, true] {
+        let (mut rd, mut wr) = tokio::io::split(s.connect(other()).await);
+        wr.write_all(&write_of(1 << 30)).await.unwrap();
+        let answer = read_answer(&mut rd).await;
+        assert_eq!(answer, "HTTP/1.1 503 Service Unavailable");
+        let t = Instant::now();
+        let writer = tokio::spawn(async move {
+            let mut sent = 0;
+            while sends && wr.write_all(&[b' '; 64 << 10]).await.is_ok() {
+                sent += 64 << 10;
+            }
+            (sent, wr)
+        });
+        assert!(ended(&mut rd).await, "kept open");
+        assert!(t.elapsed() < HEAD_TIMEOUT / 3, "{:?}", t.elapsed());
+        let (sent, _wr) = writer.await.unwrap();
+        // What the sockets hold is part of it.
+        assert!(sent < 32 << 20, "{sent} bytes taken");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_head_is_bounded_in_size() {
     let s = server(Listener::Network).await;

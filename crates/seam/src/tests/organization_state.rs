@@ -237,8 +237,8 @@ async fn changes_none(caller: Caller, state_of: fn(&str) -> Key) {
 }
 
 /// The limits stated in SECURITY-NOTES: a project's state key is the customers' caller's to write
-/// whole, and an organization's is the operators' and, until the customers' routes have left it,
-/// the serving program's. So is a project's of the platform's own organization the operators' (#553).
+/// whole, and an organization's is the operators'. So is a project's of the platform's own
+/// organization the operators' (#553). None is the serving program's (#571).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_the_rule_on_an_organization_s_state_leaves_open() {
     let dir = TempDir::new().unwrap();
@@ -250,11 +250,20 @@ async fn what_the_rule_on_an_organization_s_state_leaves_open() {
     let project = tenancy_state_key(&web).unwrap();
     let of_system = state_in("system", "web");
     let gone = encoded(Uuid::now_v7(), State::Gone(time::OffsetDateTime::now_utc()));
+    let (serving, over) = forms(&store, Caller::Serving, &Default::default()).await;
+    for k in [&project, &state_of("acme"), &of_system] {
+        for seam in [&serving, &over.seam] {
+            let marked = Transaction::new(vec![], vec![put(k, &gone)]);
+            assert!(refused(seam.transact(marked).await), "{k:?}");
+            let deleted = seam.delete(k.clone(), Precondition::None).await;
+            assert!(refused(deleted), "{k:?}");
+        }
+    }
+    drop(over);
     for (caller, k) in [
         (Caller::Tenant, project),
         (Caller::Platform, state_of("acme")),
         (Caller::Platform, of_system),
-        (Caller::Serving, state_of("acme")),
     ] {
         let (here, over) = forms(&store, caller, &Default::default()).await;
         for seam in [&here, &over.seam] {

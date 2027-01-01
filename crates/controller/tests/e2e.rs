@@ -113,7 +113,7 @@ async fn env() -> Env {
         },
         torngat_controller::Stop::never(),
     ));
-    let links = ctl.links.clone();
+    let (links, on_nodes) = (ctl.links.clone(), ctl.on_nodes.clone());
     tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
     torngat_apiserver::testing::write_admin_key(&store).await;
     torngat_apiserver::testing::write_project(&store, "acme", "web").await;
@@ -131,7 +131,7 @@ async fn env() -> Env {
         places: torngat_apiserver::places::Places::default(),
         loads: torngat_apiserver::load::Loads::default(),
         formulas: torngat_apiserver::Formulas::default(),
-        scheduler: torngat_seam::SchedulerStatusHandle::default(),
+        on_nodes,
     });
     Env {
         api,
@@ -166,14 +166,10 @@ fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Conso
         move |node, uid, write| {
             let links = open_links.clone();
             async move {
-                let s = links
+                links
                     .open_console(node.uid, uid, write)
                     .await
-                    .map_err(error)?;
-                Ok(torngat_apiserver::ConsoleSession {
-                    input: s.input,
-                    output: s.output,
-                })
+                    .map_err(error)
             }
         },
     )
@@ -887,12 +883,14 @@ async fn read_until(ws: &mut Ws, want: &str) {
     }
 }
 
+/// Consoles through the real agent: who may open one and type, and how each ends. The end of the
+/// guest is the node's own word (1000); one that broke off is to be opened again (1012).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn console_sessions_through_agent() {
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     let e = env().await;
-    let _agent = agent(agent_cfg(&e, "n1").await, &FakeRuntime::default());
+    let agent = agent(agent_cfg(&e, "n1").await, &FakeRuntime::default());
     give_compute(&e, "n1").await;
     let (s, op) = call(
         &e.api,
@@ -960,7 +958,31 @@ async fn console_sessions_through_agent() {
     b.send(Message::binary(b"third".to_vec())).await.unwrap();
     read_until(&mut b, "third").await;
     read_until(&mut w, "third").await;
+
+    // The guest goes off: the node says that the sessions ended, with what it wrote last.
+    b.send(Message::binary(b"poweroff".to_vec())).await.unwrap();
+    for ws in [&mut b, &mut w] {
+        read_until(ws, "poweroff").await;
+        assert_eq!(close_of(ws).await, (1000, "closed by the node".into()));
+    }
+    // The agent stops, the guest runs on: that is no end of the session.
+    let mut c = console(&url).await.unwrap();
+    read_until(&mut c, "console of").await;
+    agent.abort();
+    let cut_off = "the console was cut off: open the session again";
+    assert_eq!(close_of(&mut c).await, (1012, cut_off.into()));
     e.store.shutdown().await.unwrap();
+}
+
+/// The code and the reason `ws` is closed with next.
+async fn close_of(ws: &mut Ws) -> (u16, String) {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let next = tokio::time::timeout(Duration::from_secs(20), ws.next()).await;
+    match next {
+        Ok(Some(Ok(Message::Close(Some(f))))) => (f.code.into(), f.reason.to_string()),
+        other => panic!("no close: {other:?}"),
+    }
 }
 
 /// #157 (owner's decision Q297 a+): a new instance without disks costs four store writes from

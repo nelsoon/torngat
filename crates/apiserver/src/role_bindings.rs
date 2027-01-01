@@ -67,7 +67,7 @@ impl From<RoleBindingError> for ApiError {
     }
 }
 
-/// Written out for the scan of what the serving program touches
+/// Written out for the scan of what the API touches
 /// (`crates/torngatd/tests/store_sides.rs`).
 pub(crate) fn binding_key(of: &Node, id: &str) -> Result<Key, ApiError> {
     match of {
@@ -1645,7 +1645,8 @@ mod tests {
         });
         let record = record.to_string().into_bytes();
         store.put(idp(), record, Precondition::None).await.unwrap();
-        (testing::state(&store, dir.path()), store, dir)
+        let st = testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
+        (st, store, dir)
     }
 
     /// A guest never reads as the organization's own person of the same identifier, in a message or in

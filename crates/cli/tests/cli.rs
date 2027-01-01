@@ -666,7 +666,7 @@ async fn limits_changed_meanwhile_are_not_written_over() {
     e.ok(&[&set[..], &["8"]].concat()).await;
     let puts = std::sync::Arc::new(AtomicUsize::new(0));
     let (store, sent) = (e.store.clone(), puts.clone());
-    let app = torngat_apiserver::router(testing::state(&e.store, e.dir.path())).layer(
+    let app = testing::both_sides(testing::state(&e.store, e.dir.path())).layer(
         axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let (store, sent) = (store.clone(), sent.clone());
@@ -1759,7 +1759,8 @@ async fn the_cli_takes_the_secret_on_stdin_alone() {
     let mut state = testing::state(&e.store, e.dir.path());
     let secrets = std::sync::Arc::new(secrets);
     state.seam = state.seam.with_provider_secret_operations(secrets);
-    let seam = state.seam.clone();
+    // Only the customers' program may open a secret.
+    let seam = state.seam.clone().for_customers();
     let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
     let api = serve_api(state, Listener::Loopback, chain, key).await;
     e.org_with_account("acme").await;

@@ -89,7 +89,7 @@ const RESUMED: &str = "ended";
 /// providers, the role bindings on it and in it, the names of its deleted providers, and its super
 /// admin with the code. And of a project and an organization, of a keyspace of their own, the limits of
 /// the quota. It keeps no object from being deleted, and goes after it, before the rows of [`LEFT`].
-/// Written out for the scan of what the serving program touches (`crates/torngatd/tests/store_sides.rs`).
+/// Written out for the scan of what the API touches (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let org = match of {
         Node::Organization { org } => org,
@@ -727,15 +727,19 @@ mod tests {
 
     use super::*;
 
-    /// Every keyspace that the serving program writes, but the platform's, says what a project's
-    /// delete does with it: what is there keeps the project from being deleted, or goes with it
-    /// (`ops`: [`LEFT`], and the role bindings in `iam/orgs` and the limits in `quotas/projects`:
-    /// [`access_of`]), or is the project itself (`tenancy`), or is of organizations alone
-    /// (`iam/gone/orgs`, `quotas/orgs`). In `holds`, a suspension keeps a project from being deleted, and
-    /// those resumed go with the organization ([`lifted_of`]). A new one fails here.
+    /// Every keyspace that the serving program or a side of the API writes (#571), but the platform's,
+    /// says what a project's delete does with it: what is there keeps the project from being deleted,
+    /// or goes with it (`ops`: [`LEFT`], and the role bindings in `iam/orgs` and the limits in
+    /// `quotas/projects`: [`access_of`]), or is the project itself (`tenancy`), or is of organizations
+    /// alone (`iam/gone/orgs`, `quotas/orgs`). In `holds`, a suspension keeps a project from being
+    /// deleted, and those resumed go with the organization ([`lifted_of`]). A new one fails here.
     #[test]
     fn every_serving_keyspace_says_whether_it_holds_project_content() {
-        let written = torngat_seam::SERVING_WRITES.allowed.iter().copied();
+        use torngat_seam::{PLATFORM_WRITES, SERVING_WRITES, TENANT_WRITES};
+        let lists = [&SERVING_WRITES, &TENANT_WRITES, &PLATFORM_WRITES];
+        let written = lists
+            .into_iter()
+            .flat_map(|list| list.allowed.iter().copied());
         let written: BTreeSet<_> = written.filter(|k| !k.starts_with("platform/")).collect();
         // The operators' own (#557).
         let platform = [
@@ -756,6 +760,13 @@ mod tests {
             "tenancy",
         ];
         let known = PROJECT_KEYSPACES.into_iter().chain(others).chain(platform);
-        assert_eq!(written, known.collect());
+        let known: BTreeSet<_> = known.collect();
+        // A list names a part of one (`compute/orgs`), never more than one.
+        let of = |k: &'static str| {
+            let under = |of: &&str| k == *of || k.starts_with(&format!("{of}/"));
+            // One that is not known is in the set as itself, which fails.
+            known.iter().copied().find(under).unwrap_or(k)
+        };
+        assert_eq!(written.into_iter().map(of).collect::<BTreeSet<_>>(), known);
     }
 }

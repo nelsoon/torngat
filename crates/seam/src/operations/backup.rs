@@ -48,7 +48,7 @@ impl std::fmt::Debug for SealedBackup {
     }
 }
 
-/// The controller program's backup, as the serving program asks it.
+/// The controller program's backup, as the operators' program asks it.
 pub trait BackupOperations: Send + Sync {
     /// `Backup.Make`: a backup of the whole cluster, sealed for its recovery code.
     fn make_backup(&self) -> BackupFuture<'_>;

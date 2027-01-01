@@ -28,9 +28,9 @@ pub(crate) const PROJECT_END_BUSY: &str =
 /// 1. the state key is at `marked`, of `uid` and `deleting`. None is [`OpError::NotFound`], any
 ///    other [`OpError::Conflict`]. And no suspension of its own is on `scope`: one that ends suspended would
 ///    lose its key for good, and leave the suspension to the next project of the name;
-/// 2. no volume's object is under `scope`. The serving program writes those, so this helps the
+/// 2. no volume's object is under `scope`. The customers' program writes those, so this helps the
 ///    message; what keeps a key that is needed is 3;
-/// 3. no volume key record (`keys/volumes/`, which the serving program cannot write) that still
+/// 3. no volume key record (`keys/volumes/`, which no program but this one writes) that still
 ///    holds a key names `scope` or the project's key. All are read; one that does not decode
 ///    refuses too, unless it is damaged in today's form and names neither ([`is_another_s`]);
 /// 4. the write, on the condition that the state key is still at `marked`, that there is still no
@@ -42,7 +42,7 @@ pub(crate) const PROJECT_END_BUSY: &str =
 /// it says active (`Volume.Key`), so none is made while it stays at `marked`, and none ever gets its
 /// key back.
 ///
-/// A key record of `uid` made for another scope is another project's (the serving program, which
+/// A key record of `uid` made for another scope is another project's (the customers' program, which
 /// writes the state keys, gave `scope` its uid): it stays, no tombstone is written, and only the
 /// volume keys of `scope` keep `scope` from its end (owner's decision Q665 b), so that a project
 /// refused its key for this can be deleted and made again.

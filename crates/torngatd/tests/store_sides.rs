@@ -1,15 +1,15 @@
-//! Which of the controller's three programs makes each store call, and which keys each touches
-//! (#144 step 2, S2-1 and S2-2; docs/ARCHITECTURE.md, "The controller's three programs").
+//! Which of the controller's programs makes each store call, and which keys each touches
+//! (#144 step 2, S2-1 and S2-2; #571; docs/ARCHITECTURE.md, "The controller's three programs").
 //!
-//! Step 2 splits the controller: the store and the keys stay in the controller program; the API,
-//! the control and join endpoints and the node index are the serving program's (`torngatd serve`,
-//! a process of its own since S2-6e); the leader's passes over resources go to the scheduling
-//! program (`torngatd schedule`, a process of its own since S2-8c, over a socket of
-//! their own). The two reach the store only through the controller program, each under a list of
-//! the key prefixes it may read and write, and the keys only through named operations. Since S2-2
-//! the serving code reaches the store through its handle, `torngat_seam::Seam`, whose calls are
-//! checked against the serving program's lists (`torngat_seam::SERVING_READS`,
-//! `SERVING_WRITES`), in the controller program since S2-5.
+//! Step 2 splits the controller: the store and the keys stay in the controller program; the control
+//! and join endpoints and the node index are the serving program's (`torngatd serve`, a process of
+//! its own since S2-6e); the leader's passes over resources go to the scheduling program (`torngatd
+//! schedule`, a process of its own since S2-8c); and the two sides of the API to a program each
+//! (`torngatd tenant` and `torngatd platform`, since #571). The four reach the store only through the
+//! controller program, each over a socket of its own and under a list of the key prefixes it may read
+//! and write, and the keys only through named operations. Their code reaches the store through its
+//! handle, `torngat_seam::Seam`, whose calls are checked in the controller program against its
+//! caller's lists (`torngat_seam::Caller::reads`, `writes`).
 //!
 //! This file is the map for that split, kept true by the code itself:
 //! - every function outside `crates/store` that calls the store, or names a store key, has a side
@@ -17,13 +17,14 @@
 //!   one in a file without a path there, fails `every_store_call_site_has_a_side` (a path is a
 //!   prefix: a new file under a directory's path, or a new function in a file with a path, takes
 //!   that side without failing);
-//! - the key prefixes the serving and the scheduling sides read and write are pinned
-//!   ([`SERVING_READS`] and the three others); a change fails
-//!   `the_key_prefixes_of_each_side_are_pinned`, and so does a store call of either side that
+//! - the key prefixes that the serving program, the API's two and the scheduling program read and
+//!   write are pinned ([`SERVING_READS`] and the five others); a change fails
+//!   `the_key_prefixes_of_each_side_are_pinned`, and so does a store call of one of them that
 //!   touches keys and names none, unless [`KEYLESS`] says where its keys come from;
-//! - a function of the serving side calls no method of the store and names no store, only its
-//!   handle (`the_serving_side_calls_no_store_but_through_the_seam`), and the serving side's keys
-//!   are on the handle's lists (`the_serving_side_s_keys_are_on_the_seam_s_lists`);
+//! - a function of the serving side or of the API calls no method of the store and names no store,
+//!   only its handle (`the_serving_side_calls_no_store_but_through_the_seam`); the serving side's keys
+//!   are its handle's lists, each way (`the_serving_side_s_keys_are_on_the_seam_s_lists`), and the
+//!   API's are on those of its callers (`the_api_s_sides_keys_are_on_their_callers_lists`);
 //! - the serving code hands the store to nothing: the accessor of the operations not built yet,
 //!   `Seam::unbuilt_operation`, went with S2-3c, and a use of it would be listed with the pull
 //!   request that removes it ([`UNBUILT`], empty,
@@ -100,16 +101,19 @@ enum Side {
     /// `torngatd controller`: its own work (Raft, membership, the keys' housekeeping, the
     /// offline commands' controller half).
     Controller,
-    /// `torngatd controller`, as one of its named operations, asked by the serving program
+    /// `torngatd controller`, as one of its named operations, asked by another program
     /// (one of [`OPERATIONS`]).
     Op(&'static str),
-    /// `torngatd serve`.
+    /// `torngatd serve`: the nodes' requests, the joins, the node index and the consoles.
     Serving,
+    /// `torngatd tenant` and `torngatd platform`, each with a side of the API (#571). Which of the two
+    /// runs a file's functions is [`api_sides`]'s to say.
+    Api,
     /// `torngatd schedule`.
     Scheduling,
 }
 
-use Side::{Controller, Op, Scheduling, Serving};
+use Side::{Api, Controller, Op, Scheduling, Serving};
 use torngat_api::tenancy::RESERVED_ORGANIZATION_NAMES;
 
 /// The named operations of the controller program, by the spec of step 2 (5.3, part 3), and the
@@ -140,12 +144,12 @@ const OPERATIONS: &[&str] = &[
 /// The side of every function of the files under each path; the longest path that matches wins.
 /// A file under no path lists each of its functions in [`FUNCTIONS`].
 const SIDES: &[(&str, &[Side])] = &[
-    ("crates/apiserver/src/", &[Serving]),
-    // The platform's own organization (#553): made by `init` and `restore`, and by the serving
+    ("crates/apiserver/src/", &[Api]),
+    // The platform's own organization (#553): made by `init` and `restore`, and by the operators'
     // program of a leader that finds none.
     (
         "crates/apiserver/src/tenancy/platform.rs",
-        &[Controller, Serving],
+        &[Controller, Api],
     ),
     // The peer transport is the controller program's, by its directory: a new file or function
     // there takes that side without failing; only a key it adds to the serving or the
@@ -163,16 +167,18 @@ const SIDES: &[(&str, &[Side])] = &[
     // The rule on what the customers' API writes of customers' resources, likewise, and the uids it
     // is given for them (#571).
     ("crates/seam/src/customers_write.rs", &[Controller]),
+    // The rule on what the serving program writes of a node's record, likewise.
+    ("crates/seam/src/node_record.rs", &[Controller]),
     ("crates/seam/src/issued.rs", &[Controller, Op("Uid.New")]),
     // What the customers' API reads of a platform image, cut there too (#571).
     ("crates/seam/src/platform_images.rs", &[Controller]),
     // The seam's server (S2-5b): the controller program's side of the socket; every store call
     // it makes is a call of the handle it is given (`the_server_holds_no_list_and_no_rule`).
     ("crates/seam/src/server/", &[Controller]),
-    ("crates/seam/src/on_node.rs", &[Serving, Op("Node.Remove")]),
+    ("crates/seam/src/on_node.rs", &[Api, Op("Node.Remove")]),
     // The write that removes an instance's record (#602): the API's for one on no node, the
     // delete pass's for the others.
-    ("crates/seam/src/remove_instance.rs", &[Serving, Scheduling]),
+    ("crates/seam/src/remove_instance.rs", &[Api, Scheduling]),
     // What an organization holds (#145): its records, read from this replica's copy, and their watch;
     // and the check of a customer's write against its limits, in the write's own call.
     ("crates/seam/src/ledger.rs", &[Controller, Op("Quota.Use")]),
@@ -201,10 +207,10 @@ const SIDES: &[(&str, &[Side])] = &[
     // The daemon by file (start-up, the controllers' meeting, the offline commands' controller
     // half, recovery, the backup), so that a new file there fails until it is given a side.
     ("crates/torngatd/src/backup.rs", &[Controller]),
-    // The server certificates (#144 Q364 c): the serving program's and, since #571, the customers'
-    // program's, each of which asks `Server.Certificate` on its handle (and `run_void`'s, on the
-    // function itself).
-    ("crates/torngatd/src/certs.rs", &[Serving]),
+    // The server certificates (#144 Q364 c): the serving program's and, since #571, those of the two
+    // programs of the API, each of which asks `Server.Certificate` on its handle (and `run_void`'s, on
+    // the function itself).
+    ("crates/torngatd/src/certs.rs", &[Serving, Api]),
     ("crates/torngatd/src/main.rs", &[Controller]),
     ("crates/torngatd/src/meeting.rs", &[Controller]),
     ("crates/torngatd/src/member.rs", &[Controller]),
@@ -216,8 +222,10 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/torngatd/src/promotion.rs", &[Controller]),
     ("crates/torngatd/src/recover.rs", &[Controller]),
     ("crates/torngatd/src/reset.rs", &[Controller]),
-    // The serving program's start (#144 S2-6e).
-    ("crates/torngatd/src/serve.rs", &[Serving]),
+    // The operators' program's start, and the member records that it and the serving program read
+    // (#571).
+    ("crates/torngatd/src/known_members.rs", &[Serving, Api]),
+    ("crates/torngatd/src/platform.rs", &[Api]),
     ("crates/controller/src/boot.rs", &[Controller]),
     ("crates/controller/src/controller_keys.rs", &[Controller]),
     ("crates/controller/src/deletes.rs", &[Scheduling]),
@@ -253,9 +261,9 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/controller/src/storage.rs", &[Scheduling]),
     ("crates/controller/src/sync_", &[Serving]),
     ("crates/controller/src/tpm_roots.rs", &[Controller]),
-    // The clean-up of each controller's own uploads (#443): with the uploads, the serving
-    // program's (docs/ARCHITECTURE.md, step 2); it reads the images and writes no key.
-    ("crates/controller/src/uploads.rs", &[Serving]),
+    // The clean-up of each controller's own uploads (#443): with the uploads, the programs' of the
+    // API (#571); it reads the images and writes no key.
+    ("crates/controller/src/uploads.rs", &[Api]),
     ("crates/controller/src/volume_keys.rs", &[Op("Volume.Key")]),
 ];
 
@@ -362,6 +370,13 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "create_first_node",
         &[Controller],
     ),
+    // What ends a delete's operation, in its caller's write: the last step of a volume's delete is the
+    // serving program's (`remove_volume`), an instance's and an image's are passes.
+    (
+        "crates/controller/src/ops.rs",
+        "finish",
+        &[Serving, Scheduling],
+    ),
     // Storage: the report handlers are the serving program's; two helpers serve both.
     (
         "crates/controller/src/storage.rs",
@@ -434,17 +449,17 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     (
         "crates/members/src/admit.rs",
         "admissible",
-        &[Serving, Controller, Op("Members.*")],
+        &[Api, Controller, Op("Members.*")],
     ),
     (
         "crates/members/src/admit.rs",
         "controller_checks",
-        &[Serving, Controller, Op("Members.*")],
+        &[Api, Controller, Op("Members.*")],
     ),
     (
         "crates/members/src/admit.rs",
         "get",
-        &[Serving, Controller, Op("Members.*")],
+        &[Api, Controller, Op("Members.*")],
     ),
     (
         "crates/members/src/cleared.rs",
@@ -466,11 +481,7 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "report_time",
         &[Op("Members.*")],
     ),
-    (
-        "crates/members/src/level.rs",
-        "read",
-        &[Serving, Controller],
-    ),
+    ("crates/members/src/level.rs", "read", &[Api, Controller]),
     (
         "crates/members/src/level.rs",
         "set_hold",
@@ -479,12 +490,12 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     (
         "crates/members/src/lib.rs",
         "cleared",
-        &[Serving, Controller],
+        &[Serving, Api, Controller],
     ),
     (
         "crates/members/src/lib.rs",
         "counter",
-        &[Serving, Controller],
+        &[Serving, Api, Controller],
     ),
     (
         "crates/members/src/lib.rs",
@@ -494,13 +505,17 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     (
         "crates/members/src/lib.rs",
         "current",
-        &[Serving, Controller],
+        &[Serving, Api, Controller],
     ),
-    ("crates/members/src/lib.rs", "first", &[Serving, Controller]),
+    (
+        "crates/members/src/lib.rs",
+        "first",
+        &[Serving, Api, Controller],
+    ),
     (
         "crates/members/src/lib.rs",
         "from_rows",
-        &[Serving, Controller],
+        &[Serving, Api, Controller],
     ),
     (
         "crates/members/src/lib.rs",
@@ -518,11 +533,11 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         &[Controller, Op("Members.*")],
     ),
     ("crates/members/src/lib.rs", "read", &[Controller]),
-    ("crates/members/src/lib.rs", "read_view", &[Serving]),
+    ("crates/members/src/lib.rs", "read_view", &[Serving, Api]),
     (
         "crates/members/src/lib.rs",
         "readable",
-        &[Serving, Controller],
+        &[Serving, Api, Controller],
     ),
     (
         "crates/members/src/lib.rs",
@@ -532,7 +547,7 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     (
         "crates/members/src/removal.rs",
         "change",
-        &[Serving, Scheduling],
+        &[Api, Scheduling],
     ),
     // The members crate, the rest: the first member, the level's first write and raise, the peer
     // key pins, the recovery record and a restore are the controller program's (`init`,
@@ -920,11 +935,51 @@ const KEYLESS: &[(&str, &str, &str)] = &[
 
 /// What the serving program reads (keys named in its functions). Since S2-2 (owner's decisions
 /// Q320 a to Q324 a): no `keys/`, and of `platform/raft` the member view's parts and the peer key
-/// pins, never the whole prefix (no recovery record).
+/// pins, never the whole prefix (no recovery record). Since #571 nothing that only the API reads
+/// ([`API_READS`]).
 const SERVING_READS: &[&str] = &[
     "compute",
-    // The suspensions that were resumed, and those in force (#552): the API's, and what each node is told
-    // of them.
+    // The suspensions in force (#552): what each node is told of them.
+    "holds/orgs",
+    "images",
+    "network",
+    "ops",
+    "platform/hostnetworks",
+    "platform/nodeidentities",
+    "platform/nodes",
+    "platform/providernetworks",
+    "platform/raft/cleared",
+    "platform/raft/first",
+    "platform/raft/members",
+    "platform/raft/nextid",
+    // The leader's pin, told to a joining member by the node index.
+    "platform/raft/peerkeys",
+    "platform/roleremovals",
+    "platform/settings/images",
+    "platform/settings/nodestreams",
+    "platform/settings/nodewrites",
+    "platform/storagepools",
+    "platform/synchistory",
+    "platform/volumetypes",
+    "storage",
+];
+/// What the serving program writes (keys named in its functions that write). Since S2-2: no
+/// `keys/` and no identity (`Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove`). Since #571
+/// what nodes report and the store's history alone.
+const SERVING_WRITES: &[&str] = &[
+    "compute",
+    "images",
+    "ops",
+    "platform/nodes",
+    "platform/storagepools",
+    "platform/synchistory",
+    "storage",
+];
+/// What the two programs of the API read (#571), together: which of them may is checked by function
+/// (`the_api_s_sides_keys_are_on_their_callers_lists`).
+const API_READS: &[&str] = &[
+    "compute",
+    // The suspensions that were resumed, and those in force (#552).
     "holds/ended",
     "holds/orgs",
     // The codes of the organizations' super admin accounts (#557): of the operators' API to write.
@@ -954,8 +1009,6 @@ const SERVING_READS: &[&str] = &[
     "platform/raft/first",
     "platform/raft/members",
     "platform/raft/nextid",
-    // The leader's pin, told to a joining member by the node index.
-    "platform/raft/peerkeys",
     "platform/roleremovals",
     "platform/settings/adminkeys",
     "platform/settings/boot",
@@ -963,18 +1016,15 @@ const SERVING_READS: &[&str] = &[
     "platform/settings/level",
     "platform/settings/newnodes",
     "platform/settings/nodestreams",
-    // The node write budget's setting (#158): the API reads and writes it; nothing else yet.
     "platform/settings/nodewrites",
     "platform/settings/tpm",
     "platform/storagepools",
-    "platform/synchistory",
     "platform/volumetypes",
     "storage",
     "tenancy",
 ];
-/// What the serving program writes (keys named in its functions that write). Since S2-2: no
-/// `keys/` and no identity (`Volume.DestroyKey`, `Node.RenewalToken`, `Node.Remove`).
-const SERVING_WRITES: &[&str] = &[
+/// What the two programs of the API write (#571), together, as [`API_READS`].
+const API_WRITES: &[&str] = &[
     "compute",
     // The operator's suspensions (#552): resumed, in force, the notes on them.
     "holds/ended",
@@ -1002,11 +1052,10 @@ const SERVING_WRITES: &[&str] = &[
     "platform/settings/images",
     "platform/settings/newnodes",
     "platform/settings/nodestreams",
-    // The node write budget's setting (#158): the API reads and writes it; nothing else yet.
+    // The node write budget's setting (#158): the API writes it, the node-facing side reads it.
     "platform/settings/nodewrites",
     "platform/settings/tpm",
     "platform/storagepools",
-    "platform/synchistory",
     "platform/volumetypes",
     "storage",
     "tenancy",
@@ -2273,15 +2322,19 @@ fn every_store_call_site_has_a_side() {
     }
 }
 
+/// Functions that make a write and leave it to their caller to send: what they name is written, though
+/// they write nothing themselves: (file, function).
+const MADE_FOR_THE_CALLER: &[(&str, &str)] = &[("crates/controller/src/ops.rs", "finish")];
+
 /// The families a side reads (every key its functions name) and writes (those of its functions
-/// that write).
+/// that write, or make a write for their caller: [`MADE_FOR_THE_CALLER`]).
 fn families(side: Side) -> (Vec<String>, Vec<String>) {
     let mut reads = BTreeSet::new();
     let mut writes = BTreeSet::new();
     for ((f, g), s) in &SCAN.sites {
         if sides_of(f, g).is_some_and(|sides| sides.contains(&side)) {
             reads.extend(s.families.iter().cloned());
-            if s.writes {
+            if s.writes || MADE_FOR_THE_CALLER.contains(&(f.as_str(), g.as_str())) {
                 writes.extend(s.families.iter().cloned());
             }
         }
@@ -2289,17 +2342,20 @@ fn families(side: Side) -> (Vec<String>, Vec<String>) {
     (reads.into_iter().collect(), writes.into_iter().collect())
 }
 
-/// S2-1: the key prefixes the serving and the scheduling programs read and write today, as the
-/// scan finds them (docs/ARCHITECTURE.md, "The controller's three programs", for each list and
+/// S2-1: the key prefixes the serving program, the API's and the scheduling program read and write
+/// today, as the scan finds them (docs/ARCHITECTURE.md, "The controller's three programs", for each list and
 /// how it differs from the lists the seam will enforce). A change of what a side touches fails
 /// here, so that it is seen in review and the seam's lists follow.
 #[test]
 fn the_key_prefixes_of_each_side_are_pinned() {
     let (serving_reads, serving_writes) = families(Serving);
+    let (api_reads, api_writes) = families(Api);
     let (scheduling_reads, scheduling_writes) = families(Scheduling);
     let found = [
         ("SERVING_READS", serving_reads, SERVING_READS),
         ("SERVING_WRITES", serving_writes, SERVING_WRITES),
+        ("API_READS", api_reads, API_READS),
+        ("API_WRITES", api_writes, API_WRITES),
         ("SCHEDULING_READS", scheduling_reads, SCHEDULING_READS),
         ("SCHEDULING_WRITES", scheduling_writes, SCHEDULING_WRITES),
     ];
@@ -2315,7 +2371,7 @@ fn the_key_prefixes_of_each_side_are_pinned() {
         .filter(|((f, g), s)| {
             s.keyed
                 && s.families.is_empty()
-                && sides_of(f, g).is_some_and(|x| x.contains(&Serving) || x.contains(&Scheduling))
+                && sides_of(f, g).is_some_and(|x| is_served(x) || x.contains(&Scheduling))
         })
         .map(|((f, g), s)| (f, g, s))
         .collect();
@@ -2367,9 +2423,9 @@ fn one_place_writes_the_platform_s_state() {
 /// unlisted.
 const UNBUILT: &[(&str, &str, &str, &str)] = &[];
 
-/// Keys a serving function that writes names only in a condition of its transaction, never in
+/// Keys a function of the API that writes names only in a condition of its transaction, never in
 /// an operation: (file, function, family). The scan counts every key of a function that writes as
-/// written ([`SERVING_WRITES`] shows them); the handle checks a condition against the read list,
+/// written ([`API_WRITES`] shows them); the handle checks a condition against the read list,
 /// so `the_serving_side_s_keys_are_on_the_seam_s_lists` holds these to that list instead.
 const CONDITION_ONLY: &[(&str, &str, &str)] = &[
     // A token bound to a name, made only while the name has no identity (#181, Q185 a).
@@ -2390,7 +2446,7 @@ const CONDITION_ONLY: &[(&str, &str, &str)] = &[
 /// S2-3c (#144).
 const BUILT_BY: &[(&str, &str)] = &[];
 
-/// S2-2 (spec-144-step2 5.3, test 2's ground): no function of the serving side calls a method of
+/// S2-2 (spec-144-step2 5.3, test 2's ground): no function of the serving side or the API calls a method of
 /// the store itself or names a store (the type, a field or a binding of one): it reaches the
 /// store through its handle, `torngat_seam::Seam`, whose every call is checked against its lists
 /// (since S2-3c there is no accessor for an operation not built yet). Functions shared with another
@@ -2458,11 +2514,17 @@ fn the_serving_side_calls_no_store_but_through_the_seam() {
     assert_eq!(named, [true, false, true]);
 }
 
-/// The sites of the serving side.
+/// Whether the serving program or a program of the API runs a function of `sides`: what each of them
+/// reaches goes through its handle.
+fn is_served(sides: &[Side]) -> bool {
+    sides.contains(&Serving) || sides.contains(&Api)
+}
+
+/// The sites of the serving program and of the programs of the API ([`is_served`]).
 fn serving_sites() -> Vec<(&'static (String, String), &'static Site)> {
     SCAN.sites
         .iter()
-        .filter(|((f, g), _)| sides_of(f, g).is_some_and(|s| s.contains(&Serving)))
+        .filter(|((f, g), _)| sides_of(f, g).is_some_and(is_served))
         .collect()
 }
 
@@ -2489,7 +2551,11 @@ const SERVING_FILES_WITHOUT_SITES: &[&str] = &[
     // The serving code's own value (#144 S2-6a): what the control service and the clean-up of
     // uploads are given, in place of the controller.
     "crates/controller/src/serving.rs",
-    // A member without the services: its API and that API's certificate (#144 S2-6e).
+    // The serving program's start (#144 S2-6e).
+    "crates/torngatd/src/serve.rs",
+    // What the operators' program shares with the customers' (#571) and, on a member without the
+    // services, its API's certificate (#144 S2-6e).
+    "crates/torngatd/src/api_program.rs",
     "crates/torngatd/src/standby_api.rs",
 ];
 
@@ -2624,8 +2690,7 @@ fn the_serving_program_names_no_key_and_no_store_file() {
         );
     }
     let serving = |p: &str| {
-        SERVING_FILES_WITHOUT_SITES.contains(&p)
-            || path_of(p).is_some_and(|(_, s)| s.contains(&Serving))
+        SERVING_FILES_WITHOUT_SITES.contains(&p) || path_of(p).is_some_and(|(_, s)| is_served(s))
     };
     let found: BTreeSet<(String, &str)> = files
         .iter()
@@ -2878,12 +2943,12 @@ fn the_scheduling_program_names_no_listener_no_upload_and_no_tcp() {
         })
         .collect();
     assert!(found.is_empty(), "{found:?}");
-    // The matcher sees them, in the serving program's start and as written.
-    let serve = files
+    // The matcher sees them, where the programs of the API open their uploads and as written.
+    let api = files
         .iter()
-        .find(|f| f.path == "crates/torngatd/src/serve.rs")
+        .find(|f| f.path == "crates/torngatd/src/api_program.rs")
         .unwrap();
-    assert!(names_a_listener_tcp_or_an_upload(&serve.toks).contains("Uploads"));
+    assert!(names_a_listener_tcp_or_an_upload(&api.toks).contains("Uploads"));
     let seen = names_a_listener_tcp_or_an_upload(&lex(
         "tokio::net::TcpListener::bind(a); x.unbind(); \"TcpStream\"; upload(1)",
     ));
@@ -3035,9 +3100,9 @@ const CUSTOMERS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
         "bind_beside",
         &["bind_named"],
     ),
-    // Their directory, opened as the serving program opens its own.
+    // Their directory, opened as the operators' program opens its own.
     (
-        "crates/torngatd/src/serve.rs",
+        "crates/torngatd/src/api_program.rs",
         "uploads",
         &["Uploads", "torngat_uploads"],
     ),
@@ -3056,6 +3121,9 @@ const NAMED_AND_NOT_GIVEN: &[(&str, &str, &[&str])] = &[
     // Not run: the two handles on the store itself, which only the controller program has.
     ("crates/seam/src/lib.rs", "scheduling", &["Scheduling"]),
     ("crates/seam/src/lib.rs", "serving", &["Serving"]),
+    // Not run: the seam's server, which only the controller program has. It follows the lead on the
+    // scheduling program's socket.
+    ("crates/seam/src/server/mod.rs", "serve", &["Scheduling"]),
     // What each caller has, by the caller: this program connects as `Caller::Tenant`.
     ("crates/seam/src/bounds.rs", "of", CALLERS),
     ("crates/seam/src/lib.rs", "reads", CALLERS),
@@ -3067,7 +3135,7 @@ const CALLERS: &[&str] = &["Platform", "Scheduling", "Serving"];
 
 /// The words of `t` that name what the nodes' side of the serving program has: the links to nodes and
 /// when they were heard, their index, the control and the join endpoint, the boot attestations' relay, the
-/// liveness stream, what that program says of itself, and another caller than the customers'.
+/// liveness stream, what that program says of itself, and a caller but the customers'.
 fn names_a_link_or_an_endpoint(t: &[Tok]) -> BTreeSet<&str> {
     const WORDS: &[&str] = &[
         "Links",
@@ -3084,7 +3152,7 @@ fn names_a_link_or_an_endpoint(t: &[Tok]) -> BTreeSet<&str> {
         "HeardThrough",
         "bind_heard",
         "bind_consoles",
-        "show_scheduler",
+        "with_scheduler_says",
         "report_serving",
     ];
     let words = t.iter().filter_map(|x| match x {
@@ -3134,10 +3202,96 @@ fn the_customers_program_names_no_link_and_no_endpoint() {
         assert!(seen.contains(w), "{w}: {seen:?}");
     }
 
-    let mut found: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
-    let mut links: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    let (links, found, ways) = named_in_what_runs(&files, path);
+    assert_eq!(links, pins(NAMED_AND_NOT_GIVEN));
+    assert_eq!(found, pins(CUSTOMERS_PROGRAM_NAMES), "found by:\n{ways}");
+}
+
+/// What the functions of the operators' program name beside what [`CUSTOMERS_PROGRAM_NAMES`] and
+/// [`NAMED_AND_NOT_GIVEN`] have: (file, function, words).
+const OPERATORS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
+    // The clean-up of its uploads, and their directory in its state.
+    ("crates/controller/src/uploads.rs", "run", &["Uploads"]),
+    ("crates/torngatd/src/platform.rs", "state", &["Uploads"]),
+    // What each caller has, by the caller: this program connects as `Caller::Platform`.
+    ("crates/seam/src/lib.rs", "server_roles", CALLERS),
+    ("crates/torngatd/src/platform.rs", "start", &["Platform"]),
+];
+
+/// #571: the operators' program names no link to a node, no control or join endpoint and no other
+/// caller of the controller program than its own; in the functions it runs, what does is what the
+/// customers' program's pins have, and [`OPERATORS_PROGRAM_NAMES`]. With what that scan does not see.
+#[test]
+fn the_operators_program_names_no_link_and_no_endpoint() {
+    let files = read_files(&root());
+    let path = "crates/torngatd/src/platform.rs";
+    let program = files.iter().find(|f| f.path == path).expect(path);
+    let found = names_a_link_or_an_endpoint(&program.toks);
+    assert_eq!(found, ["Platform"].into());
+
+    let (links, mut found, ways) = named_in_what_runs(&files, path);
+    found.extend(links);
+    let known = [NAMED_AND_NOT_GIVEN, CUSTOMERS_PROGRAM_NAMES].map(pins);
+    found.retain(|of, words| !known.iter().any(|k| k.get(of) == Some(words)));
+    assert_eq!(found, pins(OPERATORS_PROGRAM_NAMES), "found by:\n{ways}");
+}
+
+/// #571: no program but those of the API serves a side of it: its state, its router and its listeners are
+/// named in their files alone (and one listener's in the pages' program, which has no API); and the
+/// serving program's start names no upload of its own.
+#[test]
+fn only_the_programs_of_the_api_serve_it() {
+    const WORDS: [&str; 5] = [
+        "serve_tls_until",
+        "serve_customers_until",
+        "api_incoming_of",
+        "api_listener",
+        "AppState",
+    ];
+    let files = read_files(&root());
+    let named = |f: &File| {
+        f.toks
+            .iter()
+            .any(|t| matches!(t, Tok::Ident(w) if WORDS.contains(&w.as_str())))
+    };
+    let daemon = "crates/torngatd/src/";
+    let found: BTreeSet<_> = files
+        .iter()
+        .filter(|f| named(f))
+        .filter_map(|f| f.path.strip_prefix(daemon))
+        .collect();
+    let of = [
+        "api_program.rs",
+        "platform.rs",
+        "standby_api.rs",
+        "tenant.rs",
+        "tenant/browsers.rs",
+        "web.rs",
+    ];
+    assert_eq!(found, of.into());
+    let serve = "crates/torngatd/src/serve.rs";
+    let serve = files.iter().find(|f| f.path == serve).expect(serve);
+    let found = names_a_listener_tcp_or_an_upload(&serve.toks);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// The words of a file's function: (file, function) to the words.
+type Named<'a> = BTreeMap<(&'a str, &'a str), BTreeSet<&'a str>>;
+
+/// A pinned list of (file, function, words) as [`Named`].
+fn pins(of: &[(&'static str, &'static str, &[&'static str])]) -> Named<'static> {
+    of.iter()
+        .map(|(f, g, w)| ((*f, *g), w.iter().copied().collect()))
+        .collect()
+}
+
+/// In the functions that [`reached_from`] the program's file `path`: the words of
+/// [`names_a_link_or_an_endpoint`], those of [`names_a_listener_tcp_or_an_upload`], and how each of the
+/// latter's functions was reached.
+fn named_in_what_runs<'a>(files: &'a [File], path: &str) -> (Named<'a>, Named<'a>, String) {
+    let (mut links, mut found) = (Named::new(), Named::new());
     let mut ways = String::new();
-    let reached = reached_from(&files, path);
+    let reached = reached_from(files, path);
     for (i, k) in reached.keys().copied() {
         let (f, g) = (&files[i], &files[i].funcs[k]);
         let words = names_a_link_or_an_endpoint(&f.toks[g.sig..g.body.1]);
@@ -3156,13 +3310,7 @@ fn the_customers_program_names_no_link_and_no_endpoint() {
             ways += "its own file\n";
         }
     }
-    let pins = |of: &[(&'static str, &'static str, &[&'static str])]| -> BTreeMap<_, _> {
-        of.iter()
-            .map(|(f, g, w)| ((*f, *g), w.iter().copied().collect()))
-            .collect()
-    };
-    assert_eq!(links, pins(NAMED_AND_NOT_GIVEN));
-    assert_eq!(found, pins(CUSTOMERS_PROGRAM_NAMES), "found by:\n{ways}");
+    (links, found, ways)
 }
 
 /// The words of `t` (code without comments and tests) that name a key, the CA or a link: the
@@ -3414,50 +3562,70 @@ fn the_scheduling_side_s_keys_are_on_the_seam_s_lists() {
     }
 }
 
+/// Keyspaces of which the serving program's lists hold a part alone, where the scan tells keys apart
+/// by keyspace only: (keyspace, what of it is on the list of reads, of writes). Exact, so that a part
+/// added to a list is seen here; that the program reads and writes no other is shown by the tests of
+/// its services, each on its caller's handle.
+const SERVING_PARTS: &[(&str, &[&str], &[&str])] = &[
+    ("network", &["network/allocations", "network/orgs"], &[]),
+    ("ops", &["ops/operations"], &["ops/operations"]),
+];
+
 /// S2-2: the keys the scan finds on the serving side are on the serving program's lists, the ones
-/// its handle enforces (`torngat_seam::SERVING_READS`, `SERVING_WRITES`): a family read whole
-/// (`platform/raft/`) must be readable whole.
+/// its handle enforces (`torngat_seam::SERVING_READS`, `SERVING_WRITES`), or are of a keyspace of
+/// [`SERVING_PARTS`]: a family read whole (`platform/raft/`) must be readable whole. And the reverse,
+/// since the API is no part of that program (#571): what the lists hold, its code uses. What the API
+/// touches is held by `the_api_s_sides_keys_are_on_their_callers_lists`.
 #[test]
 fn the_serving_side_s_keys_are_on_the_seam_s_lists() {
-    let (reads, _) = families(Serving);
-    let off = |found: &[String], list: &torngat_seam::List| -> Vec<String> {
-        found
+    let (reads, writes) = families(Serving);
+    let lists = [&torngat_seam::SERVING_READS, &torngat_seam::SERVING_WRITES];
+    for (i, (found, list)) in [&reads, &writes].into_iter().zip(lists).enumerate() {
+        let part = |fam: &str| {
+            let of = SERVING_PARTS.iter().find(|(keyspace, ..)| *keyspace == fam);
+            of.map(|(_, reads, writes)| [*reads, *writes][i])
+        };
+        let off: Vec<_> = found
             .iter()
-            .filter(|f| !list.holds_prefix(f.trim_end_matches('/')))
-            .cloned()
-            .collect()
-    };
-    // What each serving function that writes names, but the keys it names only in a condition.
-    let mut writes: BTreeSet<String> = BTreeSet::new();
-    for ((f, g), s) in &SCAN.sites {
-        if s.writes && sides_of(f, g).is_some_and(|x| x.contains(&Serving)) {
-            let only = |fam: &String| {
-                CONDITION_ONLY
-                    .iter()
-                    .any(|(cf, cg, c)| (*cf, *cg, *c) == (f.as_str(), g.as_str(), fam.as_str()))
-            };
-            writes.extend(s.families.iter().filter(|fam| !only(fam)).cloned());
+            .filter(|f| {
+                let whole = list.holds_prefix(f.trim_end_matches('/'));
+                !whole && part(f).is_none_or(<[_]>::is_empty)
+            })
+            .collect();
+        assert!(off.is_empty(), "{i}: off the list: {off:?}");
+        assert!(list.but.is_empty(), "{i}: {:?}", list.but);
+        // Each place of the list is one that the code touches, by its family or as a part.
+        let unused: Vec<_> = list
+            .allowed
+            .iter()
+            .filter(|a| {
+                let keyspace = a.split('/').next().unwrap_or_default();
+                let of = part(keyspace).is_some_and(|parts| parts.contains(a));
+                !found.iter().any(|f| f == *a || (of && f == keyspace))
+            })
+            .collect();
+        assert!(unused.is_empty(), "{i}: on the list and unused: {unused:?}");
+        for (keyspace, ..) in SERVING_PARTS {
+            let of = |a: &&&str| a.split('/').next() == Some(keyspace);
+            let held: Vec<_> = list.allowed.iter().filter(of).copied().collect();
+            assert_eq!(part(keyspace), Some(&held[..]), "{i}: {keyspace}");
         }
     }
-    let writes: Vec<String> = writes.into_iter().collect();
-    let reads_off = off(&reads, &torngat_seam::SERVING_READS);
-    let writes_off = off(&writes, &torngat_seam::SERVING_WRITES);
-    assert!(
-        reads_off.is_empty() && writes_off.is_empty(),
-        "read off the list: {reads_off:?}; written off the list: {writes_off:?}"
-    );
-    // Each key named only in a condition: of a serving function that writes and names it,
-    // readable (the handle checks a condition against the read list) and not writable (were it,
-    // the entry would hide a real write from the check above).
+    // Each key that a function of the API names only in a condition: of one that writes and names it,
+    // readable by the operators' caller, whose routes they are (the handle checks a condition against
+    // the read list), and not writable (were it, the entry would hide a real write from the check of
+    // the API's keys).
+    let operators = Caller::Platform;
     for (f, g, fam) in CONDITION_ONLY {
         let site = SCAN.sites.get(&(f.to_string(), g.to_string()));
         assert!(
             site.is_some_and(|s| s.writes && s.families.contains(*fam)),
             "{f} {g}: no longer a write that names {fam}"
         );
-        assert!(torngat_seam::SERVING_READS.holds_prefix(fam), "{fam}");
+        assert_eq!(api_sides(f), [operators], "{f}");
+        assert!(operators.reads().holds_prefix(fam), "{fam}");
         assert!(
-            !torngat_seam::SERVING_WRITES.holds_prefix(fam),
+            !operators.writes().holds_prefix(fam),
             "{fam} is writable: not a condition only"
         );
     }
@@ -3569,6 +3737,24 @@ fn the_api_s_sides_keys_are_on_their_callers_lists() {
         "off its side's list, or listed and gone"
     );
     assert!(seen.iter().all(|n| *n > 10), "{seen:?}");
+    // What the API's programs run outside the API's own crate (the members' records, the clean-up of
+    // uploads, what is on a node): on the lists of one of the two.
+    let mut others = 0;
+    for ((f, g), s) in &SCAN.sites {
+        let of_api = sides_of(f, g).is_some_and(|sides| sides.contains(&Api));
+        if !of_api || !api_sides(f).is_empty() {
+            continue;
+        }
+        others += 1;
+        for family in &s.families {
+            let held = [Caller::Tenant, Caller::Platform].iter().any(|c| {
+                on(c.reads(), family)
+                    && (!s.writes || on(c.writes(), family) || on(c.deletes_only(), family))
+            });
+            assert!(held, "{f} {g}: {family} is off both lists");
+        }
+    }
+    assert!(others > 10, "{others}");
 }
 
 /// Why the operators' caller does not hold what the writes of instances and volumes name: it writes
@@ -3776,8 +3962,8 @@ fn each_unbuilt_operation_is_listed_with_the_pr_that_builds_it() {
         let by = BUILT_BY.iter().find(|(o, _)| o == op).map(|(_, p)| *p);
         assert_eq!(by, Some(*pr), "{f} {g}: {op} is built by {by:?}");
         assert!(
-            sides_of(f, g).is_some_and(|s| s.iter().all(|x| matches!(x, Serving | Op(_)))),
-            "{f} {g}: not of the serving side or an operation"
+            sides_of(f, g).is_some_and(|s| s.iter().all(|x| matches!(x, Serving | Api | Op(_)))),
+            "{f} {g}: not of the serving side, the API or an operation"
         );
     }
 }
@@ -4203,10 +4389,16 @@ fn an_iam_key_is_its_part_or_the_whole_keyspace() {
         let site = &sites[&(path.to_string(), function.to_string())];
         assert!(site.writes, "{function}");
         for fam in &site.families {
-            let pinned = [SERVING_READS, SERVING_WRITES].map(|l| l.contains(&fam.as_str()));
+            // Of the API alone since #571: the serving program holds nothing of `iam`. By the key
+            // itself, as the customers' write of `iam/orgs` leaves the platform's organization out.
+            let pinned = [API_READS, API_WRITES].map(|l| l.contains(&fam.as_str()));
             assert_eq!(pinned, listed, "{function}: {fam}");
+            let api = [Caller::Tenant, Caller::Platform];
+            let held = [Caller::reads, Caller::writes]
+                .map(|list| api.iter().any(|c| list(*c).holds_key(fam)));
+            assert_eq!(held, listed, "{fam}");
             let seam = [&torngat_seam::SERVING_READS, &torngat_seam::SERVING_WRITES];
-            assert_eq!(seam.map(|l| l.holds_prefix(fam)), listed, "{fam}");
+            assert_eq!(seam.map(|l| l.holds_prefix(fam)), [false; 2], "{fam}");
         }
         assert_eq!(site.families.len(), 1, "{function}");
     }
@@ -4473,6 +4665,18 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
     ),
     ("crates/store/src/lib.rs", "torngat", 1, "the Raft group"),
     (
+        "crates/torngatd/src/agent_side.rs",
+        "platform",
+        1,
+        "the command of the operators' program",
+    ),
+    (
+        "crates/torngatd/src/seam_sockets.rs",
+        "platform",
+        1,
+        "the directory of the operators' program's socket",
+    ),
+    (
         "crates/torngatd/src/backup.rs",
         "platform",
         2,
@@ -4552,7 +4756,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/cli/src/login.rs", "refuse_the_platform_s"),
     // Whose API is asked who the caller is.
     ("crates/cli/src/session.rs", "whoami"),
-    ("crates/controller/src/local_channel.rs", "keeper"),
+    ("crates/controller/src/local_channel.rs", "of"),
     ("crates/iam/src/decide.rs", "outside_of"),
     ("crates/iam/src/session.rs", "is_local_whole_or_not"),
     // The load tool, which is in no release: where it asks, and with whose key.

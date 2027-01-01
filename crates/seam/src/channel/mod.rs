@@ -1,12 +1,14 @@
-//! The local channel between the program that serves customers and the node-facing one (#571 AS-4;
+//! The local channel between a program that serves the API and the node-facing one (#571 AS-4;
 //! `console.proto`), over two Unix sockets bound as the seam's are ([`crate::server::Socket`]).
 //! Each program serves its own socket and asks on the other's. The API's form that asks for consoles
 //! here is `torngat_apiserver::Consoles::by_channel`.
 //!
 //! - **Consoles** ([`consoles`]): the node-facing program serves them, on [`CONSOLE_SOCKET`], to
-//!   the customers' program. The server is told an instance's names and nothing of its node: what
+//!   an API program, each on a socket of its own. The server is told an instance's names and nothing of its node: what
 //!   it serves ([`consoles::Consoles`]) reads the records itself. A session ends on both sides when
 //!   either ends it, stops or is gone.
+//! - **The instances on a node** ([`on_nodes`]): the node-facing program tells the operators' program
+//!   what its node index holds, on that program's socket of the consoles.
 //! - **Finished uploads** ([`uploads`]): an API program serves its own, on [`UPLOADS_SOCKET`], to
 //!   the node-facing one, whose reader goes on at its offset after a break and never gives a part
 //!   of a file as the whole.
@@ -20,6 +22,7 @@
 //! nobody reads does not stop the others.
 
 pub mod consoles;
+pub mod on_nodes;
 pub mod uploads;
 
 #[cfg(test)]
@@ -43,7 +46,8 @@ use torngat_proto::http2::{KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT};
 use crate::local::{Names, warns};
 use crate::server::SOCKET_MODE;
 
-/// The consoles' socket in its directory (the node-facing program's, of the customers' group).
+/// The consoles' socket in its directory (the node-facing program's, of the group of the program it is
+/// for).
 pub const CONSOLE_SOCKET: &str = "console.sock";
 
 /// The finished uploads' socket in its directory (an API program's, of the node-facing group).

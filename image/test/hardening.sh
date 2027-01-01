@@ -113,15 +113,15 @@ runs_bounded() {
   got=$(guest readlink "/proc/$pid/ns/ipc")
   [ -n "$got" ] && [ "$got" != "$host_ipc" ] || fail "$name is in the host's IPC namespace"
 }
-# S6-N1, S8-N1 (#144 S2-6e, S2-8c, S2-8d; #571): the four programs, on every kind of member: each runs as
+# S6-N1, S8-N1 (#144 S2-6e, S2-8c, S2-8d; #571): the five programs, on every kind of member: each runs as
 # its own user, with no capability, no new privileges, its system call filter, an IPC namespace of
 # its own and no shared memory of the host's; it writes in its own places only, and neither opens
 # nor lists what the others keep. The scheduling program has no network. After scenario_unit set
 # $services (whether the controller's services run here).
 check_programs() {
   local ctl=$ctl_dir srv=/var/lib/torngat-controller-serve run=/run/torngat-controller
-  local ten=/var/lib/torngat-controller-tenant
-  local users="torngat-controller torngat-serving torngat-scheduling torngat-tenant"
+  local ten=/var/lib/torngat-controller-tenant plat=/var/lib/torngat-controller-platform
+  local users="torngat-controller torngat-serving torngat-scheduling torngat-platform torngat-tenant"
   local host_ipc host_net name user pid uid got places d f owner want_ports
   host_ipc=$(guest readlink /proc/1/ns/ipc) && host_net=$(guest readlink /proc/1/ns/net) ||
     fail "cannot read the host's namespaces"
@@ -137,14 +137,15 @@ check_programs() {
       got=$(grep -vE "^$d(/|\$)" <<<"$got" || true)
     done
     [ -z "$got" ] || fail "torngat-$name may write in $(xargs <<<"$got")"
-    for d in $ctl $srv $ten; do
+    for d in $ctl $srv $plat $ten; do
       [[ " $places " != *" $d "* ]] || continue
       got=$(guest "ls -l /proc/$pid/fd") || fail "cannot read the descriptors of torngat-$name"
       ! grep -q " $d/" <<<"$got" || fail "torngat-$name has a file of $d open"
     done
   done 3<<EOF
-controller torngat-controller $ctl $run/serve $run/schedule $run/tenant
-controller-serve torngat-serving $srv $run/heard $run/console
+controller torngat-controller $ctl $run/serve $run/schedule $run/platform $run/tenant
+controller-serve torngat-serving $srv $run/heard $run/console-platform $run/console
+controller-platform torngat-platform $plat $run/uploads-platform
 controller-tenant torngat-tenant $ten $run/uploads-tenant
 controller-schedule torngat-scheduling
 EOF
@@ -153,8 +154,9 @@ EOF
   while read -r owner d f <&3; do
     [ "$(guest stat -c '%U:%G %a' "$d")" = "$owner:$owner 700" ] || fail "$d is not $owner:$owner 0700"
     as_user "$owner" "ls $d" >/dev/null || fail "$owner cannot list $d (the control)"
-    # Only a member without the controller's services may lack the CA's key, and the customers' API's.
-    if { [ "$f" = "$ca_key" ] || [ "$f" = "$ten/tls/api.key" ]; } && [ "$services" = 0 ] && ! guest test -e "$f"; then
+    # Only a member without the controller's services may lack the CA's key, the control endpoint's and the
+    # customers' API's.
+    if [ "$f" != "$plat/tls/platform-api.key" ] && [ "$services" = 0 ] && ! guest test -e "$f"; then
       note "no $f: a member without the controller's services (7443 does not listen)"
       f=
     else
@@ -169,10 +171,13 @@ EOF
     done
   done 3<<EOF
 torngat-controller $ctl $ca_key
-torngat-serving $srv $srv/tls/platform-api.key
+torngat-serving $srv $srv/tls/controller.key
+torngat-platform $plat $plat/tls/platform-api.key
 torngat-tenant $ten $ten/tls/api.key
 EOF
-  ! guest test -e $srv/tls/api.key || fail "the serving program still has a key of the customers' API (#571)"
+  for f in tls/api.key tls/platform-api.key uploads; do
+    ! guest test -e "$srv/$f" || fail "the serving program still has $f of the API (#571)"
+  done
   # The scheduling program: a network namespace of its own, the loopback alone in it, nobody
   # listening.
   got=$(guest readlink "/proc/$pid/ns/net")
@@ -199,7 +204,16 @@ EOF
     { [ "$services" = 1 ] && [ "$owner" = "8443 8446" ] && guest test -e /etc/torngat/names; } ||
     fail "torngat-controller-tenant listens on ports '$owner': $got"
   [ "$(awk '$4 ~ /:(8080|8443)$/' <<<"$got" | wc -l)" = "$services" ] || fail "another program has a port of the customers' API: $got"
-  ok "the four programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program; the customers' listener the customers' program's alone"
+  # The operators' API's two (the default ports) are the operators' program's, on every member, and its only
+  # ones; what nodes reach is the serving program's, which has no other.
+  pid=$(guest systemctl show -P MainPID torngat-controller-platform.service)
+  owner=$(awk -v p="pid=$pid," 'index($0, p) { sub(/.*:/, "", $4); print $4 }' <<<"$got" | sort | xargs)
+  [ "$owner" = "8081 8444" ] || fail "torngat-controller-platform listens on ports '$owner': $got"
+  [ "$(awk '$4 ~ /:(8081|8444)$/' <<<"$got" | wc -l)" = 2 ] || fail "another program has a port of the operators' API: $got"
+  pid=$(guest systemctl show -P MainPID torngat-controller-serve.service)
+  owner=$(awk -v p="pid=$pid," 'index($0, p) { sub(/.*:/, "", $4); print $4 }' <<<"$got" | sort | xargs)
+  [ "$owner" = "$([ "$services" = 0 ] || echo "7443 7444")" ] || fail "torngat-controller-serve listens on ports '$owner': $got"
+  ok "the five programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program; each side of the API its own program's listeners alone, and the nodes' the serving program's"
 }
 
 # The formula program (#561), where the extension has it, in each of its two units (UNIT; OTHER, #559):
@@ -318,7 +332,7 @@ scenario_unit() {
     fail "/run/torngat-controller is not root:root 0755"
   listens=$(guest "ss -Hltn 'sport = :7443'") || fail "cannot read the node's listening ports"
   if [ -n "$listens" ]; then services=1; else services=0; fi
-  # The local channel's two directories (#571), each its server's, for its client's group.
+  # The local channel's four directories (#571), each its server's, for its client's group.
   local owner
   while read -r d owner group <&3; do
     [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "$owner:$group 2750" ] ||
@@ -327,14 +341,17 @@ scenario_unit() {
     [ "$got" = "$([ "$services" = 0 ] || echo "socket $owner:$group 660")" ] ||
       fail "the sockets of /run/torngat-controller/$d: '$got'"
   done 3<<EOF
+console-platform torngat-serving torngat-platform
 console torngat-serving torngat-tenant
+uploads-platform torngat-platform torngat-serving
 uploads-tenant torngat-tenant torngat-serving
 EOF
-  for d in serve schedule tenant; do
+  for d in serve schedule platform tenant; do
     # Each of the group of the one user its socket admits (#144 S2-8c).
     case $d in
       serve) group=torngat-serving ;;
       schedule) group=torngat-scheduling ;;
+      platform) group=torngat-platform ;;
       tenant) group=torngat-tenant ;;
     esac
     [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "torngat-controller:$group 2750" ] ||
@@ -344,8 +361,8 @@ EOF
         fail "the seam's $d socket is not torngat-controller:$group 0660"
     elif [ "$services" = 1 ]; then
       fail "no seam socket in /run/torngat-controller/$d though the controller's services run (7443 listens)"
-    elif [ "$d" = serve ]; then
-      fail "no seam socket in /run/torngat-controller/serve: a member without the services has one too"
+    elif [ "$d" = serve ] || [ "$d" = platform ]; then
+      fail "no seam socket in /run/torngat-controller/$d: a member without the services has one too"
     else
       note "no seam socket in /run/torngat-controller/$d: a member without the controller's services (7443 does not listen)"
     fi
@@ -838,8 +855,8 @@ scenario_rootdev() {
 
 # S6-N5 (#144 S2-6f): on a member the serving program's wipe, started by hand, fails and removes
 # nothing (its unit asserts that the controller program's member directory is gone); on a node that
-# holds no membership it empties the directory, as its own user, and so does the customers' program's
-# (#571).
+# holds no membership it empties the directory, as its own user, and so do the operators' and the
+# customers' program's (#571).
 scenario_wipe() {
   local dir=/var/lib/torngat-controller-serve unit=torngat-controller-serve-wipe.service before t=0
   local member said rc=0 name user
@@ -881,6 +898,7 @@ scenario_wipe() {
       ok "S6-N5: with no membership $unit empties its program's directory"
     done 3<<EOF
 serve torngat-serving
+platform torngat-platform
 tenant torngat-tenant
 EOF
   fi

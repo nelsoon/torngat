@@ -33,20 +33,19 @@ use torngat_apiserver::web::WebInterface;
 use torngat_apiserver::{AppState, Consoles, Customers, CustomersApi, Formulas, SignIns};
 use torngat_controller::uploads::{UPLOADS_EVERY, run_for_projects};
 use torngat_controller::{CertSlot, Stop};
-use torngat_members::leader::{
-    CONFIRM_APPLY, CONFIRM_EVERY, CONFIRM_QUORUM, Current, FOLLOW_EVERY, Leader, confirm_lead,
-    follow_leader,
-};
+use torngat_members::leader::{Current, Leader};
 use torngat_oidc::ProviderKeys;
 use torngat_pki::ServerRole;
 use torngat_seam::channel::{CONSOLE_SOCKET, consoles, uploads::Server};
 use torngat_seam::client::Client;
 use torngat_seam::{Caller, Seam};
 
+use crate::api_program::{Serves, api_listener, follow, log_places, uploads};
 use crate::seam_sockets::{
-    CONSOLES, Reach, SERVING_USER, TENANT, TENANT_USER, bind_uploads, channel, fault,
+    CONSOLES, Reach, SERVING_USER, TENANT, TENANT_UPLOADS, TENANT_USER, bind_uploads, channel,
+    fault,
 };
-use crate::serve::{Running, Serves, TLS_DIR, api_listener, live, log_places};
+use crate::serve::{Running, TLS_DIR, live};
 use crate::sites::{Certificate, Names};
 use crate::{Res, certs};
 
@@ -171,7 +170,7 @@ async fn services(a: &Args, web: Option<Web>, client: Client) -> Res<Running> {
     let tls = a.data.join(TLS_DIR);
     crate::private_dir(&tls)?;
     certs::drop_other_clusters(&tls, &ca_der)?;
-    let uploads = crate::serve::uploads(&a.data).await?;
+    let uploads = uploads(&a.data).await?;
     if let Some(warning) = crate::api_tls_warning(a.api_tls, client.peer_address()) {
         tracing::warn!(api_tls = %a.api_tls, "{warning}");
     }
@@ -186,7 +185,7 @@ async fn services(a: &Args, web: Option<Web>, client: Client) -> Res<Running> {
     let cert = certs::ServerCert::load_or_issue(&tls, ServerRole::Api, &asker, now).await?;
     let slot = cert.slot()?;
 
-    let finished = bind_uploads(test)?;
+    let finished = bind_uploads(test, TENANT_UPLOADS)?;
     let nodes = channel(test, CONSOLES, CONSOLE_SOCKET, SERVING_USER)?;
     let places = Places::default();
     let state = AppState::customers(Customers {
@@ -253,18 +252,6 @@ async fn services(a: &Args, web: Option<Web>, client: Client) -> Res<Running> {
         tasks,
         stop,
     })
-}
-
-/// Keeps `current` with the leader, or as the leader: both halves, since this program has no node
-/// index to record that `client`'s store was confirmed as the leader. A console of a leader cut off
-/// from its quorum ends by it.
-async fn follow(client: Client, current: Current) -> String {
-    let confirm = || client.confirm_leader_index_within(CONFIRM_QUORUM, CONFIRM_APPLY);
-    tokio::select! {
-        () = follow_leader(current.clone(), FOLLOW_EVERY) => {}
-        () = confirm_lead(current, CONFIRM_EVERY, confirm) => {}
-    }
-    "following the leader stopped".into()
 }
 
 /// The customers' API's listener for programs, opened now at `at`, presenting `slot`, and served once the

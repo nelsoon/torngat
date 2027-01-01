@@ -18,7 +18,8 @@
 //! State directory layout. The root is 0711 (others may traverse, not list: the unprivileged QEMU
 //! user must reach `instances/`); everything secret is in 0700 directories as 0600 files. The
 //! controller program's part (`pki` to `member` below) is in a directory of its own, and so are the
-//! serving program's and the customers' program's (a `tls` and an `uploads` in each):
+//! serving program's (a `tls`), the operators' and the customers' program's (a `tls` and an `uploads` in
+//! each):
 //! ```text
 //! node.json           role, node name, controller address, membership of the store (written last:
 //!                     marks setup done)
@@ -29,9 +30,10 @@
 //! store/              replicated store, and its cluster uid (`cluster`) — members of the store only
 //! member/             peer.pem, a non-voting member's peer certificate — those members only
 //! instances/          workload runtime state
-//! tls/                controller.pem, platform-api.pem (chains) and their keys — the serving
-//!                     program's; api.pem and its key — the customers' program's
-//! uploads/            image uploads: the platform's — the serving program's; projects' — the
+//! tls/                controller.pem (chain) and its key — the serving program's;
+//!                     platform-api.pem and its key — the operators'; api.pem and its key — the
+//!                     customers' program's
+//! uploads/            image uploads: the platform's — the operators' program's; projects' — the
 //!                     customers' program's
 //! ```
 
@@ -49,11 +51,13 @@ use torngat_api::Name;
 use torngat_pki::{Ca, ServerRole};
 
 mod agent_side;
+mod api_program;
 mod backup;
 mod boot;
 mod certs;
 mod hidden;
 mod kept;
+mod known_members;
 mod meeting;
 mod member;
 mod member_key;
@@ -61,6 +65,7 @@ mod node_key;
 mod offline;
 mod own_ak;
 mod own_certs;
+mod platform;
 mod program;
 mod promotion;
 mod recover;
@@ -113,12 +118,22 @@ fn parse_loopback(s: &str) -> Result<SocketAddr, String> {
 }
 
 /// Refuses a flag of the customers' listeners given to `serve`, which had them before #571: an
-/// address that an operator chose must not silently stop being used.
+/// address that an operator chose must not silently stop being used. [`moved_to_platform`] does so for
+/// the operators' listeners.
 fn moved_to_tenant(_: &str) -> Result<std::convert::Infallible, String> {
     Err(
         "the customers' API has a program of its own: give --api-tls to `torngatd tenant`, \
          in a drop-in of torngat-controller-tenant.service, and take it out of the one of \
           torngat-controller-serve.service"
+            .into(),
+    )
+}
+
+fn moved_to_platform(_: &str) -> Result<std::convert::Infallible, String> {
+    Err(
+        "the operators' API has a program of its own: give --platform-api and --platform-api-tls \
+         to `torngatd platform`, in a drop-in of torngat-controller-platform.service, and take \
+         them out of the one of torngat-controller-serve.service"
             .into(),
     )
 }
@@ -489,36 +504,30 @@ enum Cmd {
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
-        /// Tests only: the seam's socket directories are DIR/serve, DIR/schedule and DIR/tenant,
+        /// Tests only: the seam's socket directories are DIR/serve, /schedule, /platform and /tenant,
         /// made by this program (mode 2750, its own group), and its sockets admit its own user.
-        /// Without it (a node): /run/torngat-controller/serve, /schedule and /tenant, made by root
-        /// steps of its unit, for the users torngat-serving, torngat-scheduling and
-        /// torngat-tenant.
+        /// Without it (a node): those of /run/torngat-controller, made by root steps of its unit, for
+        /// the users torngat-serving, torngat-scheduling, torngat-platform and torngat-tenant.
         #[arg(long, value_name = "DIR", hide = true)]
         seam_dir: Option<PathBuf>,
     },
-    /// The serving program (#144 S2-6e): the operators' API, the control and join endpoints of a
-    /// controller, or the operators' API of a member of the store that does not run the controller's
-    /// services. Run by `torngat-controller-serve.service` as the user torngat-serving, never as
+    /// The serving program (#144 S2-6e): the control and join endpoints of a controller; on a member of
+    /// the store that does not run the controller's services it waits. Run by `torngat-controller-serve.service` as the user torngat-serving, never as
     /// root; it asks the controller program over its sockets, and opens nothing until that one
     /// answers.
     Serve {
-        /// Its state directory: its server keys and certificates, the platform's image uploads.
+        /// Its state directory: its server key and certificate.
         #[arg(long, default_value = "/var/lib/torngat-controller-serve")]
         data: PathBuf,
         /// Moved to `torngatd tenant`: refused here.
         #[arg(long, hide = true, value_parser = moved_to_tenant)]
         api_tls: Option<std::convert::Infallible>,
-        /// The operators' API's listener on this machine (`/v1/platform/...`), with TLS: a loopback
-        /// address only, with no limit on refused requests.
-        #[arg(long, default_value = "127.0.0.1:8081", value_parser = parse_loopback)]
-        platform_api: SocketAddr,
-        /// The operators' API's listener for operators on other machines, with TLS; it cannot be
-        /// turned off. Default: this member's peer address, port 8444. Both of its listeners
-        /// present `tls/platform-api.pem`, from the cluster CA, for `platform.torngat`. One that
-        /// cannot be opened is tried again every 30 s, and nothing else waits for it.
-        #[arg(long, value_name = "ADDR")]
-        platform_api_tls: Option<SocketAddr>,
+        /// Moved to `torngatd platform`: refused here.
+        #[arg(long, hide = true, value_parser = moved_to_platform)]
+        platform_api: Option<std::convert::Infallible>,
+        /// As --platform-api.
+        #[arg(long, hide = true, value_parser = moved_to_platform)]
+        platform_api_tls: Option<std::convert::Infallible>,
         /// Control endpoint for agents.
         #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
         control: SocketAddr,
@@ -538,6 +547,30 @@ enum Cmd {
     /// program and hears of the nodes from the serving program, over their sockets, and opens
     /// nothing until the controller program answers.
     Schedule {
+        /// Ends when its standard input closes (the agent that started it as a child is gone).
+        #[arg(long, hide = true)]
+        with_parent: bool,
+        /// Tests only: the controller program's --seam-dir, run by this program's own user.
+        #[arg(long, value_name = "DIR", hide = true)]
+        seam_dir: Option<PathBuf>,
+    },
+    /// The operators' program (#571): the operators' API in a process of its own, on every member of
+    /// the store. Run by `torngat-controller-platform.service` as the user torngat-platform, never as root; it asks the
+    /// controller program over its socket, and opens nothing until that one answers.
+    Platform {
+        /// Its state directory: its server key and certificate, the platform's image uploads.
+        #[arg(long, default_value = platform::DATA)]
+        data: PathBuf,
+        /// The operators' API's listener on this machine (`/v1/platform/...`), with TLS: a loopback
+        /// address only, with no limit on refused requests.
+        #[arg(long, default_value = "127.0.0.1:8081", value_parser = parse_loopback)]
+        platform_api: SocketAddr,
+        /// The operators' API's listener for operators on other machines, with TLS; it cannot be
+        /// turned off. Default: this member's peer address, port 8444. Both of its listeners
+        /// present `tls/platform-api.pem`, from the cluster CA, for `platform.torngat`. One that
+        /// cannot be opened is tried again every 30 s, and nothing else waits for it.
+        #[arg(long, value_name = "ADDR")]
+        platform_api_tls: Option<SocketAddr>,
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
@@ -611,6 +644,13 @@ enum Cmd {
     #[command(name = "serve-wipe", hide = true)]
     ServeWipe {
         #[arg(long, default_value = "/var/lib/torngat-controller-serve")]
+        data: PathBuf,
+    },
+    /// Empties what an ended membership left in the operators' program's directory, as `serve-wipe`
+    /// does the serving program's. Run by `torngat-controller-platform-wipe.service`.
+    #[command(name = "platform-wipe", hide = true)]
+    PlatformWipe {
+        #[arg(long, default_value = platform::DATA)]
         data: PathBuf,
     },
     /// Empties what an ended membership left in the customers' program's directory, as `serve-wipe`
@@ -1781,14 +1821,15 @@ async fn run(
     // the socket the program asks on.
     let (stop_membership, membership_stopped) = tokio::sync::watch::channel(false);
     let (stop_serving, mut serving_stopped) = tokio::sync::watch::channel(false);
-    // Whether the controller's directory, the serving program's or the customers' program's is
-    // there (`/var/lib/torngat-controller`, and that with `-serve` and `-tenant`, beside
+    // Whether the controller's directory or one of the other programs' is there
+    // (`/var/lib/torngat-controller`, and that with `-serve`, `-platform` and `-tenant`, beside
     // `/var/lib/torngat`): a node that never was a member has none, and the agent has none made
     // for it (the wipes' units would make them). Their metadata alone: the agent opens nothing in
     // them.
     let cdata = controller_dir(&data)?;
     let leftovers = may_exist(&cdata)
         || may_exist(&agent_side::serving_dir(&cdata))
+        || may_exist(&agent_side::platform_dir(&cdata))
         || may_exist(&agent_side::tenant_dir(&cdata));
     let supervised = supervisor(&data, socket, child)?;
     // What the node reports of its membership (`status.membership`), in its first registration
@@ -2001,18 +2042,6 @@ fn child_flags(
         }
     }
     flags
-}
-
-/// Where the serving program listens ([`serve`]): the operators' API (`platform_api`,
-/// `platform_api_tls`; no network one given: this member's peer address, [`platform_address`]) and
-/// the nodes' endpoints; on a member that does not run the controller's services, the operators'
-/// two only.
-#[derive(Clone, Copy)]
-struct Addresses {
-    platform_api: SocketAddr,
-    platform_api_tls: Option<SocketAddr>,
-    control: SocketAddr,
-    join: SocketAddr,
 }
 
 /// How long a controller whose services cannot start waits before it tries again, unless the
@@ -2822,6 +2851,8 @@ impl Services {
                 Err(format!("seam server (serving) stopped: {r:?}").into()),
             r = &mut self.seam.scheduling =>
                 Err(format!("seam server (scheduling) stopped: {r:?}").into()),
+            r = &mut self.seam.platform =>
+                Err(format!("seam server (operators) stopped: {r:?}").into()),
             r = ended(&mut self.seam.tenant) =>
                 Err(format!("seam server (customers) stopped: {r:?}").into()),
             s = ending.any() => return s,
@@ -2902,14 +2933,17 @@ struct KeysSide {
 
 /// What the controller program's seam servers serve (#144 S2-6d): on the serving socket, the
 /// controller's own handle (its operations that sign and `Volume.Key`, with one table of open TPM
-/// challenges) with this node and its backup; on the scheduling socket, the scheduling code's
-/// handle; on the customers' program's, the first of these under that caller's lists, without the
-/// backup and `Volume.Key` ([`torngat_seam::Seam::for_customers`]); and beside each, the peer
+/// challenges) with this node; on the scheduling socket, the scheduling code's handle; on the
+/// operators' program's, the first of these under that caller's lists, without `Volume.Key` and with
+/// the backup ([`torngat_seam::Seam::for_operators`]); on the customers' program's, without either
+/// ([`torngat_seam::Seam::for_customers`]); and beside each, the peer
 /// transport's read index, the member records, the cluster's uid and the CA's certificate. The
-/// serving socket carries the boot attestation's `relay`, the one the controller was given.
+/// serving socket carries the boot attestation's `relay`, the one the controller was given. What the
+/// scheduling program says of its scheduler is given out on the operators' socket ([`KeysSide::seam`]).
 struct SeamHandles {
     serving: torngat_seam::Seam,
     scheduling: torngat_seam::Seam,
+    platform: torngat_seam::Seam,
     tenant: torngat_seam::Seam,
     source: Arc<dyn torngat_members::leader::ReadIndexed>,
     records: torngat_members::leader::Records,
@@ -2983,11 +3017,13 @@ async fn start_keys_side(
         cluster: *uid,
     });
     let seam = SeamHandles {
-        serving: ctl
+        serving: ctl.seam.clone().with_node(node.clone()),
+        platform: ctl
             .seam
             .clone()
             .with_node(node.clone())
-            .with_backup_operations(backups),
+            .with_backup_operations(backups)
+            .for_operators(),
         tenant: ctl.seam.clone().with_node(node.clone()).for_customers(),
         scheduling: ctl.scheduling_seam(),
         source: Arc::new(torngat_peer::read::ReadIndexClient::new(
@@ -3072,9 +3108,9 @@ impl KeysSide {
         program: torngat_seam::server::Program,
     ) -> Res<seam_sockets::SeamServers> {
         let h = &self.seam;
-        let server = |seam: &torngat_seam::Seam| {
+        let server = |seam: torngat_seam::Seam| {
             torngat_seam::server::Server::new(
-                seam.clone(),
+                seam,
                 h.source.clone(),
                 h.records.clone(),
                 h.cluster,
@@ -3082,13 +3118,17 @@ impl KeysSide {
                 program,
             )
         };
-        let serving = server(&h.serving)?.with_relay(h.relay.clone());
-        let scheduling = server(&h.scheduling)?;
-        let tenant = server(&h.tenant)?;
+        // One, made as the sockets are bound: the time without a scheduling program counts from now.
+        let says = torngat_seam::SchedulerSays::default();
+        let serving = server(h.serving.clone())?.with_relay(h.relay.clone());
+        let platform = server(h.platform.clone().with_scheduler_says(says.clone()))?;
+        let scheduling = server(h.scheduling.clone().with_scheduler_says(says))?;
+        let tenant = server(h.tenant.clone())?;
         let sockets = at.bind()?;
         Ok(seam_sockets::SeamServers {
             serving: (serving, sockets.serving),
             scheduling: (scheduling, sockets.scheduling),
+            platform: (platform, sockets.platform),
             tenant: sockets.tenant.map(|s| (tenant, s)),
         })
     }
@@ -3640,22 +3680,17 @@ async fn main_async() -> Res<()> {
         Cmd::Serve {
             data,
             api_tls: _,
-            platform_api,
-            platform_api_tls,
+            platform_api: _,
+            platform_api_tls: _,
             control,
             join,
             with_parent,
             seam_dir,
         } => {
-            let at = Addresses {
-                platform_api,
-                platform_api_tls,
-                control,
-                join,
-            };
             serve::serve(serve::Args {
                 data,
-                at,
+                control,
+                join,
                 with_parent,
                 seam_dir,
             })
@@ -3673,6 +3708,23 @@ async fn main_async() -> Res<()> {
         }
         Cmd::ControllerWipe { data, socket } => program::wipe(data, socket).await,
         Cmd::ServeWipe { data } => serve_wipe::wipe(&data),
+        Cmd::Platform {
+            data,
+            platform_api: api,
+            platform_api_tls: api_tls,
+            with_parent,
+            seam_dir,
+        } => {
+            platform::platform(platform::Args {
+                data,
+                api,
+                api_tls,
+                with_parent,
+                seam_dir,
+            })
+            .await
+        }
+        Cmd::PlatformWipe { data } => serve_wipe::wipe_platform(&data),
         Cmd::Tenant {
             data,
             api_tls,
@@ -4699,8 +4751,9 @@ mod tests {
         ));
         let scheduling = scheduling.expect("an explicit TimeoutStopSec in seconds");
         assert_eq!(scheduling + serving + parts, Duration::from_secs(109));
-        // The customers' program's, stopped before both too, beside the scheduling program (#571):
-        // neither unit names the other, so neither stop waits and the longer of the two counts.
+        // The operators' and the customers' program's, stopped before both too, beside the scheduling
+        // program (#571): none of the three units names another, so no stop waits and the longest of
+        // the three counts.
         let units = [
             include_str!(
                 "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-tenant.service"
@@ -4708,8 +4761,13 @@ mod tests {
             include_str!(
                 "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-schedule.service"
             ),
+            include_str!(
+                "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-platform.service"
+            ),
         ];
         let tenant = timeout(units[0]).expect("an explicit TimeoutStopSec in seconds");
+        let platform = timeout(units[2]).expect("an explicit TimeoutStopSec in seconds");
+        assert!(platform <= scheduling && serve::STOP_LIMIT < platform);
         // The formula program's stop comes after the customers' program's, its only client (#561). Its
         // unit for conditions has the same lines and does not name it
         // (`the_unit_for_conditions_is_the_first_but_for_its_name_and_its_view`): both stop at once.
@@ -4725,10 +4783,14 @@ mod tests {
             include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngat-web.service");
         let web = timeout(web).expect("an explicit TimeoutStopSec in seconds");
         assert!(web <= scheduling, "{web:?}");
-        for (unit, other) in units.iter().zip(["schedule", "tenant"]) {
-            let named = format!("torngat-controller-{other}.service");
-            let names = |l: &str| !l.starts_with('#') && l.contains(&named);
-            assert!(!unit.lines().any(names), "{named}");
+        for (at, unit) in units.iter().enumerate() {
+            for (_, other) in (["tenant", "schedule", "platform"].iter().enumerate())
+                .filter(|(other, _)| *other != at)
+            {
+                let named = format!("torngat-controller-{other}.service");
+                let names = |l: &str| !l.starts_with('#') && l.contains(&named);
+                assert!(!unit.lines().any(names), "{named}");
+            }
         }
         // With room for systemd's own time around the ones it kills (0.3 s measured).
         assert!(scheduling + serving + parts + Duration::from_secs(2) < STOP_LIMIT);
@@ -4755,7 +4817,7 @@ mod tests {
     /// the order parent first, with the owner, group and mode the program checks before it binds
     /// (`torngat_seam::server::DIRECTORY_MODE`) and where the program binds on a node
     /// ([`seam_sockets::SEAM_DIR`]); no other command of the unit runs with full privileges; the
-    /// sandbox lets it write in those three directories only; and the base image makes the users
+    /// sandbox lets it write in those four directories only; and the base image makes the users
     /// they name.
     #[test]
     fn the_seam_s_directories_are_made_by_root_in_a_directory_of_root_s() {
@@ -4796,10 +4858,14 @@ mod tests {
                 format!("+/usr/bin/install -d -m 0755 -o root -g root {dir}"),
                 child(seam_sockets::SERVE, "torngat-serving"),
                 child(seam_sockets::SCHEDULE, "torngat-scheduling"),
-                // `-`: on a base image from before that user this step fails, and the controller
-                // program starts without that socket.
+                child(seam_sockets::PLATFORM, "torngat-platform"),
+                // `-`: without that user alone this step fails, and the controller program starts
+                // without that socket.
                 format!("-{}", child(seam_sockets::TENANT, "torngat-tenant")),
-                // The customers' program's own (#571): its unit has no root step.
+                // The operators' and the customers' program's own (#571): their units have no root step.
+                format!(
+                    "+/usr/bin/install -d -m {mode} -o torngat-platform -g torngat-serving {dir}/uploads-platform"
+                ),
                 format!(
                     "-+/usr/bin/install -d -m {mode} -o torngat-tenant -g torngat-serving {dir}/{}",
                     seam_sockets::TENANT_UPLOADS
@@ -4826,14 +4892,15 @@ mod tests {
         assert_eq!(
             writable,
             [format!(
-                "-{dir}/{} -{dir}/{} -{dir}/{}",
+                "-{dir}/{} -{dir}/{} -{dir}/{} -{dir}/{}",
                 seam_sockets::SERVE,
                 seam_sockets::SCHEDULE,
+                seam_sockets::PLATFORM,
                 seam_sockets::TENANT
             )]
         );
         assert!(settings.contains(&"ProtectSystem=strict"));
-        // /run read-only but for those three: strict alone leaves it writable once a setting such as
+        // /run read-only but for those four: strict alone leaves it writable once a setting such as
         // ProtectProc= or ProtectControlGroups= mounts it again (measured on systemd 257).
         assert!(settings.contains(&"ReadOnlyPaths=/run"));
         assert!(settings.contains(&"User=torngat-controller"));
@@ -4842,6 +4909,7 @@ mod tests {
         for user in [
             "torngat-serving",
             "torngat-scheduling",
+            "torngat-platform",
             "torngat-tenant",
             "torngat-formulas",
             "torngat-formulas-conditions",
@@ -4914,9 +4982,29 @@ mod tests {
         assert_eq!(moved.filter(|a| a.is_hide_set()).count(), 1);
     }
 
-    /// `torngatd serve` and `torngatd tenant` have no flag that serves an API without TLS: their
-    /// flags are these, the addresses of their listeners among them, all with TLS (`serve` refuses
-    /// `--api-tls`). A flag added is looked at here.
+    /// #571: the same of the operators' listeners' two flags, which have moved to `torngatd platform`.
+    #[test]
+    fn a_flag_of_the_operators_listeners_stops_the_serving_program_with_its_new_place() {
+        let cli = <Cli as clap::CommandFactory>::command();
+        let serve = cli.find_subcommand("serve").unwrap();
+        for flag in ["--platform-api", "--platform-api-tls"] {
+            for value in ["192.0.2.10:8444", "127.0.0.1:8081", "x"] {
+                let given = Cli::try_parse_from(["torngatd", "serve", flag, value]);
+                let e = given.err().expect(flag).to_string();
+                for says in [flag, "torngat-controller-platform.service", "drop-in"] {
+                    assert!(e.contains(says), "{flag} {value}: {e}");
+                }
+            }
+            let moved = serve
+                .get_arguments()
+                .filter(|a| format!("--{}", a.get_long().unwrap()) == flag);
+            assert_eq!(moved.filter(|a| a.is_hide_set()).count(), 1);
+        }
+    }
+
+    /// `torngatd serve`, `torngatd platform` and `torngatd tenant` have no flag that serves an API
+    /// without TLS: their flags are these, the addresses of their listeners among them, all with TLS
+    /// (`serve` refuses the API's, which are the two programs'). A flag added is looked at here.
     #[test]
     fn serve_has_no_flag_for_an_api_without_tls() {
         let cli = <Cli as clap::CommandFactory>::command();
@@ -4942,6 +5030,14 @@ mod tests {
             &[]
         };
         assert_eq!(flags("tenant"), [&of_a_node[..], for_tests].concat());
+        let operators = [
+            "data",
+            "platform_api",
+            "platform_api_tls",
+            "with_parent",
+            "seam_dir",
+        ];
+        assert_eq!(flags("platform"), operators);
         let flags = flags("serve");
         let want = [
             "data",
@@ -5039,9 +5135,9 @@ mod tests {
     #[test]
     fn the_operators_loopback_flag_takes_a_loopback_address_only() {
         let given = |args: &[&str]| {
-            let args = ["torngatd", "serve"].iter().chain(args);
+            let args = ["torngatd", "platform"].iter().chain(args);
             match Cli::try_parse_from(args).map_err(|e| e.to_string())?.cmd {
-                Cmd::Serve {
+                Cmd::Platform {
                     platform_api,
                     platform_api_tls,
                     ..
@@ -5640,8 +5736,8 @@ mod tests {
 
     /// #144 8d, Q91 a: the follower half of `Current` is recorded on every member that does not
     /// lead. Since #144 S2-6e the serving program records it, through its client (the controller
-    /// program's read index), in both modes: for the `Current` its API and node index share on a
-    /// voter, for its API's on a member without the services. A scan of the source, not a proof
+    /// program's read index), for the `Current` its node index has, and since #571 each of the API's
+    /// two programs for its API's: the operators' in both modes. A scan of the source, not a proof
     /// (the recorder itself: `torngat_members::leader`'s tests and `torngat_peer`'s
     /// `a_follower_is_fresh_only_while_it_applies_the_leaders_read_index`).
     #[test]
@@ -5650,15 +5746,8 @@ mod tests {
         let services = item(&code, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
         let source = at("serving.current.read_from(Arc::new(client.clone()));");
-        let shown = at("current: serving.current.clone(),");
         let recorded = at("tasks.spawn(follow(client.clone(), serving.current.clone(), members));");
-        assert!(source < shown && shown < recorded);
-        let without = item(&code, "\nfn without_services(");
-        let at = |s: &str| without.find(s).expect(s);
-        let source = at("current.read_from(Arc::new(client.clone()));");
-        let shown = at("current: current.clone(),");
-        let recorded = at("tasks.spawn(follow(client, current, members));");
-        assert!(source < shown && shown < recorded);
+        assert!(source < recorded);
         let follow = item(&code, "\nasync fn follow(");
         assert!(follow.contains("torngat_members::leader::follow_leader(current, every)"));
         assert!(follow.contains("torngat_members::leader::FOLLOW_EVERY"));
@@ -5673,12 +5762,36 @@ mod tests {
         let shown = at("current: current.clone(),");
         let recorded = at("tasks.spawn(follow(client, current.clone()));");
         assert!(source < shown && shown < recorded);
-        // Both halves: it has no node index to record the leader's
+        // The operators' program's, for its API's: the one both modes have.
+        let platform = std::fs::read_to_string(src.join("platform.rs")).unwrap();
+        let platform = code_of(&platform);
+        let common = item(platform, "\nimpl Common {");
+        let at = |s: &str| common.find(s).expect(s);
+        let source = at("current.read_from(Arc::new(client.clone()));");
+        assert!(source < at("current: self.current.clone(),"));
+        for (mode, source, recorded) in [
+            (
+                "\nasync fn services(",
+                "let api = Common::new(a, &client)?;",
+                "tasks.spawn(follow(client.clone(), current.clone()));",
+            ),
+            (
+                "\nfn without_services(",
+                "let api = Common::new(a, &client)?;",
+                "follow_leader(current, FOLLOW_EVERY).await;",
+            ),
+        ] {
+            let of = item(platform, mode);
+            assert!(of.find(source).expect(source) < of.find(recorded).expect(recorded));
+        }
+        assert_eq!(platform.matches("follow_leader(").count(), 1);
+        // Both halves of a controller's: neither program has a node index to record the leader's
         // (`the_customers_program_of_a_cut_off_leader_loses_the_lead`).
-        let follow = item(code_of(&tenant), "\nasync fn follow(");
+        let text = std::fs::read_to_string(src.join("api_program.rs")).unwrap();
+        let follow = item(code_of(&text), "\npub(crate) async fn follow(");
         assert!(follow.contains("follow_leader(current.clone(), FOLLOW_EVERY)"));
         assert!(follow.contains("confirm_lead(current, CONFIRM_EVERY, confirm)"));
-        for f in ["main.rs", "member.rs", "standby_api.rs"] {
+        for f in ["main.rs", "member.rs", "standby_api.rs", "tenant.rs"] {
             let text = std::fs::read_to_string(src.join(f)).unwrap();
             assert_eq!(code_of(&text).matches("follow_leader(").count(), 0, "{f}");
         }
@@ -5687,9 +5800,12 @@ mod tests {
     /// #157 PR B2 (owner's decision Q359 a): the hold after a new lead is off in `Sched::new` and
     /// set here, on the scheduling code's context whose loops run: since #144 S2-8c the scheduling
     /// program's, once, in `schedule.rs`; and the controller program runs its own loop alone. The
-    /// state the API shows (`status.scheduler`) is what the serving program's start hands it: the
-    /// one handle [`serve`]'s `show_scheduler` writes, from what the liveness stream's client says.
-    /// A scan of the source, so a signal: the hold itself is tested in the controller.
+    /// state the API shows (`status.scheduler`) is, since #571 AS-3, what the scheduling program says
+    /// to the controller program: one value per binding of its sockets, given to the scheduling
+    /// socket, which takes it, and to the operators' program's, which reads it and serves the API that
+    /// shows it. A scan of the source, so a signal: the hold itself is tested in the controller, the
+    /// state through the three programs in `tests/split.rs`
+    /// (`a_leader_without_its_scheduling_program_says_so_and_keeps_the_lead`).
     #[test]
     fn start_services_sets_the_hold_and_hands_the_scheduler_state_to_the_api() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -5706,7 +5822,7 @@ mod tests {
         let code = serve_code();
         let services = item(&code, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
-        let listens = at("torngat_controller::tls::listen(at.control,");
+        let listens = at("torngat_controller::tls::listen(a.control,");
         let serves = at("control endpoint stopped");
         let streams = at("stream.serve(heard_socket,");
         assert!(listens < serves && serves < streams);
@@ -5714,17 +5830,23 @@ mod tests {
         assert_eq!(schedule.matches("with_placement_hold(").count(), 1);
         assert_eq!(schedule.matches("Sched::streamed(").count(), 1);
         assert_eq!(schedule.matches("sched.run(").count(), 1);
-        // The API's handle, in the serving program.
-        let one = at("let shown = SchedulerStatusHandle::default();");
-        let handed = at("scheduler: shown.clone(),");
-        let written = at("show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER)");
-        assert!(one < handed && handed < written);
-        assert_eq!(services.matches("scheduler: ").count(), 1);
-        // The controller program: its own loop, no scheduling loop.
+        // The state: said by the scheduling program, held by the controller program.
+        let at_in = |code: &str, s: &str| code.find(s).expect(s);
+        let said = at_in(runs, "says(client.clone(), sched.status());");
+        assert!(at_in(runs, "sched.with_placement_hold(") < said);
+        assert_eq!(schedule.matches("report_scheduler(").count(), 1);
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
                 .unwrap();
         let main = code_of(&text);
+        let seam = item(main, "\nimpl KeysSide {");
+        let one = at_in(seam, "let says = torngat_seam::SchedulerSays::default();");
+        let read = at_in(seam, "h.platform.clone().with_scheduler_says(says.clone())");
+        let taken = at_in(seam, "h.scheduling.clone().with_scheduler_says(says)");
+        assert!(one < read && read < taken);
+        assert_eq!(main.matches("SchedulerSays::default()").count(), 1);
+        assert_eq!(main.matches("with_scheduler_says(").count(), 2);
+        // The controller program: its own loop, no scheduling loop.
         assert!(item(main, "\nimpl KeysSide {").contains("ctl.clone().run_own_loop("));
         for no in ["run_scheduler(", "with_placement_hold(", "sched()"] {
             assert_eq!(main.matches(no).count(), 0, "{no}");
@@ -5763,26 +5885,23 @@ mod tests {
     }
 
     /// #144 S2-8b (S8-N2): the liveness stream's socket is bound once the control endpoint
-    /// listens, in mode services only, and its server is given a status value of its own, not the
-    /// one the API shows: a call's beginning and end clear the one it was given. Since S2-8c the
-    /// API's is written by `show_scheduler` alone, from that value and from what the server knows
-    /// of its calls. A scan of the source, so a signal.
+    /// listens, in mode services only, and its server is given the table alone. The scheduler's
+    /// state is not on it since #571 AS-3: this program holds none, the API asks the controller
+    /// program for it. A scan of the source, so a signal.
     #[test]
     fn the_liveness_stream_shows_its_state_apart_from_the_api_s() {
         let code = serve_code();
         let services = item(&code, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
-        let listens = at("torngat_controller::tls::listen(at.control,");
+        let listens = at("torngat_controller::tls::listen(a.control,");
         let bound = at("bind_heard(a.seam_dir.as_deref())?;");
-        let own = at("let said = SchedulerStatusHandle::default();");
-        let made = at("heard::Server::new(Arc::new(table), said.clone())");
-        let shows = at("show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER)");
-        assert!(listens < bound && bound < own && own < made && made < shows);
+        let made = at("heard::Server::new(Arc::new(table))");
+        assert!(listens < bound && bound < made);
         // Among the listeners: the program ends once it is not served.
         at("listeners.spawn(async move { format!(\"liveness stream stopped:");
-        assert!(services.contains("scheduler: shown.clone(),"));
-        assert_eq!(code.matches("shown.clone()").count(), 1);
-        assert_eq!(code.matches("shown.set(").count(), 1);
+        for no in ["SchedulerStatus", "SchedulerSays", "scheduler_state"] {
+            assert_eq!(code.matches(no).count(), 0, "{no}");
+        }
         assert_eq!(code.matches("bind_heard(").count(), 1);
         assert_eq!(code.matches("heard::Server::new(").count(), 1);
     }
@@ -5801,10 +5920,7 @@ mod tests {
         let code = code_of(&text);
         let keys = item(code, "\nasync fn start_keys_side(");
         let at = |s: &str| keys.find(s).expect(s);
-        assert!(
-            at(".with_ca(ca.clone())")
-                < at("serving: ctl\n            .seam\n            .clone()")
-        );
+        assert!(at(".with_ca(ca.clone())") < at("serving: ctl.seam.clone()"));
         assert!(!keys.contains("Signing") && !code.contains("JoinService::new("));
         let serve = serve_code();
         let serving = item(&serve, "\nasync fn services(");
@@ -5826,9 +5942,9 @@ mod tests {
     /// `Server.Certificate` on the controller's own handle (`ctl.seam`, which `with_ca` gave the
     /// operations), at load and at the hourly check, and gives neither load the CA. Since #144
     /// S2-6e the serving program does, on its client's handle, with the CA's certificate `Describe`
-    /// gave; since #571 the customers' program does so for the customers' API's, before anything of
-    /// its own listens. A scan of the source, so a signal (the certificates themselves: `certs.rs`'s
-    /// tests).
+    /// gave; since #571 the operators' and the customers' program do so for their side of the API's,
+    /// before anything of their own listens, and the serving program for the controller's alone. A scan
+    /// of the source, so a signal (the certificates themselves: `certs.rs`'s tests).
     #[test]
     fn start_services_asks_its_server_certificates_on_the_controller_s_handle() {
         let load = |role| {
@@ -5842,9 +5958,25 @@ mod tests {
         let at = |s: &str| services.find(s).expect(s);
         assert!(services.contains("client.ca_certificate_pem()"));
         let asker = at(asks);
-        let loads = [at(&load("Controller")), at(&load("Platform"))];
-        assert!(loads.iter().all(|l| asker < *l));
-        assert_eq!(services.matches("load_or_issue(").count(), 2);
+        let loaded = at(&load("Controller"));
+        assert!(asker < loaded);
+        assert_eq!(services.matches("load_or_issue(").count(), 1);
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform.rs"))
+                .unwrap();
+        let platform = code_of(&text);
+        let operators = item(platform, "\nasync fn services(");
+        let its = |s: &str| operators.find(s).expect(s);
+        assert!(item(platform, "\nimpl Common {").contains("client.ca_certificate_pem()"));
+        let asks_it = "certs::Asker::on_handle(api.seam.clone(), api.ca_der.clone());";
+        let its_load =
+            "certs::ServerCert::load_or_issue(&api.tls, ServerRole::Platform, &asker, now)";
+        assert!(its(asks_it) < its(its_load));
+        assert_eq!(platform.matches("load_or_issue(").count(), 1);
+        assert_eq!(platform.matches("Asker::").count(), 1);
+        for opened in ["bind_uploads(", "standby_api::serve("] {
+            assert!(its(its_load) < its(opened), "{opened}");
+        }
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tenant.rs"))
                 .unwrap();
@@ -5857,14 +5989,13 @@ mod tests {
         for opened in ["bind_uploads(", "network_listener(a.api_tls,"] {
             assert!(its(&load("Api")) < its(opened), "{opened}");
         }
-        // S6-N3: it says that it serves only with its pairs loaded and its listeners open (the
-        // operators' are kept up beside: one that cannot open holds nothing back).
+        // S6-N3: it says that it serves only with its pair loaded and its listeners open.
         let says = at("client.report_serving(");
         for opened in [
-            at("torngat_controller::tls::listen(at.control,"),
-            at("torngat_controller::tls::listen(at.join,"),
+            at("torngat_controller::tls::listen(a.control,"),
+            at("torngat_controller::tls::listen(a.join,"),
         ] {
-            assert!(loads.iter().all(|l| *l < opened) && opened < says);
+            assert!(loaded < opened && opened < says);
         }
         assert_eq!(code.matches("report_serving(").count(), 1);
         assert!(services.contains("asker,"), "the renewer asks the same way");
@@ -5901,40 +6032,49 @@ mod tests {
     /// #443 (S1, owner's decisions Q375 a, Q378 a): a controller removes the uploads' temporary
     /// files before the API's listeners are made, and runs the clean-up of its uploads once its
     /// `Current` has a source, at the period stated to operators, as a task whose end ends the
-    /// services. Since #144 S2-6e the serving program does all of it, and since #571 the customers'
-    /// program for projects' images. A scan of the source, so a signal: the clean-up itself is
+    /// services. Since #571 the operators' program does all of it for the platform's images and the
+    /// customers' program for projects'. A scan of the source, so a signal: the clean-up itself is
     /// tested in the controller.
     #[test]
     fn start_services_cleans_up_the_uploads() {
-        let code = serve_code();
-        let made = item(&code, "\npub(crate) async fn uploads(");
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let text = std::fs::read_to_string(src.join("api_program.rs")).unwrap();
+        let code = code_of(&text);
+        let made = item(code, "\npub(crate) async fn uploads(");
         let at = |s: &str| made.find(s).expect(s);
         assert!(at("torngat_uploads::Uploads::new(dir);") < at("uploads.remove_temporary().await"));
         // Both programs' uploads leave the store room (#571).
         at("Ok(uploads.keeping_free())");
-        let services = item(&code, "\nasync fn services(");
+        let text = std::fs::read_to_string(src.join("platform.rs")).unwrap();
+        let platform = code_of(&text);
+        let services = item(platform, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
-        let temporary = at("let uploads = uploads(data).await?;");
-        let source = at("current.read_from(");
+        let temporary = at("let uploads = uploads(&a.data).await?;");
+        // What gives its `Current` a source (`every_member_that_does_not_lead_records_…`).
+        let source = at("Common::new(a, &client)?;");
         let listeners = at("standby_api::serve(");
-        let runs = at("torngat_controller::uploads::run(swept, uploads, every).await;");
+        let runs = at("run(seam, current, uploads, UPLOADS_EVERY).await;");
         assert!(temporary < listeners && source < runs && listeners < runs);
         let text =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tenant.rs"))
                 .unwrap();
         let customers = item(code_of(&text), "\nasync fn services(");
         let its = |s: &str| customers.find(s).expect(s);
-        let temporary = its("let uploads = crate::serve::uploads(&a.data).await?;");
+        let temporary = its("let uploads = uploads(&a.data).await?;");
         let (source, listeners) = (its("current.read_from("), its("network_listener("));
         let runs = its("run_for_projects(seam, current, uploads, UPLOADS_EVERY).await;");
         assert!(temporary < listeners && source < runs && listeners < runs);
         its("\"upload clean-up stopped\"");
-        assert!(services.contains("let every = torngat_controller::uploads::UPLOADS_EVERY;"));
         assert!(
             services.contains("\"upload clean-up stopped\""),
             "a task of its own"
         );
-        assert_eq!(code.matches("torngat_controller::uploads::run(").count(), 1);
+        assert!(platform.contains("use torngat_controller::uploads::{UPLOADS_EVERY, run};"));
+        assert_eq!(platform.matches("run(seam, current, uploads,").count(), 1);
+        // The serving program keeps none (#571): it removes what it had.
+        let serve = serve_code();
+        assert!(!serve.contains("uploads::run") && !serve.contains("torngat_uploads"));
+        assert!(!serve.contains(" Uploads::new("));
     }
 
     /// #144 S2-6a: the controller program re-signs its node's certificate at start and hourly,
@@ -6092,13 +6232,14 @@ mod tests {
         );
         assert!(serve.contains("r = &mut self.seam.serving =>"));
         assert!(serve.contains("r = &mut self.seam.scheduling =>"));
+        assert!(serve.contains("r = &mut self.seam.platform =>"));
         assert!(serve.contains("r = ended(&mut self.seam.tenant) =>"));
         // The seam's stop sends it to every server and waits for each.
         let text = std::fs::read_to_string(src.join("seam_sockets.rs")).unwrap();
         let tasks = item(code_of(&text), "\nimpl SeamTasks {");
         let at = |s: &str| tasks.find(s).expect(s);
         assert!(at("let _ = self.stop.send(true);") < at("let _ = server.await;"));
-        assert!(tasks.contains("let servers = [self.serving, self.scheduling];"));
+        assert!(tasks.contains("let servers = [self.serving, self.scheduling, self.platform];"));
         assert!(tasks.contains("for server in servers.into_iter().chain(self.tenant) {"));
     }
 
@@ -6994,6 +7135,7 @@ mod tests {
             for which in [
                 seam_sockets::SERVE,
                 seam_sockets::SCHEDULE,
+                seam_sockets::PLATFORM,
                 seam_sockets::TENANT,
             ] {
                 let socket = seam_sockets::socket_in(&d.join("seam"), which);

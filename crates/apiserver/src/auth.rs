@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::RequestExt;
+use axum::body::Body;
 use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::{Extensions, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
@@ -440,7 +441,13 @@ pub async fn gate(
     next: Next,
 ) -> Result<Response, ApiError> {
     let state = &gate.state;
-    let mut admitted = admit(&gate, req.method(), req.extensions()).await?;
+    let mut admitted = match admit(&gate, req.method(), req.extensions()).await {
+        Ok(admitted) => admitted,
+        Err(e) => {
+            drain_refused(&e, req.into_body());
+            return Err(e);
+        }
+    };
     // A customer's organization is an unknown path on the operators' side, by the steps below.
     let operators = gate.only == Some(Side::Platform);
     if (admitted.route)
@@ -456,12 +463,7 @@ pub async fn gate(
     let caller = match identify(state, &presented, admitted.check, in_check).await {
         Ok(caller) => caller,
         Err(e) => {
-            if matches!(
-                e,
-                ApiError::SessionEnded | ApiError::AccountDisabled | ApiError::KeyExpired
-            ) {
-                drain(req.into_body());
-            }
+            drain_refused(&e, req.into_body());
             return Err(e);
         }
     };
@@ -1989,23 +1991,54 @@ pub const DRAIN_MAX: u64 = torngat_uploads::MAX_PART_BYTES;
 pub const DRAIN_IDLE: Duration = Duration::from_secs(2);
 /// How long [`drain`] reads a body, at most.
 pub const DRAIN_TIME: Duration = Duration::from_secs(30);
+/// Most of a body [`drain_unknown`] reads: the longest that a request may have which is no upload.
+const DRAIN_UNKNOWN_MAX: u64 = crate::MAX_BODY as u64;
+/// How long [`drain_unknown`] reads a body, at most, its pauses included: far less than a connection
+/// that says nothing is kept ([`crate::HEAD_TIMEOUT`]). Chosen, not measured.
+const DRAIN_UNKNOWN_TIME: Duration = Duration::from_secs(1);
 
 /// Reads and drops the body of a request answered without it (sent to the leader, told that there
-/// is none, held back for want of a place, refused by the permission step, or an upload's part that is not taken), after the answer: the answer was given before the
+/// is none, held back for want of a place, refused by the permission step, or an upload's part that is
+/// not taken), after the answer: the answer was given before the
 /// body was read, and a client that is still sending it would otherwise have its connection reset
 /// under it (the unread bytes make the close a reset), and lose the answer with it. Bounded: [`DRAIN_MAX`] bytes, a pause of
 /// [`DRAIN_IDLE`], [`DRAIN_TIME`] in all; past any bound the connection is closed as before.
 /// Only for a caller whose key matched when the request came, or whose key or session was good
-/// before, who must learn that it ended: any other refused by that first check gets its connection
-/// closed at once. A key removed between it and the decision is refused `401` by the
-/// second check, and the body is dropped here all the same.
-pub(crate) fn drain(body: axum::body::Body) {
+/// before, who must learn that it ended ([`drain_refused`]). A key removed between it and the decision is
+/// refused `401` by the second check, and the body is dropped here all the same.
+pub(crate) fn drain(body: Body) {
+    drop_rest(body, DRAIN_MAX, DRAIN_IDLE, DRAIN_TIME);
+}
+
+/// [`drain`] for a caller of whom nothing is known yet. It holds no place and no check of its address,
+/// only its connection (of the listener's [`crate::MAX_CONNECTIONS`]), and that for less time than one who
+/// sends nothing at all: [`DRAIN_UNKNOWN_MAX`] bytes, [`DRAIN_UNKNOWN_TIME`] in all.
+fn drain_unknown(body: Body) {
+    let time = DRAIN_UNKNOWN_TIME;
+    drop_rest(body, DRAIN_UNKNOWN_MAX, time, time);
+}
+
+/// What becomes of the body of a request that the gate's first two steps answer with `e`: dropped for one
+/// whose key or session was good before, and, within less, after an answer that is the server's own fault (any
+/// `5xx`, as when the key cannot be checked now) or the `429` of the checks in flight: neither judged the
+/// caller. Whoever was judged and refused gets their connection closed at once, their body unread.
+fn drain_refused(e: &ApiError, body: Body) {
+    match e {
+        ApiError::SessionEnded | ApiError::AccountDisabled | ApiError::KeyExpired => drain(body),
+        ApiError::TooManyInFlight => drain_unknown(body),
+        e if e.is_the_server_s() => drain_unknown(body),
+        _ => {}
+    }
+}
+
+/// Reads and drops `body` in a task of its own, within its bounds.
+fn drop_rest(body: Body, most: u64, idle: Duration, in_all: Duration) {
     use futures_util::StreamExt;
     tokio::spawn(async move {
         let mut data = body.into_data_stream();
-        let mut left = DRAIN_MAX;
-        let _ = tokio::time::timeout(DRAIN_TIME, async {
-            while let Ok(Some(Ok(chunk))) = tokio::time::timeout(DRAIN_IDLE, data.next()).await {
+        let mut left = most;
+        let _ = tokio::time::timeout(in_all, async {
+            while let Ok(Some(Ok(chunk))) = tokio::time::timeout(idle, data.next()).await {
                 left = left.saturating_sub(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
                 if left == 0 {
                     return;
@@ -2081,6 +2114,14 @@ fn redirect(leader: SocketAddr, uri: &Uri) -> Result<Response, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How much of a body, and for how long, is read of a caller who is not known: changed only on
+    /// purpose (docs/SECURITY-NOTES.md, **callers that are not authenticated**).
+    #[test]
+    fn what_is_read_of_an_unknown_caller_is_pinned() {
+        assert_eq!(DRAIN_UNKNOWN_MAX, 256 * 1024);
+        assert_eq!(DRAIN_UNKNOWN_TIME, Duration::from_secs(1));
+    }
     use routes::{Group, Route, Verb};
     use torngat_members::leader::Known;
 

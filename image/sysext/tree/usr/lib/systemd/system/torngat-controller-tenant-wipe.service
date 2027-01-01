@@ -4,7 +4,7 @@
 # nothing itself: whether the membership ended is the controller's wipe's to say.
 Description=Torngat customers' program directory wipe
 Documentation=https://github.com/nelsoon/torngat
-After=systemd-sysext.service torngat-controller-wipe.service torngat-controller-serve-wipe.service
+After=systemd-sysext.service torngat-controller-wipe.service torngat-controller-serve-wipe.service torngat-controller-platform-wipe.service
 # Never while the customers' program runs, nor the controller program, which starts it.
 Conflicts=torngat-controller-tenant.service torngat-controller.service
 After=torngat-controller-tenant.service torngat-controller.service
@@ -52,4 +52,4 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 RestrictAddressFamilies=AF_UNIX
-InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat-controller/schedule -/run/torngat-controller/heard -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue
+InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat-controller/schedule -/var/lib/torngat-controller-platform -/run/torngat-controller/platform -/run/torngat-controller/console-platform -/run/torngat-controller/uploads-platform -/run/torngat-controller/heard -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue

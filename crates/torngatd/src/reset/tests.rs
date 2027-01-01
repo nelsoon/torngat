@@ -2037,19 +2037,19 @@ async fn api_get(
     Some((leaf, status, location))
 }
 
-/// Where the serving program of a member whose directory is `data` keeps its certificates here.
-fn serving_tls(data: &Path) -> PathBuf {
-    data.join("serve").join("tls")
+/// Where the operators' program of a member whose directory is `data` keeps its certificate here.
+fn platform_tls(data: &Path) -> PathBuf {
+    data.join("platform").join("tls")
 }
 
 /// The standby `s2` of `leader` (its record as the API makes it, joined as `torngatd` does) with
-/// its serving program, in this process ([`crate::serve::start`]) and its API on `at`; `before`
+/// its operators' program, in this process ([`crate::platform::start`]) and its API on `at`; `before`
 /// done on its data directory between its join and its start.
 async fn standby_with_api(
     leader: &Leader,
     cluster: ClusterUid,
     data: &Path,
-    at: crate::Addresses,
+    at: ApiAt,
     before: impl FnOnce(&Path),
 ) -> (member::Standby, member::tests::Node, crate::serve::Running) {
     let standby_at = address(ip(2));
@@ -2070,28 +2070,33 @@ async fn standby_with_api(
     ));
     let m = c.cfg.member.clone().unwrap();
     let standby = member::Standby::start(&c.standby, &m).await.unwrap();
-    crate::private_dir(&data.join("serve")).unwrap();
-    let serving = crate::serve::start(crate::serve::Args {
-        data: data.join("serve"),
-        at,
+    crate::private_dir(&data.join("platform")).unwrap();
+    let operators = crate::platform::start(crate::platform::Args {
+        data: data.join("platform"),
+        api: at.loopback,
+        api_tls: Some(at.network),
         with_parent: false,
         seam_dir: Some(seam),
     });
-    let serving = tokio::time::timeout(Duration::from_secs(30), serving)
+    let operators = tokio::time::timeout(Duration::from_secs(30), operators)
         .await
-        .expect("the serving program found no controller program")
+        .expect("the operators' program found no controller program")
         .unwrap();
-    (standby, c, serving)
+    (standby, c, operators)
 }
 
-/// The operators' API's two addresses for a standby, on two loopback addresses of their own; the
-/// control and join endpoints' are not opened.
-async fn api_at() -> crate::Addresses {
-    crate::Addresses {
-        platform_api: address(ip(1)),
-        platform_api_tls: Some(address(ip(3))),
-        control: address(ip(1)),
-        join: address(ip(1)),
+/// The operators' API's two addresses for a standby.
+#[derive(Clone, Copy)]
+struct ApiAt {
+    loopback: SocketAddr,
+    network: SocketAddr,
+}
+
+/// Two loopback addresses of their own.
+fn api_at() -> ApiAt {
+    ApiAt {
+        loopback: address(ip(1)),
+        network: address(ip(3)),
     }
 }
 
@@ -2139,11 +2144,12 @@ async fn api_up(
 /// certificate for a key it made, and serves the operators' API with it on its two listeners, and
 /// no customers' API (#571): a client that verifies `platform.torngat` against the cluster CA gets
 /// the version there, an administrator's request is sent to the leader's operators' address
-/// (`307`), and no key is `401` with no `Location`. The certificate and its key are its serving
-/// program's (`tls/platform-api.*`,
-/// #144 S2-6e), which asks through its controller program; the report to the agent never says that
-/// it runs the services, and neither the control nor the join endpoint opens. Its stop takes the
-/// API down: its serving program ends once nobody listens on its socket.
+/// (`307`), and no key is `401` with no `Location`. The certificate and its key are its operators'
+/// program's (`tls/platform-api.*`, #571; its serving program's since #144 S2-6e), which asks through
+/// its controller program; the report to the agent never says that it runs the services. Its stop
+/// takes the API down: its operators' program ends once nobody listens on its socket. Its serving
+/// program waits and opens neither the control nor the join endpoint; what it had of the API is gone
+/// all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     let ca = Arc::new(Ca::generate().unwrap());
@@ -2154,25 +2160,38 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     leader.reconcile();
     let data = tempfile::tempdir().unwrap();
     let d = data.path();
-    let at = api_at().await;
-    // One that was a controller has the customers' pair from before #571: its serving program's no more.
-    let (chain, key) = crate::certs::files(torngat_pki::ServerRole::Api);
-    let old = |d: &Path| [chain, key].map(|f| serving_tls(d).join(f));
-    let before = |d: &Path| {
-        std::fs::create_dir_all(serving_tls(d)).unwrap();
-        old(d)
-            .iter()
-            .for_each(|f| std::fs::write(f, "old").unwrap());
-    };
-    let (standby, c, mut serving) = standby_with_api(&leader, cluster, d, at, before).await;
-    assert!(old(d).iter().all(|f| !f.exists()));
+    let at = api_at();
+    let (standby, c, mut operators) = standby_with_api(&leader, cluster, d, at, |_| {}).await;
+    // Its serving program has the operators' pair and, of one that was a controller, the customers'
+    // and the uploads, from before #571.
+    let before = d.join("serve");
+    let old: Vec<_> = [
+        torngat_pki::ServerRole::Api,
+        torngat_pki::ServerRole::Platform,
+    ]
+    .into_iter()
+    .flat_map(|role| <[&str; 2]>::from(crate::certs::files(role)))
+    .map(|f| before.join("tls").join(f))
+    .chain([before.join("uploads").join("image").join("part")])
+    .collect();
+    for f in &old {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, "old").unwrap();
+    }
+    let (control, join) = (address(ip(1)), address(ip(1)));
+    let mut serving = tokio::spawn(crate::serve::start(crate::serve::Args {
+        data: before.clone(),
+        control,
+        join,
+        with_parent: false,
+        seam_dir: Some(d.join("seam")),
+    }));
 
-    let (leaf, status, _) = api_up(&admin, at.platform_api, "/v1/version").await;
+    let (leaf, status, _) = api_up(&admin, at.loopback, "/v1/version").await;
     assert_eq!(status, 200);
-    let on_network = at.platform_api_tls.unwrap();
-    let network = api_get(&admin, on_network, "/v1/version").await.unwrap();
+    let network = api_get(&admin, at.network, "/v1/version").await.unwrap();
     assert_eq!((&network.0, network.1), (&leaf, 200));
-    let dir = serving_tls(d);
+    let dir = platform_tls(d);
     let kept = std::fs::read(dir.join(crate::standby_api::CHAIN)).unwrap();
     let kept = torngat_pki::pem_certs(&kept).unwrap();
     assert_eq!(
@@ -2188,7 +2207,7 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
         torngat_pki::ca::node_key_spki(&key).unwrap(),
         "for the member's own API key"
     );
-    let (_, status, location) = api_get(&admin, at.platform_api, "/v1/platform/nodes")
+    let (_, status, location) = api_get(&admin, at.loopback, "/v1/platform/nodes")
         .await
         .unwrap();
     assert_eq!(status, 307);
@@ -2198,7 +2217,7 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
         "the leader's operators' address"
     );
     let anyone = api_client(&ca, None);
-    let nodes = api_get(&anyone, at.platform_api, "/v1/platform/nodes")
+    let nodes = api_get(&anyone, at.loopback, "/v1/platform/nodes")
         .await
         .unwrap();
     assert_eq!((nodes.1, nodes.2), (401, None));
@@ -2209,28 +2228,36 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     );
     // E19. (No customers' listener either: they are the customers' program's, which waits here,
     // `a_switch_cut_before_the_restart_is_finished_at_the_next_start`.)
-    for closed in [at.control, at.join] {
+    let waits = tokio::time::timeout(Duration::from_secs(1), &mut serving).await;
+    assert!(waits.is_err(), "the serving program runs beside a standby");
+    assert!(
+        old.iter().all(|f| !f.exists()),
+        "what served the API before"
+    );
+    assert!(!before.join("uploads").exists());
+    for closed in [control, join] {
         assert!(tokio::net::TcpStream::connect(closed).await.is_err());
     }
     // #144 S2-8b: nor the liveness stream's socket, whose directory it does not even make.
     assert!(!d.join("seam").join(crate::seam_sockets::HEARD).exists());
+    serving.abort();
     standby.stop().await.unwrap();
-    let why = tokio::time::timeout(Duration::from_secs(20), serving.ended())
+    let why = tokio::time::timeout(Duration::from_secs(20), operators.ended())
         .await
-        .expect("the serving program outlived its controller program");
+        .expect("the operators' program outlived its controller program");
     assert_eq!(why, torngat_seam::client::Fault::NoServer.to_string());
-    // Then it stops, as `torngatd serve` does: its listeners stand until that stop and are closed
+    // Then it stops, as `torngatd platform` does: its listeners stand until that stop and are closed
     // by it, both (a process that ends would close them anyway: the stop itself is tested here).
-    for up in [at.platform_api, on_network] {
+    for up in [at.loopback, at.network] {
         assert!(tokio::net::TcpStream::connect(up).await.is_ok(), "{up}");
     }
-    tokio::time::timeout(crate::serve::STOP_LIMIT, serving.stop())
+    tokio::time::timeout(crate::serve::STOP_LIMIT, operators.stop())
         .await
-        .expect("the serving program's stop took too long");
+        .expect("the operators' program's stop took too long");
     // The task that accepts holds the listener and closes it once it saw that its server is gone,
     // which under load can be just after the stop returned: both within 2 s of it.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    for down in [at.platform_api, on_network] {
+    for down in [at.loopback, at.network] {
         loop {
             match tokio::net::TcpStream::connect(down).await {
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
@@ -2246,8 +2273,9 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
 }
 
 /// K2, S8-N4 (#144 S2-8c): on a member without the controller's services the scheduling program
-/// waits for as long as its controller program runs, and after: that program binds the serving
-/// socket alone, and the serving program no liveness socket.
+/// waits for as long as its controller program runs, and after: that program binds the operators'
+/// program's socket alone (#571), and no program a liveness socket. The operators' program lives as
+/// long as its controller program.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_scheduling_program_waits_on_a_member_without_the_services() {
     let ca = Arc::new(Ca::generate().unwrap());
@@ -2258,24 +2286,31 @@ async fn the_scheduling_program_waits_on_a_member_without_the_services() {
     leader.reconcile();
     let data = tempfile::tempdir().unwrap();
     let d = data.path();
-    let at = api_at().await;
-    let (standby, _c, mut serving) = standby_with_api(&leader, cluster, d, at, |_| {}).await;
-    let (_, status, _) = api_up(&admin, at.platform_api, "/v1/version").await;
+    let at = api_at();
+    let (standby, _c, mut operators) = standby_with_api(&leader, cluster, d, at, |_| {}).await;
+    let (_, status, _) = api_up(&admin, at.loopback, "/v1/version").await;
     assert_eq!(status, 200);
     let seam = d.join("seam");
     let mut scheduling = tokio::spawn(crate::schedule::run(Some(seam.clone())));
     let waits = tokio::time::timeout(Duration::from_secs(4), &mut scheduling).await;
     assert!(waits.is_err(), "it ended beside a standby: {waits:?}");
-    let socket = |dir: &str| seam.join(dir).join("seam.sock").exists();
-    assert!(socket(crate::seam_sockets::SERVE));
-    assert!(!socket(crate::seam_sockets::SCHEDULE));
+    let lives = tokio::time::timeout(Duration::from_millis(100), operators.ended()).await;
+    assert!(lives.is_err(), "it ended beside a standby: {lives:?}");
+    let socket = |dir: &str| crate::seam_sockets::socket_in(&seam, dir).exists();
+    assert!(socket(crate::seam_sockets::PLATFORM));
+    use crate::seam_sockets::{SCHEDULE, SERVE, TENANT};
+    for none in [SERVE, SCHEDULE, TENANT] {
+        assert!(!socket(none), "{none}");
+    }
     assert!(!seam.join(crate::seam_sockets::HEARD).exists());
     standby.stop().await.unwrap();
+    assert!(!socket(crate::seam_sockets::PLATFORM), "left");
     let waits = tokio::time::timeout(Duration::from_secs(2), &mut scheduling).await;
     assert!(waits.is_err(), "it ended with the standby: {waits:?}");
     scheduling.abort();
-    serving.ended().await;
-    serving.stop().await;
+    let ended = tokio::time::timeout(Duration::from_secs(30), operators.ended()).await;
+    ended.expect("it outlives its controller program");
+    operators.stop().await;
     leader.stop().await;
 }
 
@@ -2291,12 +2326,12 @@ async fn a_standby_presents_its_renewed_api_certificate() {
     leader.reconcile();
     let data = tempfile::tempdir().unwrap();
     let d = data.path();
-    let at = api_at().await;
+    let at = api_at();
     let old = OffsetDateTime::now_utc() - time::Duration::days(25);
     let issuer = ca.clone();
-    let (standby, _c, _serving) = standby_with_api(&leader, cluster, d, at, |d| {
+    let (standby, _c, _operators) = standby_with_api(&leader, cluster, d, at, |d| {
         let files = crate::standby_api::Files {
-            dir: serving_tls(d),
+            dir: platform_tls(d),
             ca_der: issuer.cert_der().to_vec(),
         };
         let key = files.key().unwrap();
@@ -2312,12 +2347,12 @@ async fn a_standby_presents_its_renewed_api_certificate() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut served = Vec::new();
     loop {
-        let (leaf, status, _) = api_up(&admin, at.platform_api, "/v1/version").await;
+        let (leaf, status, _) = api_up(&admin, at.loopback, "/v1/version").await;
         assert_eq!(status, 200);
         let v = torngat_pki::Validity::of(&leaf).unwrap();
         served.push(v.not_after);
         if v.not_after > renewed {
-            let kept = serving_tls(d).join(crate::standby_api::CHAIN);
+            let kept = platform_tls(d).join(crate::standby_api::CHAIN);
             let kept = torngat_pki::pem_certs(&std::fs::read(kept).unwrap()).unwrap();
             assert_eq!(kept.first(), Some(&leaf), "presented, not written");
             break;

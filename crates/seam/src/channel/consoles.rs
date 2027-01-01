@@ -1,5 +1,5 @@
 //! Consoles across the channel: the node-facing program's server ([`Server`]) over what reaches
-//! the nodes ([`Consoles`]), and the customers' program's client ([`Client`]).
+//! the nodes ([`Consoles`]), and an API program's client ([`Client`]).
 
 use std::fmt;
 use std::future::Future;
@@ -18,7 +18,8 @@ use uuid::Uuid;
 use v1::consoles_client::ConsolesClient;
 use v1::consoles_server::ConsolesServer;
 
-use super::{Config, Connection, NAMES, connection, stopping, taken};
+use super::{Config, Connection, NAMES, connection, on_nodes, stopping, taken};
+use crate::InstancesByNode;
 use crate::local::{self, warns};
 use crate::server::{RELEASE, Socket};
 use crate::wire::Wire;
@@ -29,7 +30,8 @@ pub const MAX_SESSIONS: usize = 64;
 /// Outputs at once on the socket; one more is refused.
 pub const MAX_OUTPUTS: usize = 16;
 
-/// Calls at once on a connection: the sessions and outputs served, and room to refuse one more.
+/// Calls at once on a connection: the sessions and outputs served, those of [`on_nodes`], and room to
+/// refuse one more.
 const CALLS: u32 = 96;
 
 /// The flow-control window of a call each way: four pieces, given back by halves.
@@ -47,7 +49,7 @@ pub struct Timing {
     /// The client waits 5 s more.
     pub answer_within: Duration,
     /// A piece, or a whole output, is taken within this, by the other program or by the node:
-    /// twice what the customers' program gives its own client (30 s), since a window is given back
+    /// twice what the API's program gives its own client (30 s), since a window is given back
     /// by halves.
     pub take_within: Duration,
 }
@@ -169,22 +171,27 @@ fn refused(r: i32) -> Refused {
 pub struct Session {
     pub input: mpsc::Sender<Vec<u8>>,
     pub output: mpsc::Receiver<Vec<u8>>,
-}
-
-/// A [`Session`] as the customers' program holds it.
-#[derive(Debug)]
-pub struct Held {
-    pub input: mpsc::Sender<Vec<u8>>,
-    pub output: mpsc::Receiver<Vec<u8>>,
     pub cut: Cut,
 }
 
-/// Whether a session was cut off: the node-facing program stops or is gone, or the connection to it
+/// Whether a session was cut off: something between its holder and its node stopped, is gone or
 /// broke, and neither the node nor its guest ended it. Known once a half of the session is closed.
+/// The default is the opposite of [`Cut::unless_the_node_ends_it`]: not cut off, until it is said.
 #[derive(Debug, Clone, Default)]
 pub struct Cut(Arc<AtomicBool>);
 
 impl Cut {
+    /// Of a session that is cut off however it ends, unless its node says that it ended
+    /// ([`Cut::ended_by_the_node`]).
+    pub fn unless_the_node_ends_it() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// The node said that the session ended: before a half of it is closed.
+    pub fn ended_by_the_node(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
     pub fn is_cut(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -210,6 +217,8 @@ pub struct Server {
     sessions: Arc<Semaphore>,
     outputs: Arc<Semaphore>,
     stopping: watch::Sender<bool>,
+    /// What the socket's other service tells ([`on_nodes`]); `None`: it is not served there.
+    on_nodes: Option<InstancesByNode>,
     /// The release a call must name: [`RELEASE`].
     release: &'static str,
 }
@@ -228,6 +237,7 @@ impl Server {
             sessions: Arc::new(Semaphore::new(MAX_SESSIONS)),
             outputs: Arc::new(Semaphore::new(MAX_OUTPUTS)),
             stopping: watch::Sender::new(false),
+            on_nodes: None,
             release: RELEASE,
         }
     }
@@ -240,6 +250,13 @@ impl Server {
         self
     }
 
+    /// The same, which also tells the instances on a node ([`on_nodes`]): for the operators' program.
+    #[must_use]
+    pub fn with_on_nodes(mut self, on_nodes: InstancesByNode) -> Self {
+        self.on_nodes = Some(on_nodes);
+        self
+    }
+
     /// The same, naming `release` in place of [`RELEASE`] (tests).
     #[cfg(test)]
     pub(super) fn with_release(mut self, release: &'static str) -> Self {
@@ -248,7 +265,7 @@ impl Server {
     }
 
     /// Serves `socket` (bound with [`Socket::bind_named`] and [`super::CONSOLE_SOCKET`] for the
-    /// customers' program's user) until `stop` completes: then every session ends at once, the
+    /// API program's user) until `stop` completes: then every session ends at once, the
     /// connections within a second, and the socket's file is removed.
     pub async fn serve(
         self,
@@ -260,11 +277,13 @@ impl Server {
             names: NAMES,
             release: self.release,
         };
+        let nodes = self.on_nodes.clone().map(|on| on_nodes::service(on, gate));
         let service = ConsolesServer::with_interceptor(Serves(Arc::new(self)), gate);
         let router = local::builder(CALLS)
             .initial_stream_window_size(WINDOW)
             .initial_connection_window_size(WINDOW * CALLS)
-            .add_service(service);
+            .add_service(service)
+            .add_optional_service(nodes);
         local::serve(socket, router, stopping, stop).await
     }
 
@@ -332,9 +351,20 @@ impl Server {
         };
         let of = InstancePath::from_wire(open.instance)?;
         let opened = self.answered(self.consoles.open(of, open.may_type)).await;
-        let Session { input, mut output } = match opened {
+        let Session {
+            input,
+            mut output,
+            cut,
+        } = match opened {
             Ok(s) => s,
             Err(r) => return refuse(r).await,
+        };
+        // A clean end of the call is the node's own.
+        let by_the_node = || {
+            if cut.is_cut() {
+                return Err(Status::unavailable("the console was cut off"));
+            }
+            Ok(())
         };
         if !taken(tx, shown(Down::Opened(v1::Unit {})), within).await {
             return Ok(());
@@ -348,7 +378,7 @@ impl Server {
                             // The node ended it: what it showed before is still given.
                             Err(SendTimeoutError::Closed(_)) => {
                                 tokio::time::sleep(MARGIN).await;
-                                break;
+                                return by_the_node();
                             }
                             Err(SendTimeoutError::Timeout(_)) => break,
                         }
@@ -361,10 +391,10 @@ impl Server {
         let down = async {
             while let Some(d) = output.recv().await {
                 if !taken(tx, shown(Down::Data(d)), within).await {
-                    break;
+                    return Ok(());
                 }
             }
-            Ok(())
+            by_the_node()
         };
         tokio::select! {
             ended = up => ended,
@@ -420,24 +450,35 @@ impl v1::consoles_server::Consoles for Serves {
                 () = tx.closed() => Ok(()),
                 _ = stop.wait_for(|s| *s) => Err(stopping()),
             };
-            let stops = tokio::time::timeout(STOP_SETTLE, stop.wait_for(|s| *s));
-            if ended.is_ok() && matches!(stops.await, Ok(Ok(_))) {
-                ended = Err(stopping());
+            if ended.is_ok() {
+                let stops = tokio::time::timeout(STOP_SETTLE, stop.wait_for(|s| *s));
+                if matches!(stops.await, Ok(Ok(_))) {
+                    ended = Err(stopping());
+                }
             }
-            // Behind what was shown before; without it the end would be the node's. A client that does
-            // not take it finds its connection cut.
+            // Behind what was shown before; without it the end would be the node's. So a client that is
+            // behind has as long as for a piece, and once the server stops, when its connection is cut
+            // soon, no longer than MARGIN.
             if let Err(e) = ended {
-                taken(&tx, Err(e), MARGIN).await;
+                let stopped = async {
+                    let _ = stop.wait_for(|s| *s).await;
+                    tokio::time::sleep(MARGIN).await;
+                };
+                tokio::select! {
+                    _ = taken(&tx, Err(e), server.timing.take_within) => {}
+                    () = stopped => {}
+                }
             }
         });
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 }
 
-/// The customers' program's side. Cheap to clone: clones share one connection.
+/// The API program's side. Cheap to clone: clones share one connection.
 #[derive(Debug, Clone)]
 pub struct Client {
     client: ConsolesClient<Connection>,
+    connection: Connection,
     timing: Timing,
     /// When it was last warned that a console could not be asked for.
     warned: Arc<Mutex<Option<Instant>>>,
@@ -447,11 +488,18 @@ impl Client {
     /// A client of the server of `config`, connected at its first call and again after a break.
     /// Must be called within a tokio runtime.
     pub fn new(config: &Config) -> Self {
+        let connection = connection(config, WINDOW, CALLS).0;
         Self {
-            client: ConsolesClient::new(connection(config, WINDOW, CALLS).0),
+            client: ConsolesClient::new(connection.clone()),
+            connection,
             timing: TIMING,
             warned: Arc::default(),
         }
+    }
+
+    /// The one connection of this client, for what else its socket serves.
+    pub(super) fn connection(&self) -> Connection {
+        self.connection.clone()
     }
 
     /// The same, with `timing` in place of [`TIMING`] (tests).
@@ -508,8 +556,8 @@ impl Client {
     /// Opens a session on the instance `of`; `may_type`: one that types. It ends when the caller
     /// drops it or a half of it (what was typed before is given on, then the node's side closes)
     /// and when the node, or the node-facing program, ends it (its halves close, once what was
-    /// shown before is read; [`Held::cut`] says which).
-    pub async fn open(&self, of: &InstancePath, may_type: bool) -> Result<Held, Refused> {
+    /// shown before is read; [`Session::cut`] says whether it was cut off).
+    pub async fn open(&self, of: &InstancePath, may_type: bool) -> Result<Session, Refused> {
         use v1::shown::Message as Down;
         use v1::typed::Message as Up;
         let typed = |m| v1::Typed { message: Some(m) };
@@ -586,6 +634,6 @@ impl Client {
                 () = gone => {}
             }
         });
-        Ok(Held { input, output, cut })
+        Ok(Session { input, output, cut })
     }
 }

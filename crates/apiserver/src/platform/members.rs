@@ -1678,6 +1678,37 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// An update that says nothing of the roles follows those that the node's record holds, and they
+    /// are an administrator's: the serving program writes none (#571, S2-N7), so a taken-over one has no
+    /// member made by the next update of an administrator.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_of_a_node_follows_no_role_of_the_serving_program_s() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = race_env(dir.path(), serde_json::json!(["compute"])).await;
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
+        let n1 = Name::new("n1").unwrap();
+        let serving = torngat_seam::Seam::serving(store.clone(), None);
+        let k = node_key(&n1).unwrap();
+        let v = serving.get(&k).await.unwrap().unwrap();
+        let mut node: Node = serde_json::from_slice(&v.value).unwrap();
+        node.spec.roles = [torngat_api::node::Role::StandbyController].into();
+        let put = serving.put(
+            k,
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::Revision(v.revision),
+        );
+        let wrote = put.await;
+        let follows = || super::follow_roles(&st, committed(&st), &n1, None, false);
+        let members = follows().await.unwrap();
+        assert!(members.current(&n1).unwrap().is_none());
+        assert!(matches!(wrote, Err(torngat_store::StoreError::Refused(_))));
+        // An administrator's are followed.
+        set_roles(&store, serde_json::json!(["standby-controller"])).await;
+        let members = follows().await.unwrap();
+        assert!(members.current(&n1).unwrap().is_some());
+        store.shutdown().await.unwrap();
+    }
+
     /// #144 S2-3c: the role given back by another update after this one read the node without it,
     /// before `Members.MarkRemoving` reads the node: the operation refuses (`Conflict`), the loop
     /// reads again, and the record is as it was, byte for byte.

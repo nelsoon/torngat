@@ -137,7 +137,7 @@ pub const STOP_FIRST_REQUEST: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct AppState {
-    /// The serving program's handle on the store (#144 S2-2): every call checked against its
+    /// Its program's handle on the store (#144 S2-2): every call checked against its
     /// lists; the named operations of the controller program through it. It also names the node
     /// this controller runs on (`Seam::node`), which cannot be removed through the API nor be
     /// given a renewal token. Nodes have no `controller` role yet (#74): once they do, refuse
@@ -160,10 +160,10 @@ pub struct AppState {
     pub leader: torngat_members::leader::Leader,
     /// Whether this controller is current as the leader (not used by a route yet).
     pub current: torngat_members::leader::Current,
-    /// What this controller's scheduler says of itself while it leads (#157 PR B2): shown as
-    /// `status.scheduler` on this controller's own node ([`torngat_seam::Seam::node`]) only.
-    /// Empty where no scheduler runs (a standby, a test's state).
-    pub scheduler: torngat_seam::SchedulerStatusHandle,
+    /// The instances on a node, from the index that this controller keeps for its nodes: what holds a
+    /// removal of `compute` is shown from it. Empty in a program that keeps none: every instance is then
+    /// read for that.
+    pub on_nodes: torngat_seam::InstancesByNode,
     /// What kind of member serves it ([`Runs`]).
     pub runs: Runs,
     /// The requests of this side served at once, both its listeners together ([`places`]).
@@ -190,10 +190,61 @@ pub struct Customers {
     pub formulas: Formulas,
 }
 
+/// What the operators' program makes its state of ([`AppState::operators`]).
+#[derive(Debug)]
+pub struct Operators {
+    /// The program's handle, on which the controller program makes its backups too.
+    pub seam: torngat_seam::Seam,
+    pub ca_hash: torngat_pki::CaHash,
+    pub cluster: torngat_store::ClusterUid,
+    /// `None` on a member that does not run the controller's services: it takes no upload.
+    pub uploads: Option<torngat_uploads::Uploads>,
+    pub consoles: Consoles,
+    pub leader: torngat_members::leader::Leader,
+    pub current: torngat_members::leader::Current,
+    /// As [`AppState::on_nodes`].
+    pub on_nodes: torngat_seam::InstancesByNode,
+    pub runs: Runs,
+    /// As [`Customers::places`].
+    pub places: places::Places,
+}
+
 impl AppState {
+    /// The state of the operators' side: the one way a program makes it (#571). It runs no
+    /// formula: those are customers'.
+    pub fn operators(of: Operators) -> Result<Self, torngat_store::KeyError> {
+        let Operators {
+            seam,
+            ca_hash,
+            cluster,
+            uploads,
+            consoles,
+            leader,
+            current,
+            on_nodes,
+            runs,
+            places,
+        } = of;
+        Ok(Self {
+            admin_keys: admin_keys::KeyCache::new()?,
+            ca_hash,
+            cluster,
+            backup: Backup::through(seam.clone()),
+            seam,
+            uploads,
+            consoles,
+            leader,
+            current,
+            on_nodes,
+            runs,
+            places,
+            loads: load::Loads::default(),
+            formulas: Formulas::default(),
+        })
+    }
+
     /// The state of the customers' side on a controller that runs the controller's services: the
-    /// one way a program makes it (#571). It makes no backup and shows no scheduler: those are the
-    /// operators' side's.
+    /// one way a program makes it (#571). It makes no backup: that is the operators' side's.
     pub fn customers(of: Customers) -> Result<Self, torngat_store::KeyError> {
         let Customers {
             seam,
@@ -216,7 +267,7 @@ impl AppState {
             consoles,
             leader,
             current,
-            scheduler: torngat_seam::SchedulerStatusHandle::default(),
+            on_nodes: torngat_seam::InstancesByNode::default(),
             runs: Runs::Services,
             places,
             loads: load::Loads::default(),

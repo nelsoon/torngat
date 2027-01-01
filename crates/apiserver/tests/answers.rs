@@ -9,14 +9,14 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_apiserver::{AppState, Backup, router, testing};
+use torngat_apiserver::{AppState, Backup, testing};
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
 
 async fn env() -> (Router, Store, TempDir) {
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
-    let app = router(AppState {
+    let app = testing::both_sides(AppState {
         backup: Backup::new(|| async { Ok(Some(b"sealed".to_vec())) }),
         ..testing::state(&store, dir.path())
     });

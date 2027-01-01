@@ -19,11 +19,11 @@
 //! on #144): the mark changes nothing in Raft, and the reconciler checks the rule, on its own Raft
 //! view, before it changes the voters.
 //!
-//! Not covered (S2-N7): the controller program takes the serving program's word for who asked, and
-//! reads node records the serving program writes. A taken-over serving program that writes a
-//! node's roles first has a member made for it (its record's key is the identity's, never the
-//! caller's), or marked `removing` (a standby's by `Members.Renew` too); one that writes a node's
-//! `spec.peer_address` first has any address other members can reach set on its member while it is
+//! Not covered (S2-N7): the controller program takes the operators' program's word for who asked
+//! (#571), and reads node records that it writes, as the serving program does. Taken over, if it
+//! writes a node's roles first it has a member made for it (its record's key is the identity's, never the
+//! caller's), or marked `removing` (a standby's by `Members.Renew` too); if it writes a node's
+//! `spec.peer_address` first it has any address other members can reach set on its member while it is
 //! `adding` (`Members.SetAddress`; the pinned peer key still decides who may answer there); and it
 //! names the administrator of a forced end.
 
@@ -41,7 +41,7 @@ use super::{OpError, Proof};
 
 /// An administrator's end of the wait for a removed member record, as `Members.EndWait` takes it:
 /// `torngat_members::cleared::Ending` without its time, which the controller program stamps.
-/// `by` is the serving program's word (who its client proved to be).
+/// `by` is the operators' program's word (who its client proved to be).
 #[derive(Debug, Clone)]
 pub struct EndWait {
     pub how: How,

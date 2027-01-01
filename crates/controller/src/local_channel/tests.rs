@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::{StreamExt, StreamMap};
 use torngat_api::image::Checksum;
 use torngat_proto::v1::{ConsoleOpened, ConsoleOutput, NodeAnswer, node_answer, node_request};
-use torngat_seam::channel::consoles::{Client, Server};
+use torngat_seam::channel::consoles::{Client, Cut, Server};
 use torngat_seam::channel::{CONSOLE_SOCKET, UPLOADS_SOCKET, uploads};
 use torngat_seam::testing::ChannelDir;
 use torngat_store::{Precondition, Store};
@@ -40,7 +40,9 @@ fn node(links: &Links, name: &'static str) -> Arc<AtomicUsize> {
                     let waiting = links.console_waiting(&me, o.session).unwrap();
                     let (input, mut typed) = mpsc::channel(1);
                     let (shows, output) = mpsc::channel(1);
-                    waiting.send(ConsoleSession { input, output }).unwrap();
+                    let cut = Cut::default();
+                    let session = ConsoleSession { input, output, cut };
+                    waiting.send(session).unwrap();
                     tokio::spawn(async move {
                         while let Some(d) = typed.recv().await {
                             let _ = shows.send(d).await;
@@ -97,7 +99,7 @@ async fn a_console_is_refused_unless_the_node_holds_the_instance() {
     let (n1, n2) = (node(&links, "n1"), node(&links, "n2"));
     let dir = ChannelDir::default();
     let seam = Seam::serving(store.clone(), None);
-    let server = Server::new(Consoles::new(seam, links.clone()));
+    let server = Server::new(Consoles::new(Side::Customers, seam, links.clone()));
     let (stop, stopped) = oneshot::channel::<()>();
     let served = tokio::spawn(server.serve(dir.bind(CONSOLE_SOCKET, None), async {
         let _ = stopped.await;
@@ -155,6 +157,56 @@ async fn a_console_is_refused_unless_the_node_holds_the_instance() {
     store.shutdown().await.unwrap();
 }
 
+/// #571 (fails first: the customers' program was given the consoles of `system`'s instances): each
+/// side's program opens and reads the consoles of its own side's instances only, whatever it asks for.
+/// Another's is not found, as one that is not there, and no node is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_s_program_is_given_its_own_side_s_consoles_only() {
+    use torngat_api::tenancy::SYSTEM_ORGANIZATION;
+    use torngat_seam::channel::consoles::Consoles as _;
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    enrolled(&store, &ca, "n1").await;
+    let links = Links::default();
+    let asked = node(&links, "n1");
+    let of = |org: &str| InstancePath {
+        org: n(org),
+        ..path("web", "vm-1")
+    };
+    for org in ["acme", SYSTEM_ORGANIZATION] {
+        let scope = Scope::Project {
+            org: n(org),
+            project: n("web"),
+        };
+        let v = json!({
+            "metadata": {"name": "vm-1", "scope": scope, "uid": instance_uid("vm-1"),
+                         "generation": 1},
+            "spec": {"vcpus": 1, "memory_mib": 64},
+            "status": {"phase": "running", "node": "n1", "node_uid": node_uid("n1")},
+        });
+        let key = keys::instance(&scope, &n("vm-1")).unwrap();
+        let v = serde_json::to_vec(&v).unwrap();
+        store.put(key, v, Precondition::None).await.unwrap();
+    }
+    for (side, its, other) in [
+        (Side::Customers, "acme", SYSTEM_ORGANIZATION),
+        (Side::Operators, SYSTEM_ORGANIZATION, "acme"),
+    ] {
+        let consoles = Consoles::new(side, Seam::serving(store.clone(), None), links.clone());
+        let before = asked.load(Ordering::SeqCst);
+        let read = consoles.output(of(other), 100).await;
+        assert_eq!(read, Err(Refused::NotFound), "{side:?}");
+        let session = consoles.open(of(other), true).await;
+        assert_eq!(session.unwrap_err(), Refused::NotFound, "{side:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), before, "{side:?}: asked");
+        // The control: its own.
+        assert_eq!(consoles.output(of(its), 100).await.unwrap(), b"n1");
+        consoles.open(of(its), true).await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), before + 2, "{side:?}");
+    }
+    store.shutdown().await.unwrap();
+}
+
 /// #571 (fails first: nothing was said): a node that could not answer for a console is named in the
 /// log, with the instance's id and no name a customer chose, once for many failures.
 #[tokio::test]
@@ -185,7 +237,7 @@ async fn a_node_that_fails_a_console_is_named_once() {
             });
         }
     });
-    let consoles = Consoles::new(Seam::serving(store.clone(), None), links);
+    let consoles = Consoles::new(Side::Customers, Seam::serving(store.clone(), None), links);
     for _ in 0..3 {
         use torngat_seam::channel::consoles::Consoles as _;
         let read = consoles.output(path("web", "vm-1"), 100).await;
@@ -271,19 +323,14 @@ async fn a_platform_image_is_never_read_from_the_customers_socket() {
     };
     let holds = program(std::slice::from_ref(&image), data).await;
     let without = program(&[], data).await;
-    let from = |customers: &Program, operators: Option<&Program>| {
-        FinishedUploads::new(
-            customers.reader.clone(),
-            operators.map(|o| o.reader.clone()),
-        )
+    let from = |customers: &Program, operators: &Program| {
+        FinishedUploads::new(customers.reader.clone(), operators.reader.clone())
     };
-    let alone = from(&holds, None);
-    assert_eq!(read(&alone, &project()).await.unwrap(), data);
-    let r = read(&alone, &Scope::Platform).await;
-    assert_eq!(r, Err(ReadError::NotThere), "no operators' program");
-    let r = read(&from(&holds, Some(&without)), &Scope::Platform).await;
+    let customers = from(&holds, &without);
+    assert_eq!(read(&customers, &project()).await.unwrap(), data);
+    let r = read(&customers, &Scope::Platform).await;
     assert_eq!(r, Err(ReadError::NotThere), "asked of the customers'");
-    let from = from(&without, Some(&holds));
+    let from = from(&without, &holds);
     assert_eq!(read(&from, &Scope::Platform).await.unwrap(), data);
     assert_eq!(read(&from, &project()).await, Err(ReadError::NotThere));
 
@@ -292,7 +339,7 @@ async fn a_platform_image_is_never_read_from_the_customers_socket() {
         org: n("system"),
         project: n("web"),
     };
-    assert_eq!(read(&alone, &system).await, Err(ReadError::NotThere));
+    assert_eq!(read(&customers, &system).await, Err(ReadError::NotThere));
     assert_eq!(read(&from, &system).await.unwrap(), data);
 
     // Nor one whose record does not say it is finished, and how large it is.
@@ -318,7 +365,7 @@ async fn a_node_that_reads_one_image_twice_has_one_place() {
     let data = large();
     let images = [image(&data), image(&data)];
     let program = program(&images, &data).await;
-    let from = FinishedUploads::new(program.reader.clone(), None);
+    let from = FinishedUploads::new(program.reader.clone(), program.reader.clone());
     let read = |node, i: &Image| from.read(node_uid(node), &project(), i, 0, u64::MAX);
     let mut older = read("n1", &images[0]).unwrap();
     older.next().await.unwrap().unwrap();
@@ -341,7 +388,7 @@ async fn one_slow_node_leaves_places_for_the_others() {
     let data = large();
     let images: Vec<_> = (0..=uploads::MAX_STREAMS).map(|_| image(&data)).collect();
     let program = program(&images, &data).await;
-    let from = FinishedUploads::new(program.reader.clone(), None);
+    let from = FinishedUploads::new(program.reader.clone(), program.reader.clone());
     let read = |node, i: &Image| from.read(node_uid(node), &project(), i, 0, u64::MAX);
     let (other, its) = images.split_first().unwrap();
     let mut held = Vec::new();
@@ -378,7 +425,7 @@ async fn many_waiting_images_of_a_node_leave_another_node_served() {
     let data = large();
     let images: Vec<_> = (0..=NODE_READS).map(|_| image(&data)).collect();
     let program = program(&images, &data).await;
-    let from = FinishedUploads::new(program.reader.clone(), None);
+    let from = FinishedUploads::new(program.reader.clone(), program.reader.clone());
     let read = |node, i: &Image| from.read(node_uid(node), &project(), i, 0, u64::MAX);
     let (other, its) = images.split_first().unwrap();
     let mut held = Vec::new();
@@ -403,7 +450,7 @@ async fn stalled_project_images_leave_a_node_its_platform_images() {
     let images: Vec<_> = (0..NODE_READS).map(|_| image(&data)).collect();
     let customers = program(&images, &data).await;
     let operators = program(&images[..1], &data).await;
-    let from = FinishedUploads::new(customers.reader.clone(), Some(operators.reader.clone()));
+    let from = FinishedUploads::new(customers.reader.clone(), operators.reader.clone());
     let read = |scope: &Scope, i: &Image| from.read(node_uid("n1"), scope, i, 0, u64::MAX);
     let mut platform = read(&Scope::Platform, &images[0]).unwrap();
     let mut got = platform.next().await.unwrap().unwrap();

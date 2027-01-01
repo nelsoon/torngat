@@ -533,11 +533,15 @@ async fn a_move_rests_on_its_three_decisions() {
     let changed = async || drop(e.done("PATCH", WEB_PLACE, label).await);
     let got = e.moves_web_then("ada", "b", changed).await;
     assert_eq!(got.0, CHANGED, "{}", got.1);
-    // Moved to where they have nothing, and then to where they have the role.
-    for want in [DENIED, CHANGED] {
+    // Moved to where they have nothing, and then to where they have the role: the move that they asked is
+    // of a place it is not in any more, which the controller program says before the decision is made again,
+    // and asked again it is decided on the new one.
+    for want in [DENIED, 200] {
         let elsewhere = async || drop(e.done_move(MOVE_WEB, Some("c")).await);
         let got = e.moves_web_then("ada", "b", elsewhere).await;
-        assert_eq!((got.0, place().await), (want, json!("c")), "{}", got.1);
+        assert_eq!((got.0, place().await), (CHANGED, json!("c")), "{}", got.1);
+        let again = e.tries_to_move("ada", MOVE_WEB, Some("b")).await;
+        assert_eq!(again.0, want, "{}", again.1);
         e.done_move(MOVE_WEB, Some("a")).await;
         e.grant_in("c", "admin", "ada", None).await;
     }

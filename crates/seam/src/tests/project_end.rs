@@ -34,7 +34,7 @@ impl World {
         let dir = TempDir::new().unwrap();
         let store = open(dir.path()).await;
         Self {
-            seam: Seam::serving(store.clone(), None),
+            seam: Seam::serving(store.clone(), None).for_customers(),
             store,
             _dir: dir,
         }
@@ -478,7 +478,9 @@ async fn the_end_leaves_no_tombstone_under_the_uid_of_a_platform_project() {
         org: n("system"),
         project: n("tools"),
     };
-    w.seam.end_project(&tools, uid, marked).await.unwrap();
+    // The platform's own organization is the operators' program's.
+    let operators = operators(&w.store, None);
+    operators.end_project(&tools, uid, marked).await.unwrap();
     let record = w.record(uid).await;
     let ended = matches!(record, Some(ProjectKeyRecord::Destroyed { id: None, .. }));
     assert!(ended, "{record:?}");
@@ -758,7 +760,7 @@ async fn the_end_on_a_controller_that_does_not_lead_writes_nothing() {
     let leader = scheduling::ready_leader(&stores).await;
     let of = |store: &Store| World {
         store: store.clone(),
-        seam: Seam::serving(store.clone(), None),
+        seam: Seam::serving(store.clone(), None).for_customers(),
         _dir: TempDir::new().unwrap(),
     };
     let w = of(&leader);

@@ -2091,7 +2091,8 @@ fn the_controller_program_serves_its_two_sockets_once_its_keys_side_started() {
             socket.display()
         );
     }
-    // Which handle each socket serves: the serving socket the controller's own, which signs and
+    // Which handle each socket serves: the serving socket the controller's own, which signs; the
+    // operators' (bound as the other two are) the same under its own lists, with the backup, which
     // knows this node (its own node's removal refused); the scheduling socket the scheduling
     // code's, whose caller may not make an operation (refused by the server's gate before it
     // reaches the handle, which the client sees as no answer). Each refuses the other caller.
@@ -2111,16 +2112,39 @@ fn the_controller_program_serves_its_two_sockets_once_its_keys_side_started() {
         assert!(serving.signs(), "the serving socket's handle signs");
         let own = Name::new("n1").unwrap();
         assert_eq!(serving.node(), Some(&own));
+        // An administrator's operations are the operators' socket's alone (#571), whose handle knows
+        // the node too and has the backup.
+        let operators = common::ctl(&data).with_extension("seam");
+        let operators = operators.join("platform").join("seam.sock");
+        let operators = Client::connect(at(&operators, Caller::Platform))
+            .await
+            .unwrap();
+        // By the server's gate, as the scheduling program's below.
         let removed = serving.remove_node(&own).await;
+        assert!(
+            matches!(removed, Err(OpError::Store(StoreError::Unavailable))),
+            "{removed:?}"
+        );
+        let removed = operators.remove_node(&own).await;
         assert!(matches!(removed, Err(OpError::Refused(_))), "{removed:?}");
+        // No handle is kept: each holds its connection.
         let backup = torngat_seam::Seam::connected(serving.clone())
             .make_backup()
             .await;
         assert!(
+            matches!(backup, Err(OpError::Store(StoreError::Refused(_)))),
+            "{:?}",
+            backup.map(drop)
+        );
+        let backup = torngat_seam::Seam::connected(operators.clone())
+            .make_backup()
+            .await;
+        assert!(
             backup.is_ok(),
-            "the serving socket's handle has the backup: {:?}",
+            "the operators' socket's handle has the backup: {:?}",
             backup.err()
         );
+        drop(operators);
         let scheduling = Client::connect(at(&schedule, Caller::Scheduling))
             .await
             .unwrap();

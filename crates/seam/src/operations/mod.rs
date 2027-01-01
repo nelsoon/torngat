@@ -1,5 +1,5 @@
 //! The controller program's named operations that S2-2 builds (owner's decisions Q320 a, Q322 a,
-//! Q323 a, Q331 a and Q332 a on #144): writes the serving program's lists leave out, each made by
+//! Q323 a, Q331 a and Q332 a on #144): writes its clients' lists leave out, each made by
 //! the controller program after checks of its own, on its own reads.
 //!
 //! - `Volume.DestroyKey` ([`destroy_volume_key`]): a volume's key goes before its object.
@@ -43,11 +43,12 @@
 //! implemented in `torngatd`, which seals it for the recovery code, and given to the handle the
 //! API asks.
 //!
-//! Not covered (S2-N7, owner's decision Q330 a): the checks read records the serving program can
-//! write itself. A taken-over serving program can mark a volume as being deleted and then have
-//! its key destroyed, or make a node look empty (decommissioned, nothing on it) and then have it
-//! removed; S2-4 narrows it. Pinned by `a_serving_program_that_marks_a_volume_deleting_has_its_key_destroyed`
-//! and `a_serving_program_that_empties_a_node_has_it_removed`.
+//! Not covered (S2-N7, owner's decision Q330 a): the checks read records the program that
+//! asks can write itself. A taken-over serving program can mark a volume as being deleted and then
+//! have its key destroyed, and a taken-over operators' program can make a node look empty
+//! (decommissioned, nothing on it) and then have it removed (#571). Pinned by
+//! `a_serving_program_that_marks_a_volume_deleting_has_its_key_destroyed`
+//! and `an_operators_program_that_empties_a_node_has_it_removed`.
 
 pub mod admin_keys;
 mod backup;

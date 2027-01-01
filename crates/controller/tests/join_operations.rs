@@ -239,13 +239,12 @@ async fn the_renewal_token_s_attempts_are_not_limited_by_the_operation() {
     let cfg = node_cfg(&e, "n1", "active").await;
     let token = torngat_pki::RenewalToken::generate(n("n1")).unwrap();
     let now = time::OffsetDateTime::now_utc();
-    seam.renewal_token(
-        &n("n1"),
-        token.record(now, DAY),
-        torngat_seam::Proof::default(),
-    )
-    .await
-    .unwrap();
+    // An administrator makes it, by the operators' program.
+    let record = token.record(now, DAY);
+    let made = seam.clone().for_operators();
+    made.renewal_token(&n("n1"), record, torngat_seam::Proof::default())
+        .await
+        .unwrap();
     for _ in 0..2 {
         let wrong = torngat_pki::RenewalToken::generate(n("n1")).unwrap();
         let r = seam

@@ -1,8 +1,7 @@
 //! The node-facing program's side of the local channel (#571 AS-4; `torngat_seam::channel`): the
-//! consoles it serves to the customers' program (`torngatd tenant`), and which program it reads a
-//! finished upload from ([`crate::Serving::with_project_uploads`]): that one a project's, this one
-//! the platform's. The operators' API's consoles and uploads stay in this process (`service.rs`,
-//! `torngatd`'s `serve.rs`).
+//! consoles it serves to the program of each side of the API, on a socket of that side's own
+//! ([`Consoles`]), and which program it reads a finished upload from
+//! ([`crate::Serving::with_uploads`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,10 +24,42 @@ use crate::service::Faults;
 use crate::write_budget::LOG_EVERY;
 use crate::{keys, storage};
 
-/// The consoles of the instances of this controller's nodes: the node is found in the records
-/// here, never taken from who asks.
+/// The side of the API that has a scope, and the program of that side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// Every project but those of the platform's own organization.
+    Customers,
+    /// The platform's own organization (#553), and what is in no project.
+    Operators,
+}
+
+impl Side {
+    fn of(scope: &Scope) -> Self {
+        match scope {
+            Scope::Project { org, .. }
+                if !torngat_api::tenancy::is_on_operators_side(org.as_str()) =>
+            {
+                Self::Customers
+            }
+            Scope::Project { .. } | Scope::Platform | Scope::Organization { .. } => Self::Operators,
+        }
+    }
+
+    /// Its program, as the log names it.
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Customers => "customers",
+            Self::Operators => "operators",
+        }
+    }
+}
+
+/// The consoles of the instances of this controller's nodes, for the program of one side: the node is
+/// found in the records here, never taken from who asks, and an instance of the other side is not
+/// found, whatever that program authorized.
 #[derive(Debug, Clone)]
 pub struct Consoles {
+    side: Side,
     seam: Seam,
     links: Links,
     /// When each node last could not answer, to name it in the log at most once a [`LOG_EVERY`].
@@ -43,9 +74,10 @@ struct Placed {
 }
 
 impl Consoles {
-    pub fn new(seam: Seam, links: Links) -> Arc<Self> {
+    pub fn new(side: Side, seam: Seam, links: Links) -> Arc<Self> {
         let failed = Arc::new(Faults::default().spaced(LOG_EVERY));
         Arc::new(Self {
+            side,
             seam,
             links,
             failed,
@@ -63,6 +95,10 @@ impl Consoles {
             org: of.org,
             project: of.project,
         };
+        // Not this program's side: as one that is not there.
+        if Side::of(&scope) != self.side {
+            return Err(Refused::NotFound);
+        }
         let key = keys::instance(&scope, &of.instance).map_err(|e| unread(&e))?;
         let found = storage::get::<Instance>(&self.seam, &key).await;
         let (instance, _) = found.map_err(|e| unread(&e))?.ok_or(Refused::NotFound)?;
@@ -84,7 +120,7 @@ impl Consoles {
         }
     }
 
-    /// The failure of the link of the node `on` is on, as the customers' program is told it: not
+    /// The failure of the link of the node `on` is on, as the program that asked is told it: not
     /// which node, so that a node that could not answer is named here.
     fn refused(&self, on: &Placed, e: LinkError) -> Refused {
         match e {
@@ -95,7 +131,8 @@ impl Consoles {
             LinkError::Failed => {
                 if self.failed.note(on.node, Some(Instant::now())) {
                     tracing::warn!(node = %on.name, instance = %on.instance,
-                        "a console asked for by the customers' program failed: {e} (said at most \
+                        side = self.side.program(),
+                        "a console asked for by a program of the API failed: {e} (said at most \
                          once a minute for a node)");
                 }
                 Refused::Failed
@@ -119,11 +156,8 @@ impl torngat_seam::channel::consoles::Consoles for Consoles {
             let asked = self.links.open_console(on.node, on.instance, may_type);
             let session = asked.await.map_err(|e| self.refused(&on, e))?;
             tracing::info!(node = %on.name, instance = %on.instance, may_type,
-                "a console session is opened for the customers' program");
-            Ok(Session {
-                input: session.input,
-                output: session.output,
-            })
+                side = self.side.program(), "a console session is opened for a program of the API");
+            Ok(session)
         })
     }
 }
@@ -135,11 +169,11 @@ impl torngat_seam::channel::consoles::Consoles for Consoles {
 pub const NODE_READS: usize = 2;
 
 /// The programs that keep finished uploads, by whose images they are, and what nodes read of
-/// them ([`FinishedUploads::keeps`]). Cheap to clone: clones share the reads under way.
+/// them ([`FinishedUploads::read`]). Cheap to clone: clones share the reads under way.
 #[derive(Debug, Clone)]
 pub struct FinishedUploads {
     customers: Keeper,
-    operators: Option<Keeper>,
+    operators: Keeper,
 }
 
 /// One program that keeps uploads. Its reads are apart from the other program's: one that stalls
@@ -162,36 +196,25 @@ struct Reads {
 impl FinishedUploads {
     /// `customers`: the customers' program's, the images of customers' projects. `operators`: the
     /// operators' program's, the platform's images and those of the platform's own organization
-    /// (#553); `None` while no such program keeps them.
-    pub fn new(customers: Reader, operators: Option<Reader>) -> Self {
+    /// (#553).
+    pub fn new(customers: Reader, operators: Reader) -> Self {
         let keeper = |reader| Keeper {
             reader,
             reads: Arc::default(),
         };
         Self {
             customers: keeper(customers),
-            operators: operators.map(keeper),
+            operators: keeper(operators),
         }
     }
 
     /// The program that keeps the uploads of the images in `scope`: only a customer's project's are
     /// the customers' program's.
-    fn keeper(&self, scope: &Scope) -> Option<&Keeper> {
-        let customers = match scope {
-            Scope::Project { org, .. } => !torngat_api::tenancy::is_on_operators_side(org.as_str()),
-            Scope::Platform | Scope::Organization { .. } => false,
-        };
-        if customers {
-            Some(&self.customers)
-        } else {
-            self.operators.as_ref()
+    fn keeper(&self, scope: &Scope) -> &Keeper {
+        match Side::of(scope) {
+            Side::Customers => &self.customers,
+            Side::Operators => &self.operators,
         }
-    }
-
-    /// Whether one of these programs keeps the uploads of the images in `scope`. If none does, they
-    /// are in the directory of the program that asks.
-    pub fn keeps(&self, scope: &Scope) -> bool {
-        self.keeper(scope).is_some()
     }
 
     /// Reads for the node `node` (its id) the finished upload of `image`, whose record is in
@@ -208,7 +231,7 @@ impl FinishedUploads {
         offset: u64,
         most: u64,
     ) -> Result<Reading, ReadError> {
-        let keeper = self.keeper(scope).ok_or(ReadError::NotThere)?;
+        let keeper = self.keeper(scope);
         let finished = image.status.uploaded.then_some(image.status.download_bytes);
         let uid = image.metadata.uid;
         let upload = Recorded {

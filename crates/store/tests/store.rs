@@ -781,19 +781,20 @@ fn files_where(found_in: impl Fn(&str) -> bool) -> Vec<String> {
 /// stored level (`torngat_peer::stored_level`), which is read for the peer protocol number and for
 /// the standby's start-up check of its own numbers against it, and the API's check of the
 /// administrator's key on a controller that does not lead, which only sends the administrator to
-/// the leader or answers its version (`admin_keys::held_here`). The API reaches it through the
-/// serving program's handle (`crates/seam/src/lib.rs`, #144 S2-2), which allows that key alone,
+/// the leader or answers its version (`admin_keys::held_here`). Each side of the API reaches it through
+/// its program's handle (`crates/seam/src/lib.rs`, #144 S2-2), which allows that key alone,
 /// and the handle's tests check so. Scans the workspace's crates for any other file that uses the
 /// identifier (a call, a path, a method reference, a comment).
 #[test]
 fn local_get_is_called_only_where_allowed() {
     // The definition, this test file (which tests it), the peer transport's file that reads the
-    // stored level, the API's administrator keys, the serving program's handle the API calls
+    // stored level, the API's administrator keys, the programs' handle the API calls
     // it through, with its tests, and the seam's server and client (#144 S2-5b: the handle's
     // `local_get` spoken over the seam's socket), with the server's tests, and the scheduling
-    // caller's tests (#144 S2-4a: it has no local get). A caller is added here by name in the
+    // caller's tests (#144 S2-4a: it has no local get) and those of the callers that the API's split
+    // made (#571: the serving one has none any more). A caller is added here by name in the
     // change that adds it, and nothing else.
-    const ALLOWED: [&str; 10] = [
+    const ALLOWED: [&str; 11] = [
         "crates/store/src/lib.rs",
         "crates/store/tests/store.rs",
         "crates/peer/src/stored.rs",
@@ -804,6 +805,7 @@ fn local_get_is_called_only_where_allowed() {
         "crates/seam/src/server/tests.rs",
         "crates/seam/src/client/mod.rs",
         "crates/seam/src/tests/scheduling.rs",
+        "crates/seam/src/tests/api_callers.rs",
     ];
     let found = files_using("local_get");
     assert!(
@@ -2415,8 +2417,9 @@ fn wait_applied_is_called_only_where_allowed() {
 /// the rule on an organization's state key (`crates/seam/src/tests/organization_state.rs`, #571: the
 /// customers' caller puts it again in a transaction, as it is, and in no other way), those of the
 /// rule on what that caller writes of customers' resources
-/// (`crates/seam/src/tests/customers_write.rs`, #571: it holds for a transaction too), and
-/// the provider networks' address allocations (#144 S2-4n): the interface pass
+/// (`crates/seam/src/tests/customers_write.rs`, #571: it holds for a transaction too), those of the
+/// rule on what the serving program writes of a node (`crates/seam/src/tests/node_record.rs`, #571,
+/// likewise), and the provider networks' address allocations (#144 S2-4n): the interface pass
 /// (`crates/controller/src/interfaces.rs`, an address given on the condition that the provider
 /// network and its record are as read) and the API's provider networks
 /// (`crates/apiserver/src/platform/provider_networks.rs`, a provider network deleted with its
@@ -2447,8 +2450,10 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 52] = [
+    const ALLOWED: [&str; 53] = [
         "crates/store/src/lib.rs",
+        // What the serving program writes of a node (#571).
+        "crates/seam/src/tests/node_record.rs",
         // A session that its browser binds to a key (#558), on the condition that it is as read.
         "crates/apiserver/src/auth/browser.rs",
         // The limits of a quota (#145), on the condition that they, and the organization, are as read.
@@ -2600,6 +2605,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/tests/api_callers.rs"
             || f == "crates/seam/src/tests/organization_state.rs"
             || f == "crates/seam/src/tests/customers_write.rs"
+            // What the serving program writes of a node (#571).
+            || f == "crates/seam/src/tests/node_record.rs"
             // A put that a quota lets in, on the condition that it had (#145).
             || f == "crates/seam/src/lib.rs"
             || f == "crates/seam/src/tests/quotas.rs"

@@ -333,7 +333,7 @@ async fn a_bind_that_the_store_does_not_answer_is_told_to_come_again() {
     let mut st = s.e.st.clone();
     let hurried = s.e.store.clone();
     let hurried = hurried.with_timeouts(torngat_store::READ_TIMEOUT, std::time::Duration::ZERO);
-    st.seam = torngat_seam::Seam::serving(hurried, None);
+    st.seam = torngat_seam::Seam::serving(hurried, None).for_customers();
     let app = web_app(&st, &s.keys);
     let told = app.oneshot(get(WHOAMI, &both)).await.unwrap();
     assert_eq!(told.status(), 503);

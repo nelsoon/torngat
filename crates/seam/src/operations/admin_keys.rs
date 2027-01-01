@@ -158,8 +158,8 @@ impl AdminKeys {
 /// version's admin token (`platform/settings/admintoken`). The rules about the caller's own key
 /// (that it is still held, never the one removed) are the API's, which has the connection.
 ///
-/// Not covered (S2-N7): the serving program's word is taken for the list, so a taken-over serving
-/// program can replace the keys with any list that keeps the rules, its own key included. Each
+/// Not covered (S2-N7): the operators' program's word is taken for the list (#571), so once taken
+/// over it can replace the keys with any list that keeps the rules, its own key included. Each
 /// replacement is logged here, in the controller program's journal, with the number of keys and
 /// their fingerprints (each the SHA-256 of a public key: no secret), so that one asked over the
 /// seam's socket leaves a trace on this side too.

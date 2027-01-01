@@ -39,7 +39,7 @@ pub(super) async fn forms(s: &Served) -> [Seam; 2] {
 /// the view: the same in both forms, and the store's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_set_crosses_the_socket_in_the_order_asked() {
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     let one = put(&s.store, "compute/s/1", b"one".to_vec()).await;
     // Another segment than `compute/s`.
     put(&s.store, "compute/s-other", b"no".to_vec()).await;
@@ -72,7 +72,7 @@ async fn a_set_crosses_the_socket_in_the_order_asked() {
 /// or read: one off it, wherever it stands, refuses the whole call in both forms.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_key_or_prefix_off_the_list_refuses_the_whole_set() {
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     put(&s.store, "keys/platform", b"secret".to_vec()).await;
     put(&s.store, "compute/a", b"a".to_vec()).await;
     let forms = forms(&s).await;
@@ -116,7 +116,7 @@ async fn one_key_or_prefix_off_the_list_refuses_the_whole_set() {
 /// or prefixes from a client that does not count them are a request refused, unread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_set_over_a_bound_is_refused_across_the_socket() {
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     for first in (0..MAX_SET_ROWS).step_by(MAX_OPERATIONS) {
         let rows = (first..first + MAX_OPERATIONS).map(|i| format!("ops/r/{i:04}"));
         put_together(&s.store, rows, b"v").await;
@@ -171,7 +171,7 @@ async fn a_set_over_a_bound_is_refused_across_the_socket() {
 async fn a_set_holds_a_call_s_place_and_no_full_reading_s() {
     let s = serve(With {
         hold: true,
-        ..Default::default()
+        ..customers()
     })
     .await;
     let r = raw(&s.path);
@@ -179,7 +179,7 @@ async fn a_set_holds_a_call_s_place_and_no_full_reading_s() {
         let mut r = r.clone();
         tokio::spawn(async move {
             r.read_set(v1::ReadSetRequest {
-                keys: vec!["compute/a".into()],
+                keys: vec!["compute/orgs/a".into()],
                 prefixes: vec![],
                 within_ms: 30_000,
             })
@@ -206,7 +206,7 @@ async fn a_set_holds_a_call_s_place_and_no_full_reading_s() {
 async fn a_set_is_answered_by_its_deadline() {
     let s = serve(With {
         hold: true,
-        ..Default::default()
+        ..operators()
     })
     .await;
     let client = Seam::connected(s.client().await);
@@ -227,7 +227,7 @@ async fn a_set_is_answered_by_its_deadline() {
 async fn a_set_past_its_deadline_is_logged() {
     let s = serve(With {
         hold: true,
-        ..Default::default()
+        ..operators()
     })
     .await;
     let path = s._root.path().join("log");
@@ -276,16 +276,16 @@ async fn a_set_past_its_deadline_is_logged() {
 /// client as a read index source, a set crosses the same way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_set_waits_past_its_deadline_for_no_server_and_no_place() {
-    let s = serve(With::default()).await;
+    let s = serve(customers()).await;
     let (path, hang, _dir) = hanging_proxy(&s);
     let client = Client::connect(Config {
         path,
         server_uid: me().0,
-        caller: Caller::Serving,
+        caller: Caller::Tenant,
     })
     .await
     .unwrap();
-    let asked = set(&["compute/a"], &["ops"]);
+    let asked = set(&["compute/orgs/a"], &["ops/operations/orgs"]);
     let source: &dyn ReadIndexed = &client;
     let read = source.read_set(asked.clone(), soon()).await.unwrap();
     assert_eq!(read, s.store.read_set(&asked).await.unwrap());
@@ -380,7 +380,7 @@ async fn a_replica_that_does_not_lead_answers_a_set_from_one_view() {
         follower: stores[(led + 1) % 3].clone(),
         cut: false.into(),
     });
-    let alone = Seam::serving(source.follower.clone(), None);
+    let alone = Seam::serving(source.follower.clone(), None).for_operators();
     let dir = socket_dir(root.path(), "serve");
     let (uid, gid) = me();
     let socket = Socket::bind(&dir, gid, uid).unwrap();
@@ -401,7 +401,7 @@ async fn a_replica_that_does_not_lead_answers_a_set_from_one_view() {
     let client = Client::connect(Config {
         path,
         server_uid: uid,
-        caller: Caller::Serving,
+        caller: Caller::Platform,
     })
     .await
     .unwrap();
@@ -459,7 +459,7 @@ async fn a_replica_that_does_not_lead_answers_a_set_from_one_view() {
 /// gives a new client that same refusal, before it looks at the call.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_of_protocol_6_is_refused() {
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     let status = numbered(channel(&s.path), Some("6"))
         .read_set(v1::ReadSetRequest::default())
         .await

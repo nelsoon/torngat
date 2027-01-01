@@ -19,7 +19,8 @@ use crate::codec::BoundedDecoder;
 /// Its own, shared with no other protocol of Torngat.
 ///
 /// 1: the first (#144 S2-8a).
-pub const HEARD_PROTOCOL: u32 = 1;
+/// 2: the scheduler's state left it (#571 AS-3): the call asks nothing.
+pub const HEARD_PROTOCOL: u32 = 2;
 
 /// The metadata key the call carries [`HEARD_PROTOCOL`] in, as decimal text.
 pub const HEARD_PROTOCOL_HEADER: &str = "torngat-heard-protocol";
@@ -38,8 +39,8 @@ pub const MAX_NODES: usize = 4096;
 /// length (2).
 const NODE_BYTES: usize = 31;
 
-/// Most bytes of one `Says`.
-pub const MAX_SAYS_BYTES: usize = 1024;
+/// Most bytes of one `ListenRequest`, which has no field.
+const MAX_LISTEN_BYTES: usize = 16;
 
 /// One bound per message type of the stream: `(type, its name in heard.proto, most bytes)`.
 macro_rules! bounds {
@@ -58,7 +59,7 @@ macro_rules! bounds {
 }
 
 bounds! {
-    Says => MAX_SAYS_BYTES,
+    ListenRequest => MAX_LISTEN_BYTES,
     // A full `Nodes`, the message's tag and length (4) and `sent` with its tag (at most 11).
     Hears => MAX_NODES * NODE_BYTES + 16,
 }
@@ -117,7 +118,7 @@ mod tests {
         let bound = max_bytes::<v1::Hears>().expect("bound");
         assert!(full(MAX_NODES).encoded_len() <= bound);
         assert!(full(MAX_NODES + 1).encoded_len() > bound);
-        assert_eq!(max_bytes::<v1::Says>(), Some(MAX_SAYS_BYTES));
+        assert_eq!(max_bytes::<v1::ListenRequest>(), Some(MAX_LISTEN_BYTES));
         assert_eq!(max_bytes::<v1::Unit>(), None);
     }
 }

@@ -38,9 +38,10 @@ report "" "$stray" "every path waiting_for looks at is moved under the test tree
 say() { :; }
 eval "$moved"
 # Every unit active, or none, torngat-controller as CTL says, torngat-controller-serve as SERVE,
-# torngat-controller-schedule as SCHEDULE, torngat-controller-tenant as TENANT and torngat-formulas as
+# torngat-controller-schedule as SCHEDULE, torngat-controller-platform as PLATFORM,
+# torngat-controller-tenant as TENANT and torngat-formulas as
 # FORMULAS (active, restarting: active with another run at each sample, inactive: no run;
-# TENANT=missing, FORMULAS=missing: no such unit; FORMULAS=activating: between two runs at each sample,
+# PLATFORM=missing, TENANT=missing, FORMULAS=missing: no such unit; FORMULAS=activating: between two runs at each sample,
 # seldom: at one in five, last: at the one 30 s after the first, ended: at each but the first;
 # CTL=again: another run from 20 s on), and torngat-formulas-conditions as CONDITIONS, with the same
 # words; is-failed: only torngat-controller, when FAILED=yes.
@@ -60,6 +61,7 @@ systemctl() {
         torngat-controller.service) [ "${CTL:-active}" != inactive ] ;;
         torngat-controller-serve.service) [ "${SERVE:-active}" != inactive ] ;;
         torngat-controller-schedule.service) [ "${SCHEDULE:-active}" != inactive ] ;;
+        torngat-controller-platform.service) [[ ${PLATFORM:-active} != @(inactive|missing) ]] ;;
         torngat-controller-tenant.service) [[ ${TENANT:-active} != @(inactive|missing) ]] ;;
         torngat-formulas.service) formulas_runs "${FORMULAS:-active}" ;;
         torngat-formulas-conditions.service) formulas_runs "${CONDITIONS:-active}" ;;
@@ -67,6 +69,10 @@ systemctl() {
       esac ;;
     "show -P")
       [ "$3" != MainPID ] || { [ "$4" = torngatd.service ] && echo 4242; return; }
+      if [ "$3 $4" = "LoadState torngat-controller-platform.service" ]; then
+        if [ "${PLATFORM:-active}" = missing ]; then echo not-found; else echo loaded; fi
+        return
+      fi
       if [ "$3 $4" = "LoadState torngat-controller-tenant.service" ]; then
         if [ "${TENANT:-active}" = missing ]; then echo not-found; else echo loaded; fi
         return
@@ -84,6 +90,7 @@ systemctl() {
         state=${CTL:-active}
         [ "$u" != torngat-controller-serve.service ] || state=${SERVE:-active}
         [ "$u" != torngat-controller-schedule.service ] || state=${SCHEDULE:-active}
+        [ "$u" != torngat-controller-platform.service ] || state=${PLATFORM:-active}
         [ "$u" != torngat-controller-tenant.service ] || state=${TENANT:-active}
         [ "$u" != torngat-formulas.service ] || state=${FORMULAS:-active}
         case "$u $state" in
@@ -98,6 +105,9 @@ systemctl() {
           "torngat-controller-schedule.service active") echo schedule-run ;;
           "torngat-controller-schedule.service restarting") echo "schedule-run-$CLOCK" ;;
           "torngat-controller-schedule.service inactive") echo ;;
+          "torngat-controller-platform.service active") echo platform-run ;;
+          "torngat-controller-platform.service restarting") echo "platform-run-$CLOCK" ;;
+          "torngat-controller-platform.service inactive" | "torngat-controller-platform.service missing") echo ;;
           "torngat-controller-tenant.service active") echo tenant-run ;;
           "torngat-controller-tenant.service restarting") echo "tenant-run-$CLOCK" ;;
           "torngat-controller-tenant.service inactive" | "torngat-controller-tenant.service missing") echo ;;
@@ -300,6 +310,17 @@ TENANT=missing
 report 0 "$(waits)" "member, an extension without the customers' program: healthy"
 TENANT=active
 report 0 "$(waits)" "member, the four programs stable for 30 s: healthy"
+# The operators' program too (#571), whichever kind of member it is, where the extension has it.
+PLATFORM=inactive
+report "torngat-controller-platform to be active" "$(waiting_for)" "member, operators' program not active: not healthy"
+report 3 "$(waits)" "member, operators' program not active: never healthy"
+PLATFORM=restarting
+report "" "$(waiting_for)" "member, operators' program active at the sample: nothing waited for"
+report 3 "$(waits)" "member, operators' program active but restarting: never healthy"
+PLATFORM=missing
+report 0 "$(waits)" "member, an extension without the operators' program: healthy"
+PLATFORM=active
+report 0 "$(waits)" "member, the five programs stable for 30 s: healthy"
 # The formula program too (#561), where the extension has it; its restarts do not count.
 FORMULAS=inactive
 report "torngat-formulas to be active" "$(waiting_for)" "member, formula program not active: not healthy"
@@ -369,8 +390,8 @@ report 0 "$(waits)" "member, an extension from before the unit for conditions: h
 CONDITIONS=active
 ACTIVE=no
 report 3 "$(waits)" "member, services down: never healthy"
-# A node without a section: no program of the four runs.
-reset; touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"; CTL=inactive SERVE=inactive SCHEDULE=inactive TENANT=inactive FORMULAS=inactive CONDITIONS=inactive
+# A node without a section: no program of the five runs.
+reset; touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"; CTL=inactive SERVE=inactive SCHEDULE=inactive PLATFORM=inactive TENANT=inactive FORMULAS=inactive CONDITIONS=inactive
 report "" "$(waiting_for)" "no section, controller program inactive: healthy"
 report 0 "$(waits)" "no section, controller program inactive for 30 s: healthy"
 
