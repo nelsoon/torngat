@@ -811,7 +811,7 @@ async fn a_renewal_token_is_recorded_only_for_an_enrolled_node() {
 async fn an_operation_writes_only_while_its_proof_holds() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone(), None);
+    let seam = operators(&store, None);
     let put = async |at: &str, value: Vec<u8>| {
         let done = store.put(key(at), value, Precondition::None).await;
         done.unwrap()
@@ -917,7 +917,7 @@ async fn a_handle_given_its_node_later_refuses_it_as_one_made_with_it() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
     removable(&store, Uuid::new_v4()).await;
-    let without = Seam::serving(store.clone(), None);
+    let without = operators(&store, None);
     let own = without.clone().with_node(n("n1"));
     assert_eq!(own.node(), Some(&n("n1")));
     assert_eq!(without.node(), None);
@@ -937,12 +937,12 @@ async fn a_node_is_removed_only_when_decommissioned_and_empty() {
     let store = open(dir.path()).await;
     let uid = Uuid::new_v4();
     removable(&store, uid).await;
-    let own = Seam::serving(store.clone(), Some(n("n1")));
+    let own = operators(&store, Some(n("n1")));
     assert!(matches!(
         own.remove_node(&n("n1")).await,
         Err(OpError::Refused(_))
     ));
-    let seam = Seam::serving(store.clone(), None);
+    let seam = operators(&store, None);
     store
         .put(
             key("platform/nodes/n1"),
@@ -998,14 +998,14 @@ async fn a_node_is_removed_only_when_decommissioned_and_empty() {
     store.shutdown().await.unwrap();
 }
 
-/// Not covered, pinned (S2-N7, owner's decision Q330 a): a serving program that decommissions a
+/// Not covered, pinned (S2-N7, owner's decision Q330 a): an operators' program that decommissions a
 /// node and deletes what is on it, through its own handle, then asks `Node.Remove`, has the node
-/// removed.
+/// removed. The serving program writes both too, and may not ask the removal (#571).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_serving_program_that_empties_a_node_has_it_removed() {
+async fn an_operators_program_that_empties_a_node_has_it_removed() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone(), None);
+    let (serving, seam) = (Seam::serving(store.clone(), None), operators(&store, None));
     let uid = Uuid::new_v4();
     removable(&store, uid).await;
     store
@@ -1030,6 +1030,12 @@ async fn a_serving_program_that_empties_a_node_has_it_removed() {
     .await
     .unwrap();
     seam.delete(p, Precondition::None).await.unwrap();
+    let asked = serving.remove_node(&n("n1")).await;
+    assert!(
+        matches!(asked, Err(OpError::Store(StoreError::Refused(_)))),
+        "{asked:?}"
+    );
+    assert!(!gone(&store).await);
     seam.remove_node(&n("n1")).await.unwrap();
     assert!(gone(&store).await);
     store.shutdown().await.unwrap();
@@ -1058,7 +1064,7 @@ async fn no_renewal_token_for_the_controller_s_own_node() {
         .put(ik.clone(), identity(uid), Precondition::Absent)
         .await
         .unwrap();
-    let own = Seam::serving(store.clone(), Some(n("n1")));
+    let own = operators(&store, Some(n("n1")));
     assert_eq!(own.node(), Some(&n("n1")));
     let r = own
         .renewal_token(&n("n1"), token(), crate::Proof::default())
@@ -1066,7 +1072,7 @@ async fn no_renewal_token_for_the_controller_s_own_node() {
     assert!(matches!(r, Err(OpError::Refused(_))), "{r:?}");
     assert_eq!(store.get(&ik).await.unwrap().unwrap().revision, rev);
     // Another node, through the same handle: recorded.
-    let seam = Seam::serving(store.clone(), Some(n("n2")));
+    let seam = operators(&store, Some(n("n2")));
     assert!(
         !seam
             .renewal_token(&n("n1"), token(), crate::Proof::default())
@@ -1390,10 +1396,10 @@ async fn the_volume_key_s_answer_shows_no_key() {
 async fn a_handle_without_operations_refuses_the_server_certificate() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone(), None);
-    for role in [
-        torngat_pki::ServerRole::Controller,
-        torngat_pki::ServerRole::Platform,
+    let serving = Seam::serving(store.clone(), None);
+    for (seam, role) in [
+        (&serving, torngat_pki::ServerRole::Controller),
+        (&operators(&store, None), torngat_pki::ServerRole::Platform),
     ] {
         match seam.server_certificate(role, b"csr".to_vec()).await {
             Err(OpError::Unimplemented(m)) => {
@@ -1487,6 +1493,11 @@ fn the_join_s_arguments_hide_their_secrets() {
 /// (`testing::over_socket`): the second form. A value is written at the one key of the local
 /// reads, so that both forms read one.
 async fn two_forms(store: &Store) -> (Seam, crate::testing::OverSocket) {
+    two_forms_of(Seam::serving(store.clone(), Some(n("n1"))), store).await
+}
+
+/// [`two_forms`] of the handle `here` on `store`.
+async fn two_forms_of(here: Seam, store: &Store) -> (Seam, crate::testing::OverSocket) {
     store
         .put(
             key("platform/settings/adminkeys"),
@@ -1495,7 +1506,6 @@ async fn two_forms(store: &Store) -> (Seam, crate::testing::OverSocket) {
         )
         .await
         .unwrap();
-    let here = Seam::serving(store.clone(), Some(n("n1")));
     let records: torngat_members::leader::Records =
         std::sync::Arc::new(|id| (id == 1).then(|| (n("n1"), "127.0.0.1:7000".parse().unwrap())));
     let over = crate::testing::over_socket(
@@ -1575,11 +1585,14 @@ async fn the_two_forms_of_the_handle_give_the_same_answers() {
         here.read_prefixes(&[prefix("compute")]).await.unwrap()
             == there.read_prefixes(&[prefix("compute")]).await.unwrap()
     );
+    // The read of this replica's copy, which the API's programs alone make.
+    let (api, api_over) = two_forms_of(operators(&store, None), &store).await;
     let admin = key("platform/settings/adminkeys");
     assert_eq!(
-        here.local_get(&admin).await.unwrap(),
-        there.local_get(&admin).await.unwrap()
+        api.local_get(&admin).await.unwrap(),
+        api_over.seam.local_get(&admin).await.unwrap()
     );
+    drop(api_over);
     assert_eq!(
         here.confirm_leader_index().await.unwrap(),
         there.confirm_leader_index().await.unwrap()
@@ -1782,6 +1795,9 @@ async fn a_handle_over_the_socket_takes_no_operations_of_its_own() {
         .await;
     assert_eq!(key.writes, 0);
     unimplemented(key.key.map(drop), operations::NO_VOLUME_KEYS);
+    drop(over);
+    let (_here, over) = two_forms_of(operators(&store, None), &store).await;
+    let there = over.seam.clone().with_backup_operations(signs.clone());
     unimplemented(there.make_backup().await.map(drop), operations::NO_BACKUPS);
     drop(over);
     // A server whose handle has them: `Describe` says it signs, and each crosses to it.
@@ -1789,6 +1805,9 @@ async fn a_handle_over_the_socket_takes_no_operations_of_its_own() {
         .with_operations(signs.clone())
         .with_platform_key_operations(signs.clone())
         .with_backup_operations(signs);
+    let backup = two_forms_of(here.for_operators(), &store).await;
+    assert!(is_fake(&backup.1.seam.make_backup().await));
+    drop(backup);
     let signing = crate::testing::over_socket(
         here,
         std::sync::Arc::new(crate::testing::LeaderReads(store.clone())),
@@ -1807,7 +1826,6 @@ async fn a_handle_over_the_socket_takes_no_operations_of_its_own() {
         .volume_key(n("n2"), Uuid::nil(), Scope::Platform, n("v"), Uuid::nil())
         .await;
     assert!(is_fake(&key.key));
-    assert!(is_fake(&there.make_backup().await));
     drop(signing);
     store.shutdown().await.unwrap();
 }
@@ -1878,6 +1896,11 @@ async fn the_handle_shows_its_caller_only_in_both_forms() {
     let (here, over) = two_forms(&store).await;
     for seam in [&here, &over.seam] {
         assert_eq!(format!("{seam:?}"), "Seam { caller: Serving, .. }");
+    }
+    drop(over);
+    let (here, over) = two_forms_of(operators(&store, None), &store).await;
+    for seam in [&here, &over.seam] {
+        assert_eq!(format!("{seam:?}"), "Seam { caller: Platform, .. }");
     }
     let admin = key("platform/settings/adminkeys");
     for read in [
