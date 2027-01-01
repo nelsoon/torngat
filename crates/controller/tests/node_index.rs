@@ -89,7 +89,8 @@ async fn what_holds_a_removal_is_shown_without_reading_every_instance() {
     ];
     let e = env_with(Vec::new(), false, false).await;
     let dir = tempfile::TempDir::new().unwrap();
-    let from_the_store = torngat_apiserver::testing::state(&e.store, dir.path());
+    let from_the_store =
+        torngat_apiserver::testing::state_that_keeps_the_keys(&e.store, dir.path());
     let state = torngat_apiserver::AppState {
         on_nodes: e.ctl.on_nodes.clone(),
         ..from_the_store.clone()
@@ -140,9 +141,10 @@ async fn what_holds_a_removal_is_shown_without_reading_every_instance() {
     // On an earlier node of the name.
     put(at("i6"), of("i6", Uuid::now_v7(), json!([]))).await;
 
-    // The keys of the administrator are kept a second: read by the first request of each.
+    // The list of the administrator keys is read by the first request, and kept: a count that began
+    // after its second was over had one read more.
+    read(&from_the_store, NODES).await;
     let reads = async |state: &torngat_apiserver::AppState, uri| {
-        read(state, NODES).await;
         let before = e.store.op_counts().0;
         assert_eq!(read(state, uri).await.0, 200, "{uri}");
         e.store.op_counts().0 - before

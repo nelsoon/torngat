@@ -395,6 +395,16 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
     }
 }
 
+/// [`state`], its list of the administrator keys kept for an hour once read, not for a second: for a
+/// test that counts the reads of a request, which are then the same however long the test takes.
+pub fn state_that_keeps_the_keys(store: &Store, dir: &Path) -> AppState {
+    let kept = crate::admin_keys::KeyCache::with_max_age(Duration::from_secs(3600));
+    AppState {
+        admin_keys: kept.unwrap(),
+        ..state(store, dir)
+    }
+}
+
 /// What the program for formulas is given in tests: time enough on a loaded machine.
 const ENOUGH: Duration = Duration::from_secs(20);
 
