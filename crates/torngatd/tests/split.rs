@@ -2473,7 +2473,7 @@ fn the_customers_program_killed_changes_no_term_and_stops_no_other_program() {
 /// nothing yet; its controller program killed, it ends with a failure, for its unit to start it again.
 /// A second one on its directory is refused.
 #[test]
-fn the_operators_program_waits_for_its_controller_program_and_serves_nothing_yet() {
+fn the_operators_program_waits_for_its_controller_program_and_ends_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let n = Node::new(init(dir.path()));
     let empty = || {
