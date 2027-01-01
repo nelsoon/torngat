@@ -1055,3 +1055,31 @@ fn seam_member_follow_proof_encodes_as_known_answers() {
     };
     assert_eq!(make.encode_to_vec(), with(&[8, 5], 0x12));
 }
+
+/// The two messages whose decoding is written by hand, to bound their lists, take what a generated one
+/// takes: a field that they do not know is read over, and a message that comes twice, as the two parts
+/// of one field, is merged: its lists add up, to one entry past the bound and no more.
+#[test]
+fn a_bounded_message_skips_an_unknown_field_and_adds_up() {
+    let condition = || v1::Condition::default();
+    let txn = v1::Transaction {
+        version: 1,
+        conditions: vec![condition(); 2],
+        operations: vec![v1::Operation::default(); 10],
+    };
+    let proof = v1::Proof {
+        conditions: vec![condition(); 10],
+    };
+    // Field 15: a number, then three bytes.
+    let unknown = [0x78, 0x01, 0x7a, 0x03, 1, 2, 3];
+    let around = |known: Vec<u8>| [&unknown[..], &known, &unknown].concat();
+    let (t, p) = (txn.encode_to_vec(), proof.encode_to_vec());
+    assert_eq!(v1::Transaction::decode(&around(t.clone())[..]), Ok(txn));
+    assert_eq!(v1::Proof::decode(&around(p.clone())[..]), Ok(proof));
+
+    let twice = v1::Transaction::decode(&t.repeat(2)[..]).unwrap();
+    assert_eq!((twice.version, twice.conditions.len()), (1, 4));
+    assert_eq!(twice.operations.len(), seam::MAX_ENTRIES + 1);
+    let twice = v1::Proof::decode(&p.repeat(2)[..]).unwrap();
+    assert_eq!(twice.conditions.len(), seam::MAX_ENTRIES + 1);
+}

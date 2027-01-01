@@ -36,6 +36,10 @@ pub(crate) const QUOTA_USES: usize = crate::ledger::CUSTOMERS / 2;
 /// but what the close of the desk takes whole.
 const RUNNING: u32 = 1 << 16;
 
+/// The refusal of a call that found the desk open and came once it closed: the text of
+/// `torngat_peer::Refusal::NotServing`, by which its sender knows that nothing was done, and asks again.
+const NOT_SERVED: &str = "this controller's services do not run now";
+
 /// Whether `call` is within its message's bound on the socket, which the seam's codec checks there.
 fn is_within_its_bound(call: &Call) -> bool {
     fn within<M: Message + 'static>(m: &M) -> bool {
@@ -112,7 +116,7 @@ impl Answers {
             _ => Some(
                 self.running
                     .try_acquire()
-                    .map_err(|_| Status::failed_precondition("this controller's services stop"))?,
+                    .map_err(|_| Status::unavailable(NOT_SERVED))?,
             ),
         };
         if !is_within_its_bound(&call) {

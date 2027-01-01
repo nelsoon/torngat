@@ -3225,7 +3225,8 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 
 /// How long the controller program's stop (and the agent's, which shares it) may take before
 /// `torngatd` ends anyway. Its bounded parts: the seam's servers' `CALL_WITHIN` (30 s, #144
-/// S2-6d) and the second after which they cut a connection without a call, then the store's two
+/// S2-6d), at the same time the desk's, for the calls that other controllers passed on (30 s too,
+/// `torngat_seam::passed_on::Open::close`), and the second after which they cut a connection without a call, then the store's two
 /// waits (for its files' holders to let go, `torngat_store::RELEASE_TIMEOUT`, then for their
 /// close, `CLOSE_TIMEOUT`: 60 s together), 91 s.
 /// `systemctl stop torngat-controller`, which the agent's own stop may be waiting for, first waits

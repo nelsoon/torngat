@@ -631,19 +631,18 @@ mod tests {
             };
             answerer(caller, Call::UidNew(Default::default()))
         };
-        let not_served = async || {
-            let (s, want) = (
-                ask().await.unwrap_err(),
-                torngat_peer::Refusal::NotServing.status(),
-            );
-            assert_eq!((s.code(), s.message()), (want.code(), want.message()));
-        };
-        not_served().await;
+        let before = ask().await.unwrap_err();
         let seam = torngat_seam::Seam::serving(store.clone(), None);
         let open = desk.open(Answers::new(&seam).unwrap());
         assert!(matches!(ask().await, Ok(Answer::Uid(_))));
-        drop(open);
-        not_served().await;
+        let found_open = desk.answers().unwrap();
+        open.close().await;
+        let after = ask().await.unwrap_err();
+        let late = found_open.answer(2, Call::Put(Default::default()));
+        let want = torngat_peer::Refusal::NotServing.status();
+        for s in [before, after, late.await.unwrap_err()] {
+            assert_eq!((s.code(), s.message()), (want.code(), want.message()));
+        }
         store.shutdown().await.unwrap();
     }
 

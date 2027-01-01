@@ -530,12 +530,12 @@ async fn a_closed_desk_waits_for_the_calls_that_run() {
     assert!(desk.answers().is_none());
     assert!(!closed.is_finished(), "closed with a call running");
     let late = answers.answer(2, seal.clone()).await.unwrap_err();
-    assert_eq!(late.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(late.code(), tonic::Code::Unavailable);
     go.add_permits(1);
     runs.await.unwrap().unwrap();
     closed.await.unwrap();
     let late = answers.answer(2, seal).await.unwrap_err();
-    assert_eq!(late.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(late.code(), tonic::Code::Unavailable);
     store.shutdown().await.unwrap();
 }
 
