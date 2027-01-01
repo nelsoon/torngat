@@ -192,7 +192,8 @@ async fn an_image_of_a_platform_project_is_never_asked_of_the_customers_program(
     let read = whole(c.read(&ours).await.unwrap()).await;
     assert_eq!(read.unwrap(), b"the operators'");
     let theirs = image(&e, &system, "theirs", b"x", Some(&c.kept)).await;
-    let refused = c.read(&theirs).await.unwrap_err();
+    // Said in the stream, as of every upload of another program.
+    let refused = whole(c.read(&theirs).await.unwrap()).await.unwrap_err();
     assert_eq!(refused.code(), Code::FailedPrecondition);
 }
 
