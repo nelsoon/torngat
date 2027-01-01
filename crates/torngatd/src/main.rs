@@ -6076,7 +6076,8 @@ mod tests {
         assert_eq!(platform.matches("run(seam, current, uploads,").count(), 1);
         // The serving program keeps none (#571): it removes what it had.
         let serve = serve_code();
-        assert!(!serve.contains("uploads::run") && !serve.contains("Uploads::new("));
+        assert!(!serve.contains("uploads::run") && !serve.contains("torngat_uploads"));
+        assert!(!serve.contains(" Uploads::new("));
     }
 
     /// #144 S2-6a: the controller program re-signs its node's certificate at start and hourly,

@@ -1532,12 +1532,15 @@ fn a_switch_cut_before_the_restart_is_finished_at_the_next_start() {
     let said = program.stderr();
     assert!(said.contains("another membership"), "{said}");
     // N3 (#144 S2-6e): the serving program, which served nothing for the member without the
-    // services, goes on to the new run and serves it as a controller's.
+    // services, goes on to the new run and serves it as a controller's; so does the operators'
+    // program (#571), which served that member's API.
     assert!(!n.serves(), "a listener of the run before");
     program.controller = n.controller();
     n.wait_api(&mut program);
     n.until("active", |r| r["status"]["phase"] == "active");
     let served = plain(&program.serving.stderr());
+    assert!(served.contains("torngatd serving"), "{served}");
+    let served = plain(&program.platform.stderr());
     assert!(served.contains("mode=Services"), "{served}");
 }
 
@@ -2281,7 +2284,9 @@ fn each_of_a_scheduling_program_s_two_calls_taken_ends_it() {
     n.wait_socket(&mut agent);
     let _controller = n.controller();
     let mut serving = n.serve();
-    n.wait_operators(&mut serving);
+    n.wait_nodes(&mut serving);
+    let mut operators = n.operators();
+    n.wait_operators(&mut operators);
     let server_uid = rustix::process::geteuid().as_raw();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _in = rt.enter();
@@ -2712,14 +2717,12 @@ fn the_operators_and_the_serving_program_serve_each_other_s_socket() {
         assert_eq!(refused.unwrap_err(), consoles::Refused::NotFound);
         // The node index is told on this socket, and not on the customers'.
         let customers = config("console", CONSOLE_SOCKET);
-        let node = [torngat_api::Name::new("c1").unwrap()];
-        let told = on_nodes::Client::beside(&client).tells().on(node.to_vec());
-        assert_eq!(told.await, Some(std::collections::BTreeMap::new()));
         let customers = consoles::Client::new(&customers);
-        let told = on_nodes::Client::beside(&customers)
-            .tells()
-            .on(node.to_vec());
-        assert_eq!(told.await, None);
+        for (client, told) in [(client, Some(Default::default())), (customers, None)] {
+            let node = vec![torngat_api::Name::new("c1").unwrap()];
+            let tells = on_nodes::Client::beside(&client).tells();
+            assert_eq!(tells.on(node).await, told);
+        }
     });
     term_after(&n, program);
     assert!(!theirs.path.exists() && !ours.path.exists(), "left");
@@ -2728,20 +2731,23 @@ fn the_operators_and_the_serving_program_serve_each_other_s_socket() {
 /// The image that [`upload`] makes in a customer's project.
 const UP: &str = "/v1/orgs/acme/projects/web/images/up";
 
-/// Makes the image `up` of a customer's project, which is there, or of the platform, on a pool of
-/// `worker`, and sends its bytes, all in one part, not finished yet. How many they are.
-fn upload(n: &Node, worker: &Worker, up: &str) -> usize {
+/// Makes what `uri` names.
+fn make(n: &Node, uri: &str, spec: serde_json::Value) {
+    let (s, v) = n.call("POST", uri, Some(serde_json::json!({"spec": spec})));
+    assert_eq!(s, 200, "{uri}: {v}");
+}
+
+/// Makes a pool of `worker`, for [`upload`], and waits until it is ready.
+fn pool(n: &Node, worker: &Worker) {
     const GIB: u64 = 1 << 30;
     std::fs::create_dir_all(worker.root.join("pools/data")).unwrap();
-    let make = |uri: &str, spec: serde_json::Value| {
-        let (s, v) = n.call("POST", uri, Some(serde_json::json!({"spec": spec})));
-        assert_eq!(s, 200, "{uri}: {v}");
-    };
     make(
+        n,
         "/v1/platform/storagePools?storage_pool_id=data",
         serde_json::json!({"node": "w1", "driver": "lvm", "source": "data"}),
     );
     make(
+        n,
         "/v1/platform/volumeTypes?volume_type_id=fast",
         serde_json::json!({"pools": ["data"]}),
     );
@@ -2752,10 +2758,15 @@ fn upload(n: &Node, worker: &Worker, up: &str) -> usize {
         pool["status"]["capacity_bytes"].as_u64() > Some(GIB),
         "{pool}"
     );
+}
 
+/// Makes the image `up` of a customer's project, which is there, or of the platform, on the [`pool`],
+/// and sends its bytes, all in one part, not finished yet. How many they are.
+fn upload(n: &Node, up: &str) -> usize {
     let disk: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
     let sha = torngat_pki::hex_sha256(&disk);
     make(
+        n,
         &format!("{}?image_id=up", up.strip_suffix("/up").unwrap()),
         serde_json::json!({"source": {"checksum": {"sha256": sha}}, "volume_type": "fast"}),
     );
@@ -2795,11 +2806,12 @@ fn a_project_s_upload_is_read_by_a_node_through_the_customers_program() {
     let worker = Worker::join(&rt, dir.path(), &n, "w1");
     let kept = |of: &Path| std::fs::read_dir(of.join("uploads")).unwrap().count();
     let (customers, operators) = (n.tenant_dir(), common::platform(&n.a));
+    pool(&n, &worker);
     for (up, theirs, others) in [
         (UP, &customers, &operators),
         ("/v1/platform/images/up", &operators, &customers),
     ] {
-        let size = upload(&n, &worker, up);
+        let size = upload(&n, up);
         assert_eq!((kept(theirs), kept(others)), (1, 0));
         finish_upload(&n, up);
         let image = eventually(&n, up, "imported", |i| i["status"]["phase"] == "ready");
@@ -2832,7 +2844,8 @@ fn a_read_begun_before_the_customers_program_started_ends_with_a_ready_image() {
     n.wait_api(&mut operators);
     n.gets_a_customer(&trusted);
     let mut worker = Worker::join(&rt, dir.path(), &n, "w1");
-    let size = upload(&n, &worker, UP);
+    pool(&n, &worker);
+    let size = upload(&n, UP);
     worker.stop();
     finish_upload(&n, UP);
     tenant.kill();

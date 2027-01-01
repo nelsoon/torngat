@@ -216,7 +216,10 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/torngatd/src/promotion.rs", &[Controller]),
     ("crates/torngatd/src/recover.rs", &[Controller]),
     ("crates/torngatd/src/reset.rs", &[Controller]),
-    // The serving program's start (#144 S2-6e).
+    // The serving program's start (#144 S2-6e), the operators' program's, and the member records that
+    // both read (#571).
+    ("crates/torngatd/src/known_members.rs", &[Serving]),
+    ("crates/torngatd/src/platform.rs", &[Serving]),
     ("crates/torngatd/src/serve.rs", &[Serving]),
     ("crates/controller/src/boot.rs", &[Controller]),
     ("crates/controller/src/controller_keys.rs", &[Controller]),
@@ -2489,10 +2492,9 @@ const SERVING_FILES_WITHOUT_SITES: &[&str] = &[
     // The serving code's own value (#144 S2-6a): what the control service and the clean-up of
     // uploads are given, in place of the controller.
     "crates/controller/src/serving.rs",
-    // The operators' program's start (#571), what it shares with the customers' and, on a member without
-    // the services, its API's certificate (#144 S2-6e).
+    // What the operators' program shares with the customers' (#571) and, on a member without the
+    // services, its API's certificate (#144 S2-6e).
     "crates/torngatd/src/api_program.rs",
-    "crates/torngatd/src/platform.rs",
     "crates/torngatd/src/standby_api.rs",
 ];
 
@@ -3147,7 +3149,14 @@ fn the_customers_program_names_no_link_and_no_endpoint() {
 
 /// What the functions of the operators' program name beside what [`CUSTOMERS_PROGRAM_NAMES`] and
 /// [`NAMED_AND_NOT_GIVEN`] have: (file, function, words).
-const OPERATORS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[];
+const OPERATORS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
+    // The clean-up of its uploads, and their directory in its state.
+    ("crates/controller/src/uploads.rs", "run", &["Uploads"]),
+    ("crates/torngatd/src/platform.rs", "state", &["Uploads"]),
+    // What each caller has, by the caller: this program connects as `Caller::Platform`.
+    ("crates/seam/src/lib.rs", "server_roles", CALLERS),
+    ("crates/torngatd/src/platform.rs", "start", &["Platform"]),
+];
 
 /// #571: the operators' program names no link to a node, no control or join endpoint and no other
 /// caller of the controller program than its own; in the functions it runs, what does is what the
@@ -3167,8 +3176,9 @@ fn the_operators_program_names_no_link_and_no_endpoint() {
     assert_eq!(found, pins(OPERATORS_PROGRAM_NAMES), "found by:\n{ways}");
 }
 
-/// #571: no program but those of the API serves a side of it: the router and its listeners are named in the
-/// file they share alone, and the serving program's start names no upload of its own.
+/// #571: no program but those of the API serves a side of it: its state, its router and its listeners are
+/// named in their files alone (and one listener's in the pages' program, which has no API); and the
+/// serving program's start names no upload of its own.
 #[test]
 fn only_the_programs_of_the_api_serve_it() {
     const WORDS: [&str; 5] = [
@@ -3184,20 +3194,21 @@ fn only_the_programs_of_the_api_serve_it() {
             .iter()
             .any(|t| matches!(t, Tok::Ident(w) if WORDS.contains(&w.as_str())))
     };
-    let found: Vec<_> = files
+    let daemon = "crates/torngatd/src/";
+    let found: BTreeSet<_> = files
         .iter()
-        .filter(|f| f.path.starts_with("crates/torngatd/src/") && named(f))
-        .map(|f| f.path.rsplit_once('/').unwrap().1)
+        .filter(|f| named(f))
+        .filter_map(|f| f.path.strip_prefix(daemon))
         .collect();
-    assert_eq!(
-        found,
-        [
-            "api_program.rs",
-            "platform.rs",
-            "standby_api.rs",
-            "tenant.rs"
-        ]
-    );
+    let of = [
+        "api_program.rs",
+        "platform.rs",
+        "standby_api.rs",
+        "tenant.rs",
+        "tenant/browsers.rs",
+        "web.rs",
+    ];
+    assert_eq!(found, of.into());
     let serve = "crates/torngatd/src/serve.rs";
     let serve = files.iter().find(|f| f.path == serve).expect(serve);
     let found = names_a_listener_tcp_or_an_upload(&serve.toks);

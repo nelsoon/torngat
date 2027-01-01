@@ -180,11 +180,9 @@ async fn what_holds_a_removal_is_shown_without_reading_every_instance() {
     for uri in &uris[..3] {
         let (status, said) = read(&state, uri).await;
         assert!(status >= 500, "{uri}: {said}");
-        assert_eq!((status, &said), {
-            let (status, said) = &read(&over, uri).await;
-            (*status, said)
-        });
-        assert_eq!((status, said), read(&from_the_store, uri).await, "{uri}");
+        let said = (status, said);
+        assert_eq!(said, read(&over, uri).await, "{uri}");
+        assert_eq!(said, read(&from_the_store, uri).await, "{uri}");
     }
     e.store.shutdown().await.unwrap();
 }
