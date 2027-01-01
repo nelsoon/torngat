@@ -762,13 +762,10 @@ mod tests {
         let known = PROJECT_KEYSPACES.into_iter().chain(others).chain(platform);
         let known: BTreeSet<_> = known.collect();
         // A list names a part of one (`compute/orgs`), never more than one.
-        let of = |k: &str| {
+        let of = |k: &'static str| {
             let under = |of: &&str| k == *of || k.starts_with(&format!("{of}/"));
-            known
-                .iter()
-                .copied()
-                .find(under)
-                .unwrap_or_else(|| panic!("{k}: unknown"))
+            // One that is not known is in the set as itself, which fails.
+            known.iter().copied().find(under).unwrap_or(k)
         };
         assert_eq!(written.into_iter().map(of).collect::<BTreeSet<_>>(), known);
     }
