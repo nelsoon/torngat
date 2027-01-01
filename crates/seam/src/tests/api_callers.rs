@@ -1,7 +1,7 @@
 //! The two callers for the API, the customers' ([`Caller::Tenant`]) and the operators'
-//! ([`Caller::Platform`], #571): what each may ask and is refused, in both forms of the handle. Their
-//! lists written out are in `crates/seam/tests/callers.rs`. The customers' program connects as the first,
-//! nothing as the second yet.
+//! ([`Caller::Platform`], #571): what each may ask and is refused, in both forms of the handle; and
+//! what the serving program's caller is refused since each of them is a program of its own. The
+//! lists written out are in `crates/seam/tests/callers.rs`.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -26,8 +26,8 @@ fn operations(calls: &'static [&'static [&'static str]]) -> BTreeSet<&'static st
         .collect()
 }
 
-/// The operations a node's request asks: what the node-facing side keeps once each side of the API
-/// is a program (#571).
+/// The operations a node's request asks: all that the serving program has, as each side of the API
+/// is a program of its own (#571).
 const NODE_FACING: [&str; 10] = [
     "JoinBegin",
     "JoinFileKey",
@@ -276,20 +276,17 @@ fn the_tenant_caller_s_operations_are_a_pinned_list_of_one() {
 
 /// What a node's request asks and what an administrator's does are two lists, with the server
 /// certificate alone in both; each side of the API has the end of its own projects (#553), and reads
-/// what a quota counts (#145). The
-/// three sides' together are the serving program's, so an
-/// operation added there is given a side here. The serving program itself still holds them all: what is
-/// the API's goes from its lists now that each side of the API is a program of its own (#571).
+/// what a quota counts (#145). The serving program holds the first list and nothing of the second.
 #[test]
 fn the_node_facing_caller_holds_no_administrator_operation() {
     let node = BTreeSet::from(NODE_FACING);
+    assert_eq!(operations(SERVING_CALLS), node);
     let (tenant, platform) = (operations(TENANT_CALLS), operations(PLATFORM_CALLS));
     let own = BTreeSet::from(["ServerCertificate"]);
     assert_eq!(&node & &platform, own);
     assert_eq!(&node & &tenant, own);
     let both = BTreeSet::from(["ProjectEnd", "QuotaUse", "ServerCertificate"]);
     assert_eq!(&tenant & &platform, both);
-    assert_eq!(&(&node | &platform) | &tenant, operations(SERVING_CALLS));
     assert_eq!(
         &platform - &own,
         BTreeSet::from([
@@ -474,10 +471,7 @@ async fn each_caller_gets_only_its_own_server_name() {
     for (caller, own) in [
         (Caller::Tenant, &[ServerRole::Api][..]),
         (Caller::Platform, &[ServerRole::Platform]),
-        (
-            Caller::Serving,
-            &[ServerRole::Controller, ServerRole::Platform],
-        ),
+        (Caller::Serving, &[ServerRole::Controller]),
         (Caller::Scheduling, &[]),
     ] {
         assert_eq!(caller.server_roles(), own, "{caller:?}");
@@ -799,9 +793,149 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
     store.shutdown().await.unwrap();
 }
 
+/// What went from the serving program's lists when each side of the API became a program of its own
+/// (#571) is refused to its caller in both forms of the handle, call by call and write by write: every
+/// operation that no node's request asks, the two reads of the API alone, and every read and write of a
+/// key that the API alone needs. No operation is asked, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_api_took_with_it_is_refused_to_the_serving_caller() {
+    // A key under each place, and whether the serving program still reads it.
+    const WRITTEN: [(&str, bool); 30] = [
+        ("holds/ended/orgs/acme/f1", false),
+        ("holds/orgs/acme/f1", true),
+        ("iam/emergency/orgs/acme", false),
+        ("iam/gone/orgs/acme/providers/corp", false),
+        ("iam/gone/platform/providers/corp", false),
+        ("iam/orgs/acme/bindings/b1", false),
+        ("iam/orgs/acme/local/users/u1", false),
+        ("iam/platform/providerchange", false),
+        ("iam/platform/providers/corp", false),
+        ("iam/platform/state", false),
+        ("network/allocations/provider/p1", true),
+        ("network/orgs/acme/projects/web/networks/n", true),
+        ("ops/imagerequests/orgs/acme/r1", false),
+        ("ops/requests/orgs/acme/r1", false),
+        ("ops/volumerequests/orgs/acme/r1", false),
+        ("platform/holdnotes/f1", false),
+        ("platform/hostnetworks/h1", true),
+        ("platform/jointokens/t1", false),
+        ("platform/noderegistrations/n1", false),
+        ("platform/providernetworks/p1", true),
+        ("platform/roleremovals/n1", true),
+        ("platform/settings/boot", false),
+        ("platform/settings/images", true),
+        ("platform/settings/newnodes", false),
+        ("platform/settings/nodestreams", true),
+        ("platform/settings/tpm", false),
+        ("platform/volumetypes/fast", true),
+        ("quotas/orgs/acme", false),
+        ("quotas/projects/acme/web", false),
+        ("tenancy/state/orgs/acme/projects/web", false),
+    ];
+    // Read by the API and written by neither side's program through its lists.
+    const READ: [&str; 4] = [
+        "iam/platform/bindings/b1",
+        "platform/bootchecks/n1",
+        "platform/settings/adminkeys",
+        "platform/settings/level",
+    ];
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let given = Arc::new(Counted::default());
+    let (here, over) = forms(&store, Caller::Serving, &given).await;
+    for seam in [&here, &over.seam] {
+        let refused_calls = refused_operations(seam, &given).await;
+        assert_eq!(
+            refused_calls,
+            BTreeSet::from([
+                "end_project",
+                "make_backup",
+                "member_create",
+                "member_end_wait",
+                "member_make_controller",
+                "member_mark_removing",
+                "member_renew",
+                "member_set_address",
+                "open_provider_secret",
+                "quota_use",
+                "read_set",
+                "remove_node",
+                "renewal_token",
+                "replace_admin_keys",
+                "scheduler_state",
+                "seal_provider_secret",
+                // `refused_operations` asks the certificate of `api.torngat`.
+                "server_certificate",
+                "set_level_hold",
+            ])
+        );
+        let asked = given.calls();
+        for role in [ServerRole::Api, ServerRole::Platform] {
+            let answer = seam.server_certificate(role, b"csr".to_vec()).await;
+            let off = matches!(answer, Err(OpError::Store(StoreError::Refused(_))));
+            assert!(off, "{role:?}: {answer:?}");
+        }
+        assert_eq!(given.calls(), asked, "asked all the same");
+        for (path, read) in WRITTEN.into_iter().chain(READ.map(|path| (path, false))) {
+            let (k, p) = (key(path), prefix(path));
+            store
+                .put(k.clone(), b"kept".to_vec(), Precondition::None)
+                .await
+                .unwrap();
+            // Each way to read it.
+            let absent = Condition::Absent {
+                key: key("compute/x"),
+            };
+            let condition = Condition::Revision {
+                key: k.clone(),
+                revision: 1,
+            };
+            let on_it = seam
+                .transact(Transaction::new(vec![absent, condition], vec![]))
+                .await;
+            for (call, off) in [
+                ("get", refused(seam.get(&k).await)),
+                ("list", refused(seam.list(&p, None, 10).await)),
+                (
+                    "read_prefixes",
+                    refused(seam.read_prefixes(std::slice::from_ref(&p)).await),
+                ),
+                ("watch", refused(seam.watch_any(vec![p.clone()]).await)),
+                ("condition", refused(on_it)),
+            ] {
+                assert_eq!(off, !read, "{call} {path}");
+            }
+            assert!(refused(seam.local_get(&k).await), "{path}");
+            // Each way to write it.
+            let delete = Transaction::new(vec![], vec![Operation::Delete { key: k.clone() }]);
+            for (call, off) in [
+                (
+                    "put",
+                    refused(seam.put(k.clone(), b"x".to_vec(), Precondition::None).await),
+                ),
+                (
+                    "delete",
+                    refused(seam.delete(k.clone(), Precondition::None).await),
+                ),
+                (
+                    "put in one",
+                    refused(seam.transact(put_txn(&k, b"x")).await),
+                ),
+                ("delete in one", refused(seam.transact(delete).await)),
+            ] {
+                assert!(off, "{call} {path}");
+            }
+            let kept = store.get(&k).await.unwrap().unwrap();
+            assert_eq!(kept.value, b"kept", "{path}");
+        }
+    }
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
 /// The handle the controller program serves to the customers' program ([`Seam::for_customers`]) is
 /// refused a volume's key and the backup by its list, and has not been given them either: with the
-/// serving caller's list it answers that there are none. What it is made of keeps both.
+/// list of the caller that may ask each it answers that there is none. What it is made of keeps both.
 #[tokio::test]
 async fn the_customers_program_s_handle_has_no_volume_key_and_no_backup() {
     let dir = TempDir::new().unwrap();
@@ -809,24 +943,27 @@ async fn the_customers_program_s_handle_has_no_volume_key_and_no_backup() {
     let given = Arc::<Counted>::default();
     let (serving, over) = forms(&store, Caller::Serving, &given).await;
     let id = uuid::Uuid::now_v7();
-    let ask = async |seam: &Seam| {
+    // The volume's key asked on `node_facing`, the backup on `operators`.
+    let ask = async |node_facing: &Seam, operators: &Seam| {
         let scope = torngat_api::Scope::Platform;
-        let key = seam.volume_key(n("n1"), id, scope, n("v"), id).await.key;
-        [key.map(drop), seam.make_backup().await.map(drop)]
+        let key = node_facing.volume_key(n("n1"), id, scope, n("v"), id);
+        let key = key.await.key;
+        [key.map(drop), operators.make_backup().await.map(drop)]
     };
     let customers = serving.for_customers();
-    for answer in ask(&customers).await {
+    for answer in ask(&customers, &customers).await {
         let refused = matches!(&answer, Err(OpError::Store(StoreError::Refused(_))));
         assert!(refused, "{answer:?}");
     }
-    for answer in ask(&customers.clone().of_caller(Caller::Serving)).await {
+    let listed = [Caller::Serving, Caller::Platform].map(|c| customers.clone().of_caller(c));
+    for answer in ask(&listed[0], &listed[1]).await {
         assert!(
             matches!(answer, Err(OpError::Unimplemented(_))),
             "{answer:?}"
         );
     }
     assert_eq!(given.calls(), 0);
-    let asked = ask(&serving).await;
+    let asked = ask(&serving, &serving.for_operators()).await;
     assert_eq!((asked.len(), given.calls()), (2, 2));
     // The operations on the client secret of a provider are the customers' own: it has them.
     let provider = crate::ProviderAt {

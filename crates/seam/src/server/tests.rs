@@ -829,7 +829,7 @@ fn the_server_holds_no_list_and_no_rule() {
         &[
             "SERVING_READS",
             "SERVING_WRITES",
-            "SERVING_LOCAL_GETS",
+            "API_LOCAL_GETS",
             "holds_key",
             "holds_prefix",
             "may_read",
@@ -4028,19 +4028,18 @@ async fn the_scheduling_socket_answers_its_four_calls_and_the_serving_socket_ref
     s.stop().await;
 }
 
-/// Spec test 2 (fails first): the scheduling socket refuses every call of the serving caller's
+/// Spec test 2 (fails first): the scheduling socket refuses every call of the other callers'
 /// that is not its own, before its body: every named operation, `LocalGet`, `ApplyReadIndex` and
 /// `ReadBehindLeader`. Nothing reaches the read index source or the question's answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_scheduling_socket_has_no_operation_and_no_local_get() {
     let s = serve_scheduling(Questions::default()).await;
-    let theirs: Vec<&'static str> = SERVING_CALLS
-        .iter()
-        .flat_map(|l| l.iter().copied())
+    let theirs: std::collections::BTreeSet<&'static str> = every_call()
         .filter(|c| !SCHEDULING_CALLS.iter().any(|l| l.contains(c)))
         .collect();
-    let operations = SERVING_CALLS[2].len();
-    // The serving-only calls of `Store` (`ReadSet` among them since protocol 7), and since
+    let operations = theirs.iter().filter(|c| c.starts_with(OPERATIONS)).count();
+    assert!(operations > 25, "{operations}");
+    // The calls of `Store` that it has not (`ReadSet` among them since protocol 7), and since
     // protocol 6 the relay and the state too.
     assert_eq!(theirs.len(), operations + 4 + 2, "{theirs:?}");
     assert!(theirs.contains(&"/torngat.seam.v1.Store/LocalGet"));
@@ -4503,12 +4502,29 @@ async fn a_client_for_one_caller_stops_on_the_other_s_socket() {
     }
 }
 
-/// The socket of a side of the API (#571) serves its caller's calls and refuses every other of the
-/// serving program's and the scheduling program's by name (`PERMISSION_DENIED`), before its body;
-/// a client of another caller does not connect to it.
+/// Every call of the four callers' lists, one that is on two of them twice.
+fn every_call() -> impl Iterator<Item = &'static str> {
+    [
+        SERVING_CALLS,
+        SCHEDULING_CALLS,
+        TENANT_CALLS,
+        PLATFORM_CALLS,
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|l| l.iter().copied())
+}
+
+/// The socket of a side of the API (#571), and since those are programs of their own the serving
+/// program's too, serves its caller's calls and refuses every other program's by name
+/// (`PERMISSION_DENIED`), before its body; a client of another caller does not connect to it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_socket_of_a_side_of_the_api_serves_its_calls_alone() {
-    for caller in [Caller::Tenant, Caller::Platform] {
+    for (caller, readable) in [
+        (Caller::Serving, "compute/orgs/a"),
+        (Caller::Tenant, "tenancy/orgs/a"),
+        (Caller::Platform, "tenancy/a"),
+    ] {
         let s = serve(With {
             api: Some(caller),
             ..Default::default()
@@ -4516,12 +4532,8 @@ async fn the_socket_of_a_side_of_the_api_serves_its_calls_alone() {
         .await;
         let one = channel(&s.path);
         let own = calls(caller);
-        for call in SERVING_CALLS
-            .iter()
-            .chain(SCHEDULING_CALLS)
-            .flat_map(|l| l.iter())
-        {
-            if own.iter().any(|l| l.contains(call)) {
+        for call in every_call() {
+            if own.iter().any(|l| l.contains(&call)) {
                 continue;
             }
             let status = call_by_path(&one, call).await.unwrap_err();
@@ -4532,7 +4544,7 @@ async fn the_socket_of_a_side_of_the_api_serves_its_calls_alone() {
             );
         }
         numbered(one, Some(number()))
-            .get(get("tenancy/a"))
+            .get(get(readable))
             .await
             .unwrap();
         assert_eq!(s.client().await.caller(), caller);

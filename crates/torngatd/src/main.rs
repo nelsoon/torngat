@@ -3017,11 +3017,7 @@ async fn start_keys_side(
         cluster: *uid,
     });
     let seam = SeamHandles {
-        serving: ctl
-            .seam
-            .clone()
-            .with_node(node.clone())
-            .with_backup_operations(backups.clone()),
+        serving: ctl.seam.clone().with_node(node.clone()),
         platform: ctl
             .seam
             .clone()

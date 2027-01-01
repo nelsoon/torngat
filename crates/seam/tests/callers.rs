@@ -1,12 +1,12 @@
-//! The lists of the two callers for the API (#571), written out: here and not beside the lists, as a
+//! The lists of the two callers for the API and of the serving program's (#571), written out: here and not beside the lists, as a
 //! file under `src/` that names a join's registration is one of the platform's
 //! (`a_registration_is_named_only_by_the_join_and_the_api`, `crates/controller/src/join.rs`).
 
 use std::collections::BTreeSet;
 
+use torngat_seam::Caller;
 use torngat_seam::bounds::Bounds;
 use torngat_seam::server::{PLATFORM_CALLS, SERVING_CALLS, TENANT_CALLS};
-use torngat_seam::{Caller, List};
 
 /// How many operations `calls` holds: which they are is pinned beside the lists of calls
 /// (`crates/seam/src/tests/api_callers.rs`).
@@ -243,51 +243,100 @@ fn the_callers_lists_known_answer() {
     }
 }
 
-/// Whether the caller of `of` may do to every key of `list` what `of` allows.
-fn inside(list: &List, of: &List) -> bool {
-    let under = |path: &str, rule: &str| {
-        path.strip_prefix(rule)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    };
-    list.allowed.iter().all(|a| {
-        of.allowed.iter().any(|o| under(a, o))
-            // What the wider list leaves out, the narrower does not hold or leaves out too.
-            && of.but.iter().all(|b| {
-                !under(a, b) && (!under(b, a) || list.but.iter().any(|own| under(b, own)))
-            })
-    })
-}
-
-/// Until each side of the API is a program, its routes run on the serving program's handle (#571),
-/// while the API's tests run on each side's own: what a side may do, the serving program may do too.
-/// A key added to a side's list alone would pass those tests and be refused in the running program.
+/// The lists of the serving program (`torngatd serve`), whole, since each side of the API is a program
+/// of its own (#571): what nodes ask and report, and the joins. A change here is a change of what that
+/// program reaches once it is taken over, call by call (docs/SECURITY-NOTES.md, the seam).
 #[test]
-fn each_side_s_lists_lie_inside_the_serving_caller_s() {
-    let serving = Caller::Serving;
-    let calls: BTreeSet<_> = SERVING_CALLS.iter().flat_map(|l| l.iter()).collect();
-    for (side, its_calls) in [
-        (Caller::Tenant, TENANT_CALLS),
-        (Caller::Platform, PLATFORM_CALLS),
-    ] {
-        assert!(inside(side.reads(), serving.reads()), "{side:?} reads");
-        assert!(inside(side.writes(), serving.writes()), "{side:?} writes");
-        assert!(
-            inside(side.deletes_only(), serving.writes()),
-            "{side:?} deletes"
-        );
-        let mut local = side.local_gets().iter();
-        assert!(local.all(|k| serving.local_gets().contains(k)), "{side:?}");
-        let mut its_calls = its_calls.iter().flat_map(|l| l.iter());
-        assert!(its_calls.all(|c| calls.contains(c)), "{side:?} calls");
+fn the_serving_caller_s_lists_known_answer() {
+    let c = Caller::Serving;
+    assert_eq!(
+        c.reads().allowed,
+        [
+            "compute",
+            "holds/orgs",
+            "images",
+            "network/allocations",
+            "network/orgs",
+            "ops/operations",
+            "platform/hostnetworks",
+            "platform/nodeidentities",
+            "platform/nodes",
+            "platform/providernetworks",
+            "platform/raft/cleared",
+            "platform/raft/first",
+            "platform/raft/members",
+            "platform/raft/nextid",
+            "platform/raft/peerkeys",
+            "platform/roleremovals",
+            "platform/settings/images",
+            "platform/settings/nodestreams",
+            "platform/settings/nodewrites",
+            "platform/storagepools",
+            "platform/synchistory",
+            "platform/volumetypes",
+            "storage",
+        ]
+    );
+    assert_eq!(
+        c.writes().allowed,
+        [
+            "compute",
+            "images",
+            "ops/operations",
+            "platform/nodes",
+            "platform/storagepools",
+            "platform/synchistory",
+            "storage",
+        ]
+    );
+    assert!(c.reads().but.is_empty() && c.writes().but.is_empty());
+    assert!(c.deletes_only().allowed.is_empty() && c.local_gets().is_empty());
+    for w in c.writes().allowed {
+        assert!(c.reads().holds_key(w), "{w}");
     }
-    // The check itself: a key beside the list, a wider one, and one the list leaves out.
-    let of = List {
-        allowed: &["a/b", "c"],
-        but: &["c/no"],
+    assert_eq!(c.server_roles(), [torngat_pki::ServerRole::Controller]);
+    let bounds = Bounds {
+        calls_in_flight: 1024,
+        watches: 16,
+        views: 2,
+        full_readings: 4,
+        backups: 0,
+        project_ends: 0,
     };
-    let one = |allowed, but| inside(&List { allowed, but }, &of);
-    assert!(one(&["a/b", "a/b/x", "c/yes"], &[]) && one(&["c"], &["c/no"]));
-    for off in [&["a"][..], &["a/bc"], &["c"], &["c/no"], &["c/no/x"]] {
-        assert!(!one(off, &[]), "{off:?}");
-    }
+    assert_eq!(Bounds::of(c), bounds);
+    let calls: BTreeSet<_> = SERVING_CALLS
+        .iter()
+        .flat_map(|l| l.iter())
+        .copied()
+        .collect();
+    assert_eq!(
+        calls,
+        BTreeSet::from([
+            "/torngat.seam.v1.Operations/JoinBegin",
+            "/torngat.seam.v1.Operations/JoinFileKey",
+            "/torngat.seam.v1.Operations/JoinFinish",
+            "/torngat.seam.v1.Operations/JoinRenewWithToken",
+            "/torngat.seam.v1.Operations/JoinResume",
+            "/torngat.seam.v1.Operations/MemberFirstCertificates",
+            "/torngat.seam.v1.Operations/NodeRenewCertificate",
+            "/torngat.seam.v1.Operations/ServerCertificate",
+            "/torngat.seam.v1.Operations/VolumeDestroyKey",
+            "/torngat.seam.v1.Operations/VolumeKey",
+            "/torngat.seam.v1.Relay/ProveBoot",
+            "/torngat.seam.v1.Serving/State",
+            "/torngat.seam.v1.Store/ApplyReadIndex",
+            "/torngat.seam.v1.Store/ConfirmLeader",
+            "/torngat.seam.v1.Store/Delete",
+            "/torngat.seam.v1.Store/Describe",
+            "/torngat.seam.v1.Store/Get",
+            "/torngat.seam.v1.Store/List",
+            "/torngat.seam.v1.Store/Put",
+            "/torngat.seam.v1.Store/ReadBehindLeader",
+            "/torngat.seam.v1.Store/ReadPrefixes",
+            "/torngat.seam.v1.Store/Transact",
+            "/torngat.seam.v1.Store/View",
+            "/torngat.seam.v1.Store/WaitApplied",
+            "/torngat.seam.v1.Store/Watch",
+        ])
+    );
 }

@@ -749,7 +749,7 @@ impl Client {
     }
 
     /// `LocalGet`: the replica's applied value of `key`, for the keys of
-    /// `crate::SERVING_LOCAL_GETS` only (the server's handle refuses the others).
+    /// `crate::API_LOCAL_GETS` only (the server's handle refuses the others).
     pub async fn local_get(&self, key: &Key) -> Result<crate::LocalRead, StoreError> {
         let _place = self.call_place().await?;
         let answer = self

@@ -228,14 +228,24 @@ const WIDER: &[&str] = &[
     "platform/settings",
 ];
 
-/// S6-N6 (#144 S2-6e): every key the scheduling program may write, the serving program may too: a
-/// serving program that is taken over writes nothing more if it reaches the scheduling caller's
-/// calls as well.
+/// S6-N6 (#144 S2-6e): what the scheduling program may write and the serving program may not, since
+/// the API went from the latter (#571), and the reverse. Until then a serving program that was taken
+/// over wrote nothing more if it reached the scheduling caller's calls as well; now this is what the
+/// wall between their two sockets keeps from it (S2-8c).
 #[test]
-fn the_scheduling_caller_writes_nothing_the_serving_one_may_not() {
-    for w in SCHEDULING_WRITES.allowed {
-        assert!(SERVING_WRITES.holds_prefix(w), "{w}");
-    }
+fn what_each_of_the_serving_and_the_scheduling_callers_alone_writes() {
+    let alone = |one: &List, other: &List| -> Vec<&str> {
+        let not = |w: &&&str| !other.holds_prefix(w);
+        one.allowed.iter().filter(not).copied().collect()
+    };
+    assert_eq!(
+        alone(&SCHEDULING_WRITES, &SERVING_WRITES),
+        ["network", "ops", "platform/roleremovals"]
+    );
+    assert_eq!(
+        alone(&SERVING_WRITES, &SCHEDULING_WRITES),
+        ["platform/synchistory"]
+    );
 }
 
 /// The lists by whole segments: a key next to a listed one with a longer last segment is not on
@@ -246,15 +256,20 @@ fn the_lists_go_by_whole_segments() {
     assert!(reads.holds_key("platform/nodes/n1") && reads.holds_key("platform/nodes"));
     assert!(!reads.holds_key("platform/nodesx/n1"));
     assert!(!reads.holds_key("platform/raft/recovery"));
-    assert!(reads.holds_key("platform/settings/tpm"));
-    assert!(!reads.holds_key("platform/settings/tpmroots"));
     assert!(reads.holds_prefix("platform/raft/members"));
     assert!(!reads.holds_prefix("platform/raft"));
     assert!(!reads.holds_prefix("platform/settings"));
     let writes = Caller::Serving.writes();
-    assert!(writes.holds_key("platform/settings/tpm") && writes.holds_key("platform/nodes/n1"));
+    assert!(writes.holds_key("platform/nodes/n1") && !writes.holds_key("platform/nodesx/n1"));
     assert!(!writes.holds_key("platform/settings/adminkeys"));
     assert!(!writes.holds_key("platform/nodeidentities/n1"));
+    // The exceptions: the operators' lists have some, the serving program's none.
+    let (operators, written) = (Caller::Platform.reads(), Caller::Platform.writes());
+    assert!(operators.holds_key("platform/settings/tpm"));
+    assert!(!operators.holds_key("platform/settings/tpmroots"));
+    assert!(!operators.holds_prefix("platform/settings"));
+    assert!(written.holds_key("platform/settings/tpm"));
+    assert!(!written.holds_key("platform/settings/adminkeys"));
     // Every key the serving program may write it may read: a write on a condition reads its key.
     for w in SERVING_WRITES.allowed {
         assert!(reads.holds_prefix(w) || reads.holds_key(w), "{w}");
@@ -334,33 +349,43 @@ async fn a_mixed_transaction_writes_nothing() {
     store.shutdown().await.unwrap();
 }
 
-/// A transaction whose conditions are on keys the serving program may read but not write (an
-/// identity, a boot check), and whose operations are on its write list, is taken.
+/// A transaction whose conditions are on keys the serving program, or the operators', may read but not
+/// write (an identity, a role's removal, a boot check), and whose operations are on its write list, is
+/// taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conditions_on_readable_keys_are_accepted() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let seam = Seam::serving(store.clone(), None);
-    let node = key("platform/nodes/n1");
-    let txn = Transaction::new(
-        vec![
-            Condition::Absent {
-                key: key("platform/nodeidentities/n1"),
-            },
-            Condition::Absent {
-                key: key("platform/bootchecks/n1"),
-            },
-            Condition::Absent {
-                key: key("platform/raft/members/1"),
-            },
-        ],
-        vec![Operation::Put {
-            key: node.clone(),
-            value: b"{}".to_vec(),
-        }],
-    );
-    seam.transact(txn).await.unwrap();
-    assert!(store.get(&node).await.unwrap().is_some());
+    let serving = Seam::serving(store.clone(), None);
+    for (seam, node, third) in [
+        (&serving, "platform/nodes/n1", "platform/roleremovals/n1"),
+        (
+            &serving.for_operators(),
+            "platform/nodes/n2",
+            "platform/bootchecks/n1",
+        ),
+    ] {
+        let node = key(node);
+        let conditions = [
+            "platform/nodeidentities/n1",
+            third,
+            "platform/raft/members/1",
+        ];
+        let txn = Transaction::new(
+            conditions
+                .map(|path| Condition::Absent { key: key(path) })
+                .into(),
+            vec![Operation::Put {
+                key: node.clone(),
+                value: b"{}".to_vec(),
+            }],
+        );
+        for path in conditions {
+            assert!(!seam.caller().writes().holds_key(path), "{path}");
+        }
+        seam.transact(txn).await.unwrap();
+        assert!(store.get(&node).await.unwrap().is_some());
+    }
     store.shutdown().await.unwrap();
 }
 
@@ -412,11 +437,15 @@ async fn a_read_of_a_key_record_is_refused() {
     seam.read_prefixes(&torngat_members::view_prefixes().unwrap())
         .await
         .unwrap();
-    seam.local_get(&key("platform/settings/adminkeys"))
-        .await
-        .unwrap();
-    // `LocalGet` serves the administrator keys alone, also of what the read list holds.
-    assert!(refused(seam.local_get(&key("platform/nodes/n1")).await));
+    // `LocalGet` serves the administrator keys alone, also of what the read list holds, and the API's
+    // programs alone (#571).
+    let (keys, node) = (key("platform/settings/adminkeys"), key("platform/nodes/n1"));
+    for api in [seam.for_operators(), seam.for_customers()] {
+        api.local_get(&keys).await.unwrap();
+        assert!(refused(api.local_get(&node).await));
+    }
+    assert!(refused(seam.local_get(&keys).await));
+    assert!(refused(seam.local_get(&node).await));
     store.shutdown().await.unwrap();
 }
 
