@@ -22,6 +22,7 @@ use tokio::time::Instant;
 use torngat_agent::{AgentConfig, FakeRuntime, Runtime};
 use torngat_api::node::{ControllerList, MemberKind, MemberState};
 use torngat_controller::leader::{Leader, Records};
+use torngat_controller::local_channel::FinishedUploads;
 use torngat_controller::{CertSlot, Controller, Stop, TlsConfig, keys};
 use torngat_pki::Ca;
 use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER};
@@ -185,6 +186,8 @@ struct Three {
     members: BTreeMap<NodeId, Member>,
     /// Each controller's image uploads, under `m<id>`: its own disk.
     uploads: TempDir,
+    /// The same, as the program of the API that keeps them on each has them.
+    kept: std::sync::Mutex<BTreeMap<NodeId, torngat_uploads::Uploads>>,
 }
 
 /// Binds `127.0.0.1..3` at one port, free on all three.
@@ -268,6 +271,7 @@ impl Three {
             port,
             members: BTreeMap::new(),
             uploads: TempDir::new().unwrap(),
+            kept: std::sync::Mutex::default(),
         };
         for ((id, (store, dir)), front) in stores.into_iter().zip(fronts.into_values()) {
             let (ctl, back, tasks) = three.serve(id, &store).await;
@@ -321,9 +325,11 @@ impl Three {
     ) -> (Controller, SocketAddr, Vec<tokio::task::JoinHandle<()>>) {
         let leader = Leader::new(store.clone(), records()).with_ports(self.port, 8443);
         let uploads = torngat_uploads::Uploads::new(self.uploads.path().join(format!("m{id}")));
+        self.kept.lock().unwrap().insert(id, uploads.clone());
+        let (socket, reader) = common::served(&uploads);
         let ctl = Controller::new(store.clone(), self.platform.clone())
             .with_leader(leader)
-            .with_uploads(uploads.clone())
+            .with_uploads(FinishedUploads::new(reader.clone(), reader))
             .with_control_protocol(speaks)
             // Nodes are told of their membership, as in `torngatd`.
             .with_cluster(torngat_store::ClusterUid::from_bytes([7; 16]));
@@ -335,6 +341,7 @@ impl Three {
         let c = ctl.clone();
         let tls = self.tls.clone();
         let serve = tokio::spawn(async move {
+            let _socket = socket;
             let _ = torngat_controller::serve(c, l, tls, Stop::never()).await;
         });
         // Each member cleans up its own uploads, leader or not (#443); one that does not lead reads
@@ -2772,7 +2779,7 @@ async fn an_upload_left_on_another_controller_fails_with_a_plain_message() {
         .write(&image_key("up"), serde_json::to_vec(&up).unwrap())
         .await;
     // Received by the leader's API, kept on its disk.
-    let uploads = three.member(old).ctl.uploads.clone().unwrap();
+    let uploads = uploads_of(&three, old);
     uploads
         .put_part(up.metadata.uid, 1, &disk[..])
         .await
@@ -2790,7 +2797,7 @@ async fn an_upload_left_on_another_controller_fails_with_a_plain_message() {
     hand_to(&three, new).await;
     // The upload is on the old leader's disk only: the next leader cannot open it.
     let opened = |id: NodeId| {
-        let uploads = three.member(id).ctl.uploads.clone().unwrap();
+        let uploads = uploads_of(&three, id);
         async move { uploads.open(up.metadata.uid, 0).await.is_ok() }
     };
     assert!(opened(old).await, "the upload is kept by the old leader");
@@ -2819,7 +2826,7 @@ async fn an_upload_left_on_another_controller_fails_with_a_plain_message() {
 
 /// Member `id`'s image uploads (its own disk).
 fn uploads_of(three: &Three, id: NodeId) -> torngat_uploads::Uploads {
-    three.member(id).ctl.uploads.clone().unwrap()
+    three.kept.lock().unwrap()[&id].clone()
 }
 
 /// Whether member `id` holds anything of the upload of image `uid`: a part or the finished file.

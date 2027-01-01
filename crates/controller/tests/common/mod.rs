@@ -9,10 +9,24 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use torngat_api::Name;
+use torngat_controller::local_channel::FinishedUploads;
 use torngat_controller::{CertSlot, Controller, JoinService, TlsConfig, keys};
 use torngat_pki::{Ca, JoinToken, NodeIdentity, TpmPolicy};
+use torngat_seam::channel::UPLOADS_SOCKET;
+use torngat_seam::channel::uploads::{Reader, Server};
+use torngat_seam::testing::ChannelDir;
 use torngat_store::testnet::TestNet;
 use torngat_store::{Node, Precondition, Store, default_config};
+
+/// Serves the finished ones of `kept` as a program of the API does (#571), and what reads them there.
+/// The socket is in the directory given, which its caller keeps.
+pub fn served(kept: &torngat_uploads::Uploads) -> (ChannelDir, Reader) {
+    let dir = ChannelDir::default();
+    let socket = dir.bind(UPLOADS_SOCKET, None);
+    tokio::spawn(Server::new(kept.clone()).serve(socket, std::future::pending()));
+    let reader = Reader::new(&dir.config(UPLOADS_SOCKET));
+    (dir, reader)
+}
 
 pub struct Env {
     pub store: Store,
@@ -21,9 +35,9 @@ pub struct Env {
     pub cert: Arc<CertSlot>,
     pub control: String,
     pub join: String,
-    /// The controller's image uploads.
-    #[allow(dead_code)]
+    /// The image uploads the controller reads, of whichever side ([`served`]).
     pub uploads: torngat_uploads::Uploads,
+    pub _uploads_socket: ChannelDir,
     /// The nodes connected to the controller (a stream id per session).
     pub links: torngat_controller::links::Links,
     /// The controller, for a test that starts its passes itself (`env_with(.., false)`).
@@ -113,11 +127,13 @@ async fn env_full(
         client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
     };
     let uploads = torngat_uploads::Uploads::new(dir.path().join("uploads"));
+    // One program for both sides.
+    let (uploads_socket, reader) = served(&uploads);
     let mut ctl = Controller::new(
         store.clone(),
         std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
     )
-    .with_uploads(uploads.clone());
+    .with_uploads(FinishedUploads::new(reader.clone(), reader));
     if renews {
         ctl = ctl.with_ca(ca.clone());
     }
@@ -168,6 +184,7 @@ async fn env_full(
         control,
         join,
         uploads,
+        _uploads_socket: uploads_socket,
         links,
         ctl,
         net,

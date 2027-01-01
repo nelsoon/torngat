@@ -323,19 +323,14 @@ async fn a_platform_image_is_never_read_from_the_customers_socket() {
     };
     let holds = program(std::slice::from_ref(&image), data).await;
     let without = program(&[], data).await;
-    let from = |customers: &Program, operators: Option<&Program>| {
-        FinishedUploads::new(
-            customers.reader.clone(),
-            operators.map(|o| o.reader.clone()),
-        )
+    let from = |customers: &Program, operators: &Program| {
+        FinishedUploads::new(customers.reader.clone(), operators.reader.clone())
     };
-    let alone = from(&holds, None);
-    assert_eq!(read(&alone, &project()).await.unwrap(), data);
-    let r = read(&alone, &Scope::Platform).await;
-    assert_eq!(r, Err(ReadError::NotThere), "no operators' program");
-    let r = read(&from(&holds, Some(&without)), &Scope::Platform).await;
+    let customers = from(&holds, &without);
+    assert_eq!(read(&customers, &project()).await.unwrap(), data);
+    let r = read(&customers, &Scope::Platform).await;
     assert_eq!(r, Err(ReadError::NotThere), "asked of the customers'");
-    let from = from(&without, Some(&holds));
+    let from = from(&without, &holds);
     assert_eq!(read(&from, &Scope::Platform).await.unwrap(), data);
     assert_eq!(read(&from, &project()).await, Err(ReadError::NotThere));
 
@@ -344,7 +339,7 @@ async fn a_platform_image_is_never_read_from_the_customers_socket() {
         org: n("system"),
         project: n("web"),
     };
-    assert_eq!(read(&alone, &system).await, Err(ReadError::NotThere));
+    assert_eq!(read(&customers, &system).await, Err(ReadError::NotThere));
     assert_eq!(read(&from, &system).await.unwrap(), data);
 
     // Nor one whose record does not say it is finished, and how large it is.
@@ -370,7 +365,7 @@ async fn a_node_that_reads_one_image_twice_has_one_place() {
     let data = large();
     let images = [image(&data), image(&data)];
     let program = program(&images, &data).await;
-    let from = FinishedUploads::new(program.reader.clone(), None);
+    let from = FinishedUploads::new(program.reader.clone(), program.reader.clone());
     let read = |node, i: &Image| from.read(node_uid(node), &project(), i, 0, u64::MAX);
     let mut older = read("n1", &images[0]).unwrap();
     older.next().await.unwrap().unwrap();
@@ -393,7 +388,7 @@ async fn one_slow_node_leaves_places_for_the_others() {
     let data = large();
     let images: Vec<_> = (0..=uploads::MAX_STREAMS).map(|_| image(&data)).collect();
     let program = program(&images, &data).await;
-    let from = FinishedUploads::new(program.reader.clone(), None);
+    let from = FinishedUploads::new(program.reader.clone(), program.reader.clone());
     let read = |node, i: &Image| from.read(node_uid(node), &project(), i, 0, u64::MAX);
     let (other, its) = images.split_first().unwrap();
     let mut held = Vec::new();
@@ -430,7 +425,7 @@ async fn many_waiting_images_of_a_node_leave_another_node_served() {
     let data = large();
     let images: Vec<_> = (0..=NODE_READS).map(|_| image(&data)).collect();
     let program = program(&images, &data).await;
-    let from = FinishedUploads::new(program.reader.clone(), None);
+    let from = FinishedUploads::new(program.reader.clone(), program.reader.clone());
     let read = |node, i: &Image| from.read(node_uid(node), &project(), i, 0, u64::MAX);
     let (other, its) = images.split_first().unwrap();
     let mut held = Vec::new();
@@ -455,7 +450,7 @@ async fn stalled_project_images_leave_a_node_its_platform_images() {
     let images: Vec<_> = (0..NODE_READS).map(|_| image(&data)).collect();
     let customers = program(&images, &data).await;
     let operators = program(&images[..1], &data).await;
-    let from = FinishedUploads::new(customers.reader.clone(), Some(operators.reader.clone()));
+    let from = FinishedUploads::new(customers.reader.clone(), operators.reader.clone());
     let read = |scope: &Scope, i: &Image| from.read(node_uid("n1"), scope, i, 0, u64::MAX);
     let mut platform = read(&Scope::Platform, &images[0]).unwrap();
     let mut got = platform.next().await.unwrap().unwrap();

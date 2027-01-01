@@ -1,5 +1,5 @@
-//! `ReadUpload` of a project's image, from the customers' program's finished uploads (#571): over
-//! the real control endpoint and the local channel's real socket, that program played.
+//! `ReadUpload` from the finished uploads of the two programs of the API (#571): over the real control
+//! endpoint and the local channel's real sockets, those programs played.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -7,7 +7,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Env, env, n, node_cfg, node_uid};
+use common::{Env, env, n, node_cfg, node_uid, served};
 use serde_json::json;
 use tonic::transport::Channel;
 use tonic::{Code, Status, Streaming};
@@ -18,8 +18,6 @@ use torngat_controller::uploads::run_for_projects;
 use torngat_controller::{Serving, Stop, TlsConfig, keys};
 use torngat_proto::v1::control_client::ControlClient;
 use torngat_proto::v1::{ReadUploadRequest, UploadChunk};
-use torngat_seam::channel::UPLOADS_SOCKET;
-use torngat_seam::channel::uploads::{Reader, Server};
 use torngat_seam::testing::ChannelDir;
 use torngat_store::Precondition;
 use torngat_uploads::Uploads;
@@ -56,22 +54,22 @@ async fn image(e: &Env, scope: &Scope, name: &str, data: &[u8], kept: Option<&Up
     image
 }
 
-/// The customers' program's uploads, served; and `n1`'s client of a control endpoint of `e` that
-/// reads them.
+/// The uploads of the customers' program and of the operators', served; and `n1`'s client of a
+/// control endpoint of `e` that reads them.
 struct Channelled {
     kept: Uploads,
+    operators: Uploads,
     n1: ControlClient<Channel>,
-    _dirs: (tempfile::TempDir, ChannelDir),
+    _dirs: (tempfile::TempDir, [ChannelDir; 2]),
 }
 
 async fn channelled(e: &Env) -> Channelled {
     let root = tempfile::TempDir::new().unwrap();
     let kept = Uploads::new(root.path().join("uploads"));
-    let dir = ChannelDir::default();
-    let socket = dir.bind(UPLOADS_SOCKET, None);
-    tokio::spawn(Server::new(kept.clone()).serve(socket, std::future::pending()));
-    let from = FinishedUploads::new(Reader::new(&dir.config(UPLOADS_SOCKET)), None);
-    let serving = Serving::from(e.ctl.clone()).with_project_uploads(from);
+    let operators = Uploads::new(root.path().join("operators"));
+    let ((dir, customers_reader), (other, operators_reader)) = (served(&kept), served(&operators));
+    let from = FinishedUploads::new(customers_reader, operators_reader);
+    let serving = Serving::from(e.ctl.clone()).with_uploads(from);
     let tls = TlsConfig {
         cert: e.cert.clone(),
         client_ca_pem: e.ca.cert_pem().as_bytes().to_vec(),
@@ -88,8 +86,9 @@ async fn channelled(e: &Env) -> Channelled {
     cfg.controller_url = format!("https://{control}");
     Channelled {
         kept,
+        operators,
         n1: torngat_agent::connect(&cfg).await.unwrap(),
-        _dirs: (root, dir),
+        _dirs: (root, [dir, other]),
     }
 }
 
@@ -147,9 +146,9 @@ async fn a_read_whose_turn_comes_after_the_call_limit_is_served() {
     assert!(got.expect("a turn").unwrap() == data);
 }
 
-/// A project's image is read from the customers' program alone and a platform's from the serving
-/// program's own directory alone, whatever the other holds under its id; one that is not there or
-/// larger than allowed is said so, as not to be asked again.
+/// A project's image is read from the customers' program alone and a platform's from the operators'
+/// program alone, whatever the other holds under its id; one that is not there or larger than allowed
+/// is said so, as not to be asked again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_project_s_upload_comes_from_the_customers_program_only() {
     let e = env(vec![], false).await;
@@ -159,9 +158,10 @@ async fn a_project_s_upload_comes_from_the_customers_program_only() {
 
     let ours = image(&e, &project(), "ours", b"a project's", Some(&c.kept)).await;
     assert_eq!(read(&ours).await.unwrap(), b"a project's");
-    let elsewhere = image(&e, &project(), "elsewhere", b"x", Some(&e.uploads)).await;
+    let elsewhere = image(&e, &project(), "elsewhere", b"x", Some(&c.operators)).await;
     assert_eq!(failed(&elsewhere).await, Code::FailedPrecondition);
-    let platform = image(&e, &Scope::Platform, "p", b"a platform's", Some(&e.uploads)).await;
+    let kept = Some(&c.operators);
+    let platform = image(&e, &Scope::Platform, "p", b"a platform's", kept).await;
     assert_eq!(read(&platform).await.unwrap(), b"a platform's");
     let theirs = image(&e, &Scope::Platform, "theirs", b"x", Some(&c.kept)).await;
     assert_eq!(failed(&theirs).await, Code::FailedPrecondition);
@@ -178,8 +178,8 @@ async fn a_project_s_upload_comes_from_the_customers_program_only() {
 }
 
 /// #553 (fails first: every project's image was asked of the customers' program): an image in a
-/// project of the platform's own organization is the operators', whose uploads are in the serving
-/// program's own directory; what the customers' program holds under its id is never read.
+/// project of the platform's own organization is the operators', whose program keeps its upload; what
+/// the customers' program holds under its id is never read.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_image_of_a_platform_project_is_never_asked_of_the_customers_program() {
     let e = env(vec![], false).await;
@@ -188,7 +188,7 @@ async fn an_image_of_a_platform_project_is_never_asked_of_the_customers_program(
         org: n("system"),
         project: n("web"),
     };
-    let ours = image(&e, &system, "ours", b"the operators'", Some(&e.uploads)).await;
+    let ours = image(&e, &system, "ours", b"the operators'", Some(&c.operators)).await;
     let read = whole(c.read(&ours).await.unwrap()).await;
     assert_eq!(read.unwrap(), b"the operators'");
     let theirs = image(&e, &system, "theirs", b"x", Some(&c.kept)).await;
