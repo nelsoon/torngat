@@ -1604,6 +1604,38 @@ async fn the_records_follow_the_roles() {
     leader.stop().await;
 }
 
+/// The stated limit (S2-N7), pinned: a taken-over serving program, which may ask for no operation on
+/// a member (#571), writes whole node records, and the records follow the roles in them. So it ends a
+/// standby's membership by taking its role away, and has a node that was a standby made one again,
+/// under the checks of the role's grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serving_program_that_writes_a_standby_s_role_ends_or_renews_its_membership() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store();
+    let serving = torngat_seam::Seam::serving(s.clone(), None);
+    let writes_roles = async |roles: BTreeSet<torngat_api::node::Role>| {
+        let k = torngat_controller::keys::node(&c.creds[&2].node).unwrap();
+        let v = serving.get(&k).await.unwrap().unwrap();
+        let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+        n.spec.roles = roles;
+        let value = serde_json::to_vec(&n).unwrap();
+        let put = serving.put(k, value, Precondition::Revision(v.revision));
+        put.await.unwrap();
+    };
+    let at = OffsetDateTime::now_utc();
+    writes_roles(BTreeSet::new()).await;
+    let steps = membership::reconcile_once(s, at).await.unwrap();
+    assert!(steps.contains(&Step::Unwanted(2)), "{steps:?}");
+    reconcile_until(s, 2, MemberState::Removed).await;
+    cleared_by_its_node(&c, s, 2).await;
+    writes_roles(standby_role()).await;
+    let steps = membership::reconcile_once(s, at).await.unwrap();
+    assert!(steps.contains(&Step::Made(3)), "{steps:?}");
+    leader.stop().await;
+}
+
 /// `m<id>`'s node reports `membership` (as `Register` stores it).
 async fn reports(c: &Cluster, s: &Store, id: NodeId, membership: Option<MembershipReport>) {
     edit_node(s, &c.creds[&id].node, |n| n.status.membership = membership).await;

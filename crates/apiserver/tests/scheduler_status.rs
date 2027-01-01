@@ -206,8 +206,12 @@ async fn no_other_node_and_no_other_controller_shows_it() {
 async fn a_node_is_shown_without_an_answer_about_the_scheduler() {
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
-    let seam = torngat_seam::Seam::serving(store.clone(), Some(name("m1")));
-    assert!(seam.scheduler_state().await.is_err());
+    let seam = torngat_seam::Seam::serving(store.clone(), Some(name("m1"))).for_operators();
+    let asked = seam.scheduler_state().await;
+    assert!(
+        matches!(asked, Err(torngat_seam::OpError::Unimplemented(_))),
+        "{asked:?}"
+    );
     let e = Env {
         app: testing::both_sides(AppState {
             seam,

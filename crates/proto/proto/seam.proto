@@ -1,10 +1,10 @@
 // The seam (#144 step 2, docs/ARCHITECTURE.md "The controller's three programs"): the contract
-// between the controller program (store and keys) and its two clients on the same machine, the
-// serving program and the scheduling program, spoken over a Unix socket that admits one client
-// user each. Nothing in it is true on one machine only: no descriptor, no field that means "this
+// between the controller program (store and keys) and its four clients on the same machine, the
+// serving program, the scheduling program and the API's two, spoken over a Unix socket that admits
+// one client user each. Nothing in it is true on one machine only: no descriptor, no field that means "this
 // process", so that a service can later be forwarded or dropped alone.
 //
-// Version rule. `torngat_proto::seam::SEAM_PROTOCOL` is the only number accepted: the three
+// Version rule. `torngat_proto::seam::SEAM_PROTOCOL` is the only number accepted: the five
 // programs are one executable, so there is no reading of a previous or a next version. Every call
 // carries the number in its metadata (`torngat_proto::seam::SEAM_PROTOCOL_HEADER`); another
 // number, or none, is refused before the body is decoded, with `FAILED_PRECONDITION` and the
@@ -51,14 +51,10 @@
 // `apply_late`, `applied = false`, `failed`, `unavailable`). Every call is answered within 30 s
 // (`torngat_seam::bounds::CALL_WITHIN`): a longer time is cut to it.
 //
-// Callers. Each call says which caller may make it: the serving program, the scheduling program,
-// or both (no word: both). Since protocol 10 (#571) two more, the customers' API and the operators'
-// API, each a part of the serving program until it has a program of its own: they may make the
-// calls with no word, `LocalGet`, `ApplyReadIndex`, `ReadBehindLeader`, `ReadSet` and
-// `Server.Certificate` (each for its own name only), the customers' also `Project.End`, the
-// operators' also the administrator's operations; no other call of the serving program's. Since
-// protocol 15 the customers' also `Uid.New`. Below,
-// "the serving caller only" is said against the scheduling caller.
+// Callers. Four: the serving program, which nodes talk to, the scheduling program, and since
+// protocol 10 (#571) the customers' API and the operators' API, each a program of its own. Each call
+// says which of them may make it; no word: all. Since protocol 24 the serving caller has no call
+// that an administrator or a customer asks: it has those of nodes alone.
 // The server holds an allow-list of calls per socket and refuses a call
 // of another caller's with `PERMISSION_DENIED`, before its body is decoded (after the protocol
 // number's check). Since protocol 5 (#144 S2-5d-3) the scheduling caller's four calls of its own
@@ -141,15 +137,15 @@ service Store {
   rpc Watch(stream WatchRequest) returns (stream WatchMessage);
   // This replica's Raft view, sent at each change, coalesced.
   rpc View(ViewRequest) returns (stream ViewState);
-  // The serving caller only: this replica's applied value of a key, without the leader.
+  // The two callers of the API only: this replica's applied value of a key, without the leader.
   rpc LocalGet(KeyRequest) returns (LocalGetAnswer);
-  // The serving caller only: a read index of the leader, applied on this replica.
+  // Not the scheduling caller: a read index of the leader, applied on this replica.
   rpc ApplyReadIndex(ApplyReadIndexRequest) returns (ApplyReadIndexAnswer);
-  // The serving caller only: a read behind a read index of the leader, in pages. Its failure is
+  // Not the scheduling caller: a read behind a read index of the leader, in pages. Its failure is
   // always `unavailable` (why it failed is for the server's log only).
   rpc ReadBehindLeader(ReadBehindLeaderRequest) returns (stream RowsPage);
-  // The serving caller only (protocol 7, #556 R3-5b): several keys and every key under several
-  // prefixes, from one view of this replica behind a read index of the leader asked after the
+  // The two callers of the API only (protocol 7, #556 R3-5b): several keys and every key under
+  // several prefixes, from one view of this replica behind a read index of the leader asked after the
   // call. Every key and prefix is checked against the caller's lists before anything is read: one
   // refused refuses the call. Bounded: `torngat_proto::seam::MAX_SET_KEYS` keys and
   // `MAX_SET_PREFIXES` prefixes (more is a request refused, `INVALID_ARGUMENT`), and of what is
@@ -176,9 +172,19 @@ service Store {
   rpc VolumeKeyDestroyed(VolumeKeyDestroyedRequest) returns (VolumeKeyDestroyedAnswer);
 }
 
-// The controller program's named operations, for the serving caller only. The scheduling program
-// has none. The list is pinned (`the_seam_s_calls_are_the_pinned_list`): every named operation of
-// the serving program but `Node.ProveBoot`, which is asked the other way (`service Relay`). None
+// The controller program's named operations. The scheduling program has none; each other caller has
+// those of its own list (protocols 10 and 24, #571; `torngat_seam::server`):
+// - the serving caller, those that a node's request asks: `Volume.DestroyKey`,
+//   `Node.RenewCertificate`, `Member.FirstCertificates`, the join's, `Server.Certificate` and
+//   `Volume.Key`;
+// - the customers' API: `Server.Certificate`, `Project.End`, `Uid.New`, `Provider.SealSecret`,
+//   `Provider.OpenSecret` and `Quota.Use`;
+// - the operators' API: `Server.Certificate`, `Node.RenewalToken`, `Node.Remove`, `Backup.Make`,
+//   the six `Members*`, `AdminKeys.Replace`, `Level.Hold`, `Project.End`, `SchedulerState` and
+//   `Quota.Use`.
+// Of `Server.Certificate` each may ask the role of its own name alone. The list of them all is
+// pinned (`the_seam_s_calls_are_the_pinned_list`); `Node.ProveBoot` is not here, as it is asked the
+// other way (`service Relay`). None
 // changes Raft's voters or learners, moves the lead or takes a snapshot: the six `Members*` write
 // member records and cleared marks, which the reconciler reads under its own rule.
 //
@@ -231,7 +237,8 @@ service Operations {
   // The scheduler's state on this controller (protocol 16, #571 AS-3), from memory: what the
   // scheduling program last said (`service Scheduling`); `none` on a controller that does not lead,
   // and until the scheduling program said something; `paused { scheduler_not_running }` on a leader
-  // that has had no scheduling program for 5 s, since when. Reads and writes no record.
+  // that has had no scheduling program for 5 s, counted from the beginning of its lead when that is
+  // later, since when. Reads and writes no record. The operators' API only (protocol 24).
   rpc SchedulerState(SchedulerStateRequest) returns (SchedulerStateAnswer);
   // `Provider.SealSecret` (protocol 19, #558): keeps the client secret of an organization's
   // identity provider, sealed by the controller program for that provider as it is at the
@@ -314,7 +321,7 @@ enum Caller {
   CALLER_UNSTATED = 0;
   CALLER_SERVING = 1;
   CALLER_SCHEDULING = 2;
-  // The customers' API and the operators' API (protocol 10). Nothing connects as them yet.
+  // The customers' API and the operators' API (protocol 10).
   CALLER_TENANT = 3;
   CALLER_PLATFORM = 4;
 }
@@ -339,7 +346,7 @@ message Description {
   bool signs = 6;
   // The caller this socket serves (protocol 5): a client of another ends.
   Caller caller = 7;
-  // What the serving program serves on this controller program's behalf (protocol 6).
+  // What this member runs (protocol 6).
   Mode mode = 8;
   // The controller program's run (protocol 6): 16 random bytes made when it starts. Every other
   // call carries it (the header's "The run").
@@ -347,14 +354,14 @@ message Description {
   // The controller program's release (protocol 6): the workspace's version, matched exactly.
   string release = 10;
   // This controller's own peer address, from its member record as this replica has it (protocol
-  // 10): where the serving program opens the operators' listener. Unset: no record of it with an
+  // 10): where the operators' program opens its listener. Unset: no record of it with an
   // address here yet.
   optional string peer_address = 11;
 }
 
-// What the serving program runs for this controller program (protocol 6): its services (the API,
-// the control and join endpoints), or the API of a member without the services only (a standby,
-// a controller member before it holds the keys a leader needs).
+// What this member of the store runs (protocol 6): the controller's services (the control and join
+// endpoints, and the API's two sides), or of these the operators' API alone (a standby, a controller
+// member before it holds the keys a leader needs).
 enum Mode {
   MODE_UNSTATED = 0;
   MODE_SERVICES = 1;
@@ -812,8 +819,8 @@ message OpFailure {
     string internal = 13;
     string lost = 14;
     // What the request was decided from (`Proof`) is not as it was read: nothing was
-    // written, but for a report time that `MembersEndWait` may have cleared before, and the serving
-    // program decides the request again.
+    // written, but for a report time that `MembersEndWait` may have cleared before, and the
+    // caller decides the request again.
     Unit proof_moved = 15;
   }
 }
@@ -998,7 +1005,7 @@ message Time {
 // What a request of the API was decided from (#556): the state keys that the decision
 // read and what the caller's check rested on, each at the revision read or absent. The operation
 // writes only while all of them hold, and answers `OpFailure.proof_moved` when one does not. Each
-// key must be on the caller's read list. The serving program's word: the controller program checks
+// key must be on the caller's read list. The caller's word: the controller program checks
 // that they hold, not that they are what a decision needs.
 message Proof {
   repeated Condition conditions = 1;

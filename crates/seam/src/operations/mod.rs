@@ -1,5 +1,5 @@
 //! The controller program's named operations that S2-2 builds (owner's decisions Q320 a, Q322 a,
-//! Q323 a, Q331 a and Q332 a on #144): writes the serving program's lists leave out, each made by
+//! Q323 a, Q331 a and Q332 a on #144): writes its clients' lists leave out, each made by
 //! the controller program after checks of its own, on its own reads.
 //!
 //! - `Volume.DestroyKey` ([`destroy_volume_key`]): a volume's key goes before its object.

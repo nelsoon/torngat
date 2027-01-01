@@ -803,7 +803,7 @@ impl Guests {
         let e = env(Vec::new(), false).await;
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let api = torngat_apiserver::router(state(&e.store, dir.path()));
+        let api = torngat_apiserver::testing::both_sides(state(&e.store, dir.path()));
         let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
         let first = start(&cfg, None::<FakeRuntime>);
         e.wait_active("n2").await;

@@ -2933,10 +2933,10 @@ struct KeysSide {
 
 /// What the controller program's seam servers serve (#144 S2-6d): on the serving socket, the
 /// controller's own handle (its operations that sign and `Volume.Key`, with one table of open TPM
-/// challenges) with this node and its backup; on the scheduling socket, the scheduling code's
-/// handle; on the operators' program's, the first of these under that caller's lists, without
-/// `Volume.Key` ([`torngat_seam::Seam::for_operators`]); on the customers' program's, the same
-/// without the backup too ([`torngat_seam::Seam::for_customers`]); and beside each, the peer
+/// challenges) with this node; on the scheduling socket, the scheduling code's handle; on the
+/// operators' program's, the first of these under that caller's lists, without `Volume.Key` and with
+/// the backup ([`torngat_seam::Seam::for_operators`]); on the customers' program's, without either
+/// ([`torngat_seam::Seam::for_customers`]); and beside each, the peer
 /// transport's read index, the member records, the cluster's uid and the CA's certificate. The
 /// serving socket carries the boot attestation's `relay`, the one the controller was given. What the
 /// scheduling program says of its scheduler is given out on the operators' socket ([`KeysSide::seam`]).

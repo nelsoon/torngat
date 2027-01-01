@@ -89,7 +89,7 @@ async fn main() -> Result<(), Failed> {
     }
     println!("{count} objects written in {:?}", began.elapsed());
 
-    let seam = Seam::serving(store.clone(), None);
+    let seam = Seam::serving(store.clone(), None).for_operators();
     let acme = Scope::Organization {
         org: Name::new("acme")?,
     };

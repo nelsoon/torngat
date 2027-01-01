@@ -1678,6 +1678,33 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// The stated limit (S2-N7), pinned: an update that says nothing of the roles follows those that
+    /// the node's record holds, whoever wrote them. So a taken-over serving program, which may ask for
+    /// no operation on a member (#571), has a node made one by the next update of an administrator.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_of_a_node_follows_roles_that_the_serving_program_wrote() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = race_env(dir.path(), serde_json::json!(["compute"])).await;
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
+        let n1 = Name::new("n1").unwrap();
+        let serving = torngat_seam::Seam::serving(store.clone(), None);
+        let k = node_key(&n1).unwrap();
+        let v = serving.get(&k).await.unwrap().unwrap();
+        let mut node: Node = serde_json::from_slice(&v.value).unwrap();
+        node.spec.roles = [torngat_api::node::Role::StandbyController].into();
+        let put = serving.put(
+            k,
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::Revision(v.revision),
+        );
+        put.await.unwrap();
+        let members = super::follow_roles(&st, committed(&st), &n1, None, false)
+            .await
+            .unwrap();
+        assert!(members.current(&n1).unwrap().is_some());
+        store.shutdown().await.unwrap();
+    }
+
     /// #144 S2-3c: the role given back by another update after this one read the node without it,
     /// before `Members.MarkRemoving` reads the node: the operation refuses (`Conflict`), the loop
     /// reads again, and the record is as it was, byte for byte.

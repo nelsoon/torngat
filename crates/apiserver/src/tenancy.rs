@@ -839,9 +839,13 @@ pub(crate) mod race_tests {
     }
 
     /// Writes `change` over the state key of `of`, whose object has `uid`: a write of someone else's,
-    /// so not under the lists of `st`'s side of the API.
+    /// so not under the lists of `st`'s side of the API but of the one that writes `of` (#571).
     pub(crate) async fn change_state(st: &AppState, of: &Scope, uid: Uuid, change: Meanwhile) {
-        let seam = st.seam.clone().of_caller(torngat_seam::Caller::Serving);
+        let side = match of {
+            Scope::Project { org, .. } => crate::routes::Side::of_organization(org.as_str()),
+            _ => crate::routes::Side::Platform,
+        };
+        let seam = st.seam.clone().of_caller(crate::testing::caller_of(side));
         let at = crate::handlers::now();
         let state = |uid, state| StateKey { uid, state }.encode().unwrap();
         let value = match change {

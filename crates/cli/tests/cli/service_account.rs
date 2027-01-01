@@ -79,7 +79,7 @@ impl Accounts {
                 }
             }
         });
-        let app = torngat_apiserver::router(testing::state(&e.store, e.dir.path())).layer(layer);
+        let app = testing::both_sides(testing::state(&e.store, e.dir.path())).layer(layer);
         let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
         let api = serve_app(app, Listener::Loopback, chain, key).await;
         Self {
@@ -111,7 +111,7 @@ impl Accounts {
             }
         });
         let state = testing::state(&self.e.store, self.e.dir.path());
-        let app = torngat_apiserver::router(state).layer(layer);
+        let app = testing::both_sides(state).layer(layer);
         let (chain, key) = (self.e.api_tls.0.as_bytes(), self.e.api_tls.1.as_bytes());
         let api = serve_app(app, Listener::Loopback, chain, key).await;
         Meanwhile { api, seen }

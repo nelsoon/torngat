@@ -666,7 +666,7 @@ async fn limits_changed_meanwhile_are_not_written_over() {
     e.ok(&[&set[..], &["8"]].concat()).await;
     let puts = std::sync::Arc::new(AtomicUsize::new(0));
     let (store, sent) = (e.store.clone(), puts.clone());
-    let app = torngat_apiserver::router(testing::state(&e.store, e.dir.path())).layer(
+    let app = testing::both_sides(testing::state(&e.store, e.dir.path())).layer(
         axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let (store, sent) = (store.clone(), sent.clone());

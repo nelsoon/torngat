@@ -660,11 +660,12 @@ const NO_PROJECT_KEY: &str = "the key that wraps this disk's key is not there: t
                               before project keys went by uid, or its project's key record is \
                               gone. This version cannot open it.";
 
-/// The serving program writes the state keys, so a taken-over one can give a project's name to
-/// another uid. That opens no volume: neither under a uid that has no key, nor under one whose key
-/// is another project's. Nothing is written, and the volume opens again once the state is right.
+/// The customers' program writes the state keys, so a taken-over one can give a project's name to
+/// another uid (the serving program cannot since #571). That opens no volume: neither under a uid
+/// that has no key, nor under one whose key is another project's. Nothing is written, and the
+/// volume opens again once the state is right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_serving_program_that_rewrites_a_state_key_opens_no_other_project_s_volume() {
+async fn a_customers_program_that_rewrites_a_state_key_opens_no_other_project_s_volume() {
     let e = env_with(Vec::new(), false, false).await;
     set_phase(&e, "n1", "active").await;
     let p = pool(&e, "n1-data", "n1", true).await;
@@ -1138,14 +1139,14 @@ async fn a_project_key_is_not_used_under_another_path() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Limit: a taken-over serving program that names a project's uid under another path, and has a
+/// Limit: a taken-over customers' program that names a project's uid under another path, and has a
 /// key made there before the project's first one, takes the uid's one key record: the project gets
 /// no key from then on, as the record is another path's. No data is lost, as no disk of the project
 /// had a key, and no key of it is given out. The remedy: the project is ended and made again (owner's
 /// decision Q665 b), and the new one has a key of its own; the other path's key stays as it is.
 /// Preventing it is #643.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_serving_program_that_uses_a_project_s_uid_first_denies_it_its_keys() {
+async fn a_customers_program_that_uses_a_project_s_uid_first_denies_it_its_keys() {
     let (e, p, uid) = ready().await;
     name_project(&e, &api(), uid).await;
     given(ask(&e, "n1", &volume(&e, &api(), "b", &p, true).await).await);
@@ -1169,16 +1170,17 @@ async fn a_serving_program_that_uses_a_project_s_uid_first_denies_it_its_keys() 
 async fn end(e: &Env, scope: &Scope, uid: Uuid) -> Result<(), OpError> {
     mark_project(e, scope, uid).await;
     let marked = get(&e.store, &state_at(scope)).await.unwrap().revision;
-    e.ctl.seam.end_project(scope, uid, marked).await
+    let customers = e.ctl.seam.for_customers();
+    customers.end_project(scope, uid, marked).await
 }
 
-/// What a taken-over serving program can do with `Project.End`: nothing to a project with a disk
+/// What a taken-over customers' program can do with `Project.End`: nothing to a project with a disk
 /// that has its key, though it hides the disk's object, nor through another path that names the
 /// project's uid; a project without such a disk is ended for good: no key is made under its uid
 /// again, though the program writes its state key back, and no other project is touched. One that
 /// has no key yet can be denied one so through a made-up path, and stays listed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_serving_program_that_ends_a_project_without_live_keys_denies_it_for_good() {
+async fn a_customers_program_that_ends_a_project_without_live_keys_denies_it_for_good() {
     let (e, p, uid) = ready().await;
     let v = volume(&e, &web(), "a", &p, true).await;
     let (_, key) = given(ask(&e, "n1", &v).await);
@@ -1260,7 +1262,7 @@ async fn a_platform_project_s_uid_named_elsewhere_still_gets_its_first_key() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Limit: a disk made while a taken-over serving program has the project's state name another uid
+/// Limit: a disk made while a taken-over customers' program has the project's state name another uid
 /// is under that uid's key. Once the state is put right it is refused with the one text: nothing is
 /// made for it and nothing destroyed, and it opens again only under the wrong uid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

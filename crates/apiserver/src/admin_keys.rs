@@ -318,7 +318,7 @@ mod tests {
             let (cache, store, fp) = (cache.clone(), store.clone(), k.fingerprint);
             async move {
                 cache
-                    .held_here(&Seam::serving(store, None), &fp)
+                    .held_here(&Seam::serving(store, None).for_operators(), &fp)
                     .await
                     .unwrap_or_else(|e| unreachable!("{e:?}"))
                     .is_some()
@@ -347,7 +347,10 @@ mod tests {
         .unwrap_or_else(|e| unreachable!("{e}"));
         let r = KeyCache::new()
             .unwrap_or_else(|e| unreachable!("{e}"))
-            .held_here(&Seam::serving(bare.clone(), None), &a.fingerprint)
+            .held_here(
+                &Seam::serving(bare.clone(), None).for_operators(),
+                &a.fingerprint,
+            )
             .await;
         assert!(matches!(r, Err(ApiError::NotCaughtUp)), "{r:?}");
         for s in [store, bare] {
@@ -363,7 +366,7 @@ mod tests {
         let store = crate::testing::open_store(dir.path()).await;
         let cache = KeyCache::with_max_age(Duration::from_secs(3600))
             .unwrap_or_else(|e| unreachable!("{e}"));
-        let seam = Seam::serving(store.clone(), None);
+        let seam = Seam::serving(store.clone(), None).for_operators();
         for (n, what) in [("old", "read now"), ("new", "kept, then confirmed")] {
             let k = key(n, 1);
             let keys = AdminKeys::one(k.name.clone(), k.fingerprint);

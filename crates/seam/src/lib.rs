@@ -241,7 +241,7 @@ impl Caller {
     }
 }
 
-/// What the serving program runs for its controller program (`Describe`, protocol 6, #144
+/// What this member of the store runs (`Describe`, protocol 6, #144
 /// S2-6b): across the socket it must be said, as in one process the function that starts the
 /// serving code says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,7 +390,7 @@ pub const SCHEDULING_WRITES: List = List {
 
 /// What the customers' API may read (#571): what is under an organization, and of the platform the
 /// volume types and provider networks customers use, the limits of an image, and the administrator
-/// keys while its listener takes one. Of the quotas the limits of projects (`quotas/projects`, #145),
+/// keys, to know one that it refuses (Q839). Of the quotas the limits of projects (`quotas/projects`, #145),
 /// which an organization sets itself, and not its own. No node, no pool, no member, no join token, no
 /// other setting, and not what the creates of organizations asked (`tenancy/requests`). A platform image it reads cut
 /// to what the catalog shows, by a get and a list alone ([`platform_images`]). The operator's suspensions
@@ -678,8 +678,9 @@ impl InstancesByNode {
     }
 }
 
-/// A program's handle on the store, the serving program's or, since S2-4a, the scheduling
-/// program's ([`Seam::scheduling`]): every call checked against its caller's lists first.
+/// A program's handle on the store, the serving program's ([`Seam::serving`]), the scheduling
+/// program's ([`Seam::scheduling`]) or one of the API's two ([`Seam::for_customers`],
+/// [`Seam::for_operators`]): every call checked against its caller's lists first.
 ///
 /// One type, two forms (#144 S2-5d): the store in the controller program's process (`Here`,
 /// [`Seam::serving`], [`Seam::scheduling`]), whose calls are checked here; or the seam's client
@@ -2174,7 +2175,7 @@ impl Kv for Seam {
     }
 }
 
-/// Raft's view of one replica, as the serving program may see it: who it is, who leads, whether
+/// Raft's view of one replica, as the controller program's clients may see it: who it is, who leads, whether
 /// it votes, how far it applied. No key and no value; nothing it gives changes Raft. In the second
 /// form, what `Describe` and the server's last view said; without a connection it fails closed
 /// (no leader known, not the leader, not a voter).
