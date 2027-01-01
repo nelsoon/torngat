@@ -1810,4 +1810,52 @@ mod tests {
         assert_eq!(record(&s).await.state, MemberState::Ready);
         assert_eq!(s.group().voters, std::collections::BTreeSet::from([1]));
     }
+
+    /// A taken-over serving program (#571, S2-N7) gives no node the role `controller`: so at an
+    /// administrator's next update of the node there is no member made, none for which it could have a
+    /// peer key of its own pinned, and no keys given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_serving_program_has_no_controller_made_of_a_node() {
+        let f = fixture().await;
+        let s = &f.ctl.store;
+        // `c2` is a node with no membership, which could be made a controller.
+        for k in [torngat_members::record_key(2), torngat_members::pin_key(2)] {
+            s.delete(k.unwrap(), Precondition::None).await.unwrap();
+        }
+        edit_node(s, |n| n.spec.roles = [Role::Compute].into()).await;
+        let serving = f.ctl.seam.clone();
+        let writes = async |change: &dyn Fn(&mut torngat_api::node::Node)| {
+            let k = keys::node(&c2()).unwrap();
+            let v = serving.get(&k).await.unwrap().unwrap();
+            let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+            change(&mut n);
+            let value = serde_json::to_vec(&n).unwrap();
+            serving
+                .put(k, value, Precondition::Revision(v.revision))
+                .await
+        };
+        // What the node reports it may write: that it holds no membership.
+        writes(&|n| n.status.membership = Some(Default::default()))
+            .await
+            .unwrap();
+        let wrote = writes(&|n| {
+            n.spec.roles.insert(Role::Controller);
+            n.spec.peer_address = Some(std::net::SocketAddr::from(([192, 0, 2, 66], 9999)));
+        })
+        .await;
+        // What the operators' API asks at an update of the node.
+        let (operators, node) = (serving.for_operators(), c2());
+        let makes = || operators.member_create(&node, MemberKind::Controller, Default::default());
+        assert!(makes().await.is_err());
+        let members = torngat_members::read(s).await.unwrap();
+        assert!(members.current(&c2()).unwrap().is_none());
+        assert!(matches!(wrote, Err(torngat_store::StoreError::Refused(_))));
+        // It is the role that was missing.
+        edit_node(s, |n| {
+            n.spec.roles.insert(Role::Controller);
+            n.spec.peer_address = Some(std::net::SocketAddr::from(([192, 0, 2, 2], 7445)));
+        })
+        .await;
+        makes().await.unwrap();
+    }
 }

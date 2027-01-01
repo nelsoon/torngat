@@ -3990,7 +3990,8 @@ mod tests {
     /// `schedule.rs`; since #571 AS-3 the calls that take it to the operators' API through the
     /// controller program: `scheduler_state.rs`, the client's `operations.rs` and `relay.rs`,
     /// `wire/operations.rs` and the tests' side of them, `testing.rs`, in `crates/seam/src`; not
-    /// the liveness stream nor the serving program's wiring any more), fills it in the API's answer
+    /// the liveness stream nor the serving program's wiring any more), keeps it out of what the serving
+    /// program writes of a node (`node_record.rs` there, #571), fills it in the API's answer
     /// and leaves it out of a node's report (the agent's, and the controller's reading of one) names
     /// it. A source check over `api/src` and `crates/` (a signal, not a proof: a name built from
     /// parts would pass it); a new use fails here and needs a change to the **`status.scheduler`** entry
@@ -4052,6 +4053,7 @@ mod tests {
             "crates/seam/src/client/operations.rs",
             "crates/seam/src/client/relay.rs",
             "crates/seam/src/lib.rs",
+            "crates/seam/src/node_record.rs",
             "crates/seam/src/scheduler_state.rs",
             "crates/seam/src/testing.rs",
             "crates/seam/src/wire/operations.rs",
@@ -4066,7 +4068,8 @@ mod tests {
 
     /// #141 PR 2: nothing decides from `status.member_fault`. Outside tests, only the code that
     /// makes it (the replica's condition, the program's report), relays it (the local protocol,
-    /// the agent), checks and stores it (`api/`, `Register`) and shows it (the role's health)
+    /// the agent), checks and stores it (`api/`, `Register`, and the rule that lets the serving program
+    /// write it, `crates/seam/src/node_record.rs`, #571) and shows it (the role's health)
     /// names it. A source check over `api/src` and `crates/` (a signal, not a proof: a name built
     /// from parts would pass it); a new use fails here and needs a change to the
     /// **`status.member_fault`** entry of `docs/SECURITY-NOTES.md`.
@@ -4110,6 +4113,7 @@ mod tests {
             "crates/agent/src/lib.rs",
             "crates/controller/src/service.rs",
             "crates/local/src/message.rs",
+            "crates/seam/src/node_record.rs",
             "crates/torngatd/src/agent_side.rs",
             "crates/torngatd/src/meeting.rs",
             "crates/torngatd/src/program.rs",

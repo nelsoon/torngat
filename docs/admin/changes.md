@@ -347,9 +347,10 @@ image](#updating-a-nodes-operating-system) first, and one controller at a time: 
 What else changes:
 
 - The program that nodes connect to can no longer write what only the operators' API writes: the platform's identity
-  providers, the administrator keys, join tokens, the TPM and boot settings. If you fear
-  that somebody controlled that program before the update, look once after it at what it could have left, and remove or set
-  again what neither you nor another operator made:
+  providers, the administrator keys, join tokens, the TPM and boot settings. Of a node it writes what the node reports, and no
+  longer its roles, its peer address or its target version. If you fear that somebody
+  controlled that program before the update, look once after it at what it could have left, and remove or set again what
+  neither you nor another operator made:
   - the platform's identity providers (`torngat provider list --platform`) and the administrator keys
     (`torngat admin-key list`)
   - the join tokens (`GET /v1/platform/joinTokens`) and the registrations of nodes that have not joined yet

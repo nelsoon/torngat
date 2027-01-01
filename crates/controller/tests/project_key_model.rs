@@ -138,7 +138,12 @@ impl World {
         let meta = |name: &str, uid: Uuid| json!({"name": name, "scope": {"kind": "platform"}, "uid": uid});
         let record = json!({"metadata": meta("n1", node), "spec": {"roles": ["compute"]},
                             "status": {"phase": "active"}});
-        w.put(keys::node(&n("n1")).unwrap(), &record).await;
+        // Its join makes it, not the serving program (#571).
+        let value = record.to_string().into_bytes();
+        let made = w
+            .store
+            .put(keys::node(&n("n1")).unwrap(), value, Precondition::None);
+        made.await.unwrap();
         let record = json!({"metadata": meta("p1", pool), "status": {"node_uid": node},
                             "spec": {"node": "n1", "driver": "lvm", "source": "data"}});
         w.put(keys::storage_pool(&n("p1")).unwrap(), &record).await;

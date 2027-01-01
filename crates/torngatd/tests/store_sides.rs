@@ -167,6 +167,8 @@ const SIDES: &[(&str, &[Side])] = &[
     // The rule on what the customers' API writes of customers' resources, likewise, and the uids it
     // is given for them (#571).
     ("crates/seam/src/customers_write.rs", &[Controller]),
+    // The rule on what the serving program writes of a node's record, likewise.
+    ("crates/seam/src/node_record.rs", &[Controller]),
     ("crates/seam/src/issued.rs", &[Controller, Op("Uid.New")]),
     // What the customers' API reads of a platform image, cut there too (#571).
     ("crates/seam/src/platform_images.rs", &[Controller]),

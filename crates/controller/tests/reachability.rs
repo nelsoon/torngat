@@ -246,7 +246,8 @@ fn the_offline_threshold_is_three_times_the_agents_longest_wait() {
 /// leader's pass and its wiring (`crates/controller/src/reachability.rs`, `lib.rs`, and since #144
 /// S2-4b `sched.rs`, the scheduling round that runs it), `Register`,
 /// which writes it (`service.rs`, in `register` alone), the agent's report, which leaves it out
-/// (`inventory.rs`), and the CLI's column (`output.rs`). Test files are not scanned. A source check:
+/// (`inventory.rs`), the CLI's column (`output.rs`), and the rule on what the serving program writes of
+/// a node (`crates/seam/src/node_record.rs`, #571), which lets it through. Test files are not scanned. A source check:
 /// a signal, not a proof.
 #[test]
 fn reachability_decides_nothing() {
@@ -260,6 +261,7 @@ fn reachability_decides_nothing() {
         "crates/controller/src/service.rs",
         "crates/agent/src/inventory.rs",
         "crates/cli/src/output.rs",
+        "crates/seam/src/node_record.rs",
     ];
     let mut todo = vec![root.join("api/src"), root.join("crates")];
     let (mut seen, mut naming) = (0, Vec::new());

@@ -622,7 +622,9 @@ fn destructures_host(code: &str) -> bool {
 /// host status (`HostStatus`, `HostUpdate`, `HostSlots`, `SlotContents`, `SlotName`, the field
 /// `.host`, `"host"`, `/status/host`, `last_update`, `os_version`, `platform_version`, `"slots"`,
 /// `/slots`, or `host` inside a `NodeStatus { … }`) except inside `decides-nothing` regions, which
-/// are exactly seven, each at most [`MAX_REGION_LINES`] lines: the shared check
+/// are exactly nine, each at most [`MAX_REGION_LINES`] lines: `reported` in
+/// `crates/seam/src/node_record.rs`, which lets the serving program write it (#571), and the field in
+/// the test of that, `crates/seam/src/tests/node_record.rs`; the shared check
 /// (`crates/hostupdate/src/status.rs`) and, in `crates/controller/src/service.rs`,
 /// `host_versions`, `accept_host`, the `host` field of `Report` and its line in `Report::split`,
 /// and their use in the `Register` handler, and, in `crates/controller/src/level.rs`,
@@ -714,7 +716,9 @@ fn nothing_decides_from_host_status() {
     let shared = workspace.join("crates/hostupdate/src/status.rs");
     let level = workspace.join("crates/controller/src/level.rs");
     regions.sort();
-    let mut want = vec![shared, level];
+    let rule = workspace.join("crates/seam/src/node_record.rs");
+    let its_test = workspace.join("crates/seam/src/tests/node_record.rs");
+    let mut want = vec![shared, level, rule, its_test];
     want.extend(std::iter::repeat_n(service, 5));
     want.sort();
     assert_eq!(regions, want, "the exempt regions");

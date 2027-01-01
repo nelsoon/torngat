@@ -129,11 +129,11 @@ fn internal(e: impl std::fmt::Display) -> OpError {
 ///
 /// What the serving program gives and the controller program cannot check (it does not see the
 /// TLS session): the caller's name and the id of the enrollment that authenticated it. Every fact
-/// checked here is in a record the serving program writes (the volume's whole record, its pool,
-/// the node record), so a taken-over serving program can obtain the key of any volume whose key
-/// record is not a tombstone, one call at a time, each logged here: it names a node and first
-/// rewrites the volume's record (its phase, deletion, attachment and pool) and its pool's `node`
-/// and `node_uid`. It can have a key made for a volume whose key record is missing by clearing
+/// checked here is in a record the serving program writes (the volume's whole record, its pool),
+/// or is true of any active node that it names, so a taken-over serving program can obtain the key
+/// of any volume whose key record is not a tombstone, one call at a time, each logged here: it
+/// names a node and first rewrites the volume's record (its phase, deletion, attachment and pool)
+/// and its pool's `node` and `node_uid`. It can have a key made for a volume whose key record is missing by clearing
 /// `formatted` and `format_started` in the volume's record. It cannot write, change or remove a
 /// key record or a tombstone (S2-N7), nor the state key that says which project has a name: that is
 /// the customers' program's (#571), and what it gives that one is at [`project_key`].
