@@ -360,7 +360,8 @@ What else changes:
   has run for 30 seconds without restarting.
 - When a machine runs out of memory, this program is stopped after the customers' program, as the serving program.
 - When a node's membership ends, and at `torngatd member reset`, its directory is emptied too, if it is there. A disk that you
-  mounted on `uploads` in it, or in the customers' or the serving program's directory, is emptied with it: every file on it is deleted, and it stays mounted.
+  mounted on `uploads` in it, or in the customers' or the serving program's directory, is emptied with it: every file on it is deleted, and it stays mounted. Files that were written
+  to `uploads` before the disk was mounted over them are hidden by it and stay: unmount it and delete them by hand.
 - Consoles of instances of `system`'s projects have a limit now: 64 sessions and 16 console outputs at once on a controller, one more is
   refused. Which node such a console is on is in the log of the serving program only.
 - To go back to the previous version, move the two options back to `torngat-controller-serve.service`, and a disk that you moved to
@@ -372,7 +373,7 @@ What else changes:
   hand. The first command must print nothing; if it prints a process, wait until it has ended:
 
   ```sh
-  pgrep -af 'torngatd platform'
+  pgrep -af '[t]orngatd platform'
   find /var/lib/torngat-controller-platform -mindepth 1 -delete
   ```
 

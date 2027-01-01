@@ -84,7 +84,7 @@ fn empty(data: &Path, mut sync: impl FnMut() -> std::io::Result<()>) -> Res<()> 
 }
 
 /// [`remove_what_can`], for which an empty directory that `mounted` says is a mount point is done:
-/// nothing else that is left is.
+/// nothing else that is left is. What was mounted is synced, as `data` is for the rest.
 fn remove_or_empty_mount(p: &Path, mounted: impl Fn(&Path) -> bool) -> std::io::Result<()> {
     let Err(e) = remove_what_can(p) else {
         return Ok(());
@@ -92,6 +92,7 @@ fn remove_or_empty_mount(p: &Path, mounted: impl Fn(&Path) -> bool) -> std::io::
     let empty = p.symlink_metadata().is_ok_and(|m| m.is_dir())
         && std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_none());
     if empty && mounted(p) {
+        std::fs::File::open(p)?.sync_all()?;
         tracing::warn!(path = %p.display(), "emptied: a disk is mounted there, its mount point stays");
         return Ok(());
     }
