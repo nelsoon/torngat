@@ -550,9 +550,14 @@ async fn the_store_s_calls_cross_the_socket() {
     );
     // The read of this replica's copy is the API's alone (#571).
     let api = serve(operators()).await;
-    let local = api
-        .client()
-        .await
+    let a = api.client().await;
+    // This store is a new one: until it has applied its first entry, its copy has no index.
+    let first = a.confirm_leader_index().await.unwrap();
+    assert!(
+        a.applied_up_to(first, tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+    );
+    let local = a
         .local_get(&key("platform/settings/adminkeys"))
         .await
         .unwrap();
