@@ -2127,15 +2127,18 @@ fn the_controller_program_serves_its_two_sockets_once_its_keys_side_started() {
         );
         let removed = operators.remove_node(&own).await;
         assert!(matches!(removed, Err(OpError::Refused(_))), "{removed:?}");
-        let backup = torngat_seam::Seam::connected(serving.clone());
-        let backup = backup.make_backup().await;
+        // No handle is kept: each holds its connection.
+        let backup = torngat_seam::Seam::connected(serving.clone())
+            .make_backup()
+            .await;
         assert!(
             matches!(backup, Err(OpError::Store(StoreError::Refused(_)))),
             "{:?}",
             backup.map(drop)
         );
-        let backup = torngat_seam::Seam::connected(operators.clone());
-        let backup = backup.make_backup().await;
+        let backup = torngat_seam::Seam::connected(operators.clone())
+            .make_backup()
+            .await;
         assert!(
             backup.is_ok(),
             "the operators' socket's handle has the backup: {:?}",
