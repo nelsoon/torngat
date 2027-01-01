@@ -30,6 +30,12 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## `torngat image upload`
+
+`torngat image upload NAME FILE --type TYPE` makes an image from a file on your machine, also a platform image
+(`--platform`). It takes the file's checksum before anything is sent, creates the image with it, sends the parts and
+finishes the upload ([how](cli.md#images)). The API is unchanged.
+
 ## The scheduler's state comes from the controller program
 
 `status.scheduler` of the leading controller's node keeps its values and their meaning

@@ -528,7 +528,12 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
 - The operator publishes platform images for every project: see [what the platform offers](#what-the-platform-offers).
 - With the [command-line client](../admin/cli.md#images):
   `torngat --project acme/web image import debian-13 --url https://cloud.example/debian-13-genericcloud-amd64.qcow2 --sha512 <128 hex digits> --type fast`,
-  with `--wait` to wait until it is ready, then `image list`, `image show debian-13` and `image delete debian-13 --project acme/web`. Images that are uploaded, not downloaded, are not in the client yet.
+  with `--wait` to wait until it is ready, then `image list`, `image show debian-13` and `image delete debian-13 --project acme/web`.
+- To upload a file from your machine with the client:
+  `torngat --project acme/web image upload debian-13 ./debian-13.qcow2 --type fast`. It takes the file's checksum before it
+  sends anything (give the publisher's with `--sha256` or `--sha512` to have it compared first), creates the image, sends
+  the file and has the service check it. A run that was cut is taken up by the same command. See the [command-line
+  client](../admin/cli.md#images).
 - Without `source.url`, the image is uploaded instead, in parts (resumable):
 
   ```

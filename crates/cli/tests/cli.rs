@@ -17,6 +17,8 @@ mod operation;
 mod service_account;
 #[path = "cli/session.rs"]
 mod session;
+#[path = "cli/upload.rs"]
+mod upload;
 #[path = "cli/user.rs"]
 mod user;
 
