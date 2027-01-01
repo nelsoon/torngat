@@ -2096,16 +2096,23 @@ fn a_leader_without_its_scheduling_program_says_so_and_keeps_the_lead() {
     // For the instance asked for below.
     let _tenant = n.tenant();
     n.wait_api(&mut serving);
-    let away = |r: &serde_json::Value| scheduler_of(r) == ("paused", "scheduler_not_running");
+    // At each look: counted by the controller program, from its start, its lead or the scheduling
+    // program's end, and not said before 5 s of it.
+    let away = |r: &serde_json::Value| {
+        let away = scheduler_of(r) == ("paused", "scheduler_not_running");
+        if away {
+            let shown = &r["status"]["scheduler"];
+            let since = shown["since"].as_str().expect("since when");
+            let rfc = &time::format_description::well_known::Rfc3339;
+            let since = time::OffsetDateTime::parse(since, rfc).unwrap();
+            assert!(since > begun, "{shown}");
+            let after = time::OffsetDateTime::now_utc() - since;
+            assert!(after >= Duration::from_secs(5), "{after}: {shown}");
+        }
+        away
+    };
     n.until("not running", away);
-    // Counted by the controller program, from its start or its lead: not said before 5 s of it.
     let shown = n.record()["status"]["scheduler"].clone();
-    let since = shown["since"].as_str().expect("since when");
-    let rfc = &time::format_description::well_known::Rfc3339;
-    let since = time::OffsetDateTime::parse(since, rfc).unwrap();
-    assert!(since > begun, "{shown}");
-    let after = time::OffsetDateTime::now_utc() - since;
-    assert!(after >= Duration::from_secs(5), "{after}");
     n.until("in error", |r| {
         let of = r["status"]["roles"].as_array();
         of.is_some_and(|roles| {
@@ -2207,10 +2214,59 @@ fn a_scheduling_program_ends_once_another_took_its_liveness_call() {
     let status = first.exit_within(Duration::from_secs(30));
     assert!(!status.success(), "a clean exit is not started again");
     let said = plain(&first.stderr());
-    let why = "another scheduling program took its place";
-    assert!(said.contains(why), "{said}");
+    // Whichever of its two calls the second took first.
+    let why = [TOOK_LIVENESS, TOOK_STATE];
+    assert!(why.iter().any(|w| said.contains(w)), "{said}");
     n.until("placing by the second", |r| scheduler_of(r).0 == "placing");
     assert!(second.running(), "{}", second.stderr());
+}
+
+/// What a scheduling program says as it ends, once another took its liveness call, or its state's.
+const TOOK_LIVENESS: &str = "another scheduling program took the liveness stream";
+const TOOK_STATE: &str = "another scheduling program took the call of the scheduler's state";
+
+/// S8-N4, #571 AS-3b: each of the two calls alone, taken by a client that makes no other, ends the
+/// scheduling program with its own reason.
+#[test]
+fn each_of_a_scheduling_program_s_two_calls_taken_ends_it() {
+    use torngat_seam::{client, heard};
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_operators(&mut serving);
+    let server_uid = rustix::process::geteuid().as_raw();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    let ends = |why: &str, other: &str, take: &dyn Fn()| {
+        let mut first = n.schedule();
+        n.until("placing", |r| scheduler_of(r).0 == "placing");
+        take();
+        let status = first.exit_within(Duration::from_secs(30));
+        assert!(!status.success(), "a clean exit is not started again");
+        let said = plain(&first.stderr());
+        assert!(said.contains(why) && !said.contains(other), "{said}");
+    };
+    let listener = Mutex::new(None);
+    ends(TOOK_LIVENESS, TOOK_STATE, &|| {
+        let path = n.seam().join("heard").join(heard::SOCKET_NAME);
+        let config = heard::Config { path, server_uid };
+        *listener.lock().unwrap() = Some(heard::Listener::start(config));
+    });
+    drop(listener);
+    ends(TOOK_STATE, TOOK_LIVENESS, &|| {
+        let socket = torngat_seam::server::SOCKET_NAME;
+        let config = client::Config {
+            path: n.seam().join("schedule").join(socket),
+            server_uid,
+            caller: torngat_seam::Caller::Scheduling,
+        };
+        let client = rt.block_on(client::Client::connect(config)).unwrap();
+        let state = torngat_seam::SchedulerStatusHandle::default();
+        rt.spawn(async move { client.report_scheduler(state).await });
+    });
 }
 
 /// E12, S8-N3 (#144 S2-8c): the customers' program killed (#571), and, once the leader led and heard

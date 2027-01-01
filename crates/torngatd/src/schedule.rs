@@ -20,7 +20,7 @@
 //!   fence).
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use torngat_controller::Sched;
 use torngat_seam::client::{Client, Ended};
@@ -39,8 +39,8 @@ const WAIT_SAID_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// The wait before its state's call is opened again: short, as nothing is shown meanwhile.
 const SAY_AGAIN: Duration = Duration::from_millis(50);
-/// Why it ends once a second one runs beside it.
-const REPLACED: &str = "another scheduling program took its place";
+/// How often it says that its state's call fails.
+const SAID_FAILED_EVERY: Duration = Duration::from_secs(60);
 
 /// `torngatd schedule`'s arguments.
 pub(crate) struct Args {
@@ -76,12 +76,21 @@ pub(crate) async fn schedule(a: Args) -> Res<()> {
 }
 
 /// Says the scheduler's `state` to the controller program, on a call opened again when it ends (its
-/// connection lost: a stall of the same run), until another scheduling program's replaced it.
+/// connection lost: a stall of the same run; warned of once a minute while it fails), until another
+/// scheduling program's replaced it.
 async fn says(client: Client, state: SchedulerStatusHandle) {
-    while !matches!(
-        client.report_scheduler(state.clone()).await,
-        Ok(Ended::Replaced)
-    ) {
+    let mut warned: Option<Instant> = None;
+    loop {
+        match client.report_scheduler(state.clone()).await {
+            Ok(Ended::Replaced) => return,
+            Err(e) if warned.is_none_or(|w| w.elapsed() >= SAID_FAILED_EVERY) => {
+                tracing::warn!(error = %e,
+                    "the controller program does not take the scheduler's state: tried again (said \
+                     once a minute)");
+                warned = Some(Instant::now());
+            }
+            Ok(Ended::Closed) | Err(_) => {}
+        }
         tokio::time::sleep(SAY_AGAIN).await;
     }
 }
@@ -107,9 +116,11 @@ pub(crate) async fn run(seam_dir: Option<PathBuf>) -> Res<String> {
         why = fault(client) => why,
         why = listener.ended() => match why {
             heard::Ended::Fault(f) => f.to_string(),
-            heard::Ended::Replaced => REPLACED.into(),
+            heard::Ended::Replaced => "another scheduling program took the liveness stream".into(),
         },
-        () = said => REPLACED.into(),
+        () = said => {
+            "another scheduling program took the call of the scheduler's state".into()
+        }
         r = loops => format!("the scheduling loops stopped: {r:?}"),
     })
 }
@@ -157,6 +168,59 @@ mod tests {
         let call = "crate::program::never_root(rustix::process::geteuid(), \"scheduling\", \
                     SCHEDULING_USER)\n";
         assert_eq!(code().matches(call).count(), 1);
+    }
+
+    /// #571 AS-3b (fails first without the loop: nothing is shown after the first end): the state's
+    /// call, ended with its server while the controller program stays, is opened again, and the
+    /// state is there again without a change of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_state_s_call_is_opened_again_after_it_ended() {
+        use torngat_api::node::{SchedulerRunState, SchedulerStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let net = torngat_store::testnet::TestNet::default();
+        let config = torngat_store::default_config();
+        let store = torngat_store::Store::open(dir.path(), 1, config, net.factory(1))
+            .await
+            .unwrap();
+        net.register(1, store.raft().clone());
+        let voters = std::collections::BTreeMap::from([(1, torngat_store::Node::default())]);
+        store.initialize(voters).await.unwrap();
+        let known = torngat_seam::SchedulerSays::default();
+        let mut schedules = torngat_seam::testing::over_socket(
+            Seam::scheduling(store.clone()).with_scheduler_says(known.clone()),
+            std::sync::Arc::new(torngat_seam::testing::LeaderReads(store.clone())),
+            std::sync::Arc::new(|_| None),
+            torngat_store::ClusterUid::from_bytes([7; 16]),
+            "the CA's certificate".into(),
+        )
+        .await;
+        let operators = Seam::serving(store.clone(), None)
+            .of_caller(Caller::Platform)
+            .with_scheduler_says(known);
+        let placing = Some(SchedulerStatus {
+            state: SchedulerRunState::Placing,
+            reason: None,
+            since: None,
+        });
+        let shows = async |want: &Option<SchedulerStatus>| {
+            let end = Instant::now() + Duration::from_secs(30);
+            while operators.scheduler_state().await.unwrap() != *want {
+                assert!(Instant::now() < end, "never {want:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let state = SchedulerStatusHandle::default();
+        state.set(placing.clone());
+        let said = tokio::spawn(says(schedules.seam.client().unwrap().clone(), state));
+        shows(&placing).await;
+        schedules.stop_server().await;
+        shows(&None).await;
+        schedules.start_server();
+        shows(&placing).await;
+        assert!(!said.is_finished());
+        said.abort();
+        drop(schedules);
+        store.shutdown().await.unwrap();
     }
 
     /// The settings of a unit, comments left out.

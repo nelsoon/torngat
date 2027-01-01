@@ -441,8 +441,9 @@ The controller that leads places the new instances. `torngat node get <node>` on
     every new instance on the first nodes that come back. This ends by itself. A node that is down while its record
     still says `active` and its `compute` `ready` makes every such wait last the whole 20 seconds.
   - The serving program on that controller may be missing the nodes' heartbeats, because the controller program does not
-    answer it in time. `since` is then when the scheduler stopped getting them. This lasts as long as the trouble does. If
-    the state stays longer than a minute, look at the logs of both on that controller: `journalctl -u torngat-controller -u torngat-controller-serve`.
+    answer it in time. `since` is then when the scheduler stopped getting them, or when it started to lead, if it was still
+    waiting then. This lasts as long as the trouble does. If the state stays longer than a minute, look at the logs of both
+    on that controller: `journalctl -u torngat-controller -u torngat-controller-serve`.
 - `{"state": "paused", "reason": "store_unanswered", "since": ...}`: its store answers it nothing in time (its disk is
   stalled or very slow, or the other controllers are slow to answer), so it cannot tell what is already placed, and
   places nothing until the store answers. The `controller` role of that node shows `error` with the same reason. The

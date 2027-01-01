@@ -2688,9 +2688,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   the watch's own stream only after its replica applied the index and every change of the
   watch up to it was sent, and which the client's one reader takes only after it queued the
   changes before it (the order etcd's progress notifications came to). The seam must also carry
-  the scheduler's state (#157 PR B2), told by the scheduling program and read by the serving
-  program for `status.scheduler`: the liveness stream does, on the serving program's socket (S2-8c,
-  below).
+  the scheduler's state (#157 PR B2), told by the scheduling program and read by the operators' API
+  for `status.scheduler`: since #571 AS-3 it does (`Scheduling.State`, `Scheduler.State`, above).
   Since S2-5d the client is the second form of `Seam`, one type with the first: the serving code
   compiles against it unchanged and runs over either. The second form holds no store, checks no
   list of keys and takes no operation of its own (`with_operations` and the two others leave it

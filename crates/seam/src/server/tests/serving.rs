@@ -960,6 +960,46 @@ async fn the_scheduler_s_state_outlives_the_bound_of_a_call_and_is_taken_slowly(
     eventually_shown(&says, false).await;
 }
 
+/// #571 AS-3b: a program of another protocol number, or of another run of the controller program, is
+/// refused before its state's call is one: it is not a scheduling program that is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_state_call_is_no_scheduling_program_that_is_there() {
+    use v1::scheduling_client::SchedulingClient;
+    let says = SchedulerSays::default();
+    let s = serve(With {
+        scheduling: Some(Arc::new(Questions::default())),
+        says: Some(says.clone()),
+        ..Default::default()
+    })
+    .await;
+    let placing: v1::SchedulerState = crate::wire::Wire::to_wire(Some(PLACING));
+    let sent = || {
+        let one = tokio_stream::iter([placing.clone()]);
+        tokio_stream::StreamExt::chain(one, tokio_stream::pending())
+    };
+    let one = channel(&s.path);
+    let mut refused = Vec::new();
+    for other in [Some("5"), None] {
+        let mut rpc = SchedulingClient::with_interceptor(one.clone(), Number(other));
+        refused.push(rpc.state(sent()).await.map(|_| ()));
+    }
+    let run = OfRun(Some(run_header(&[5; 16])));
+    let mut rpc = SchedulingClient::with_interceptor(one.clone(), run);
+    refused.push(rpc.state(sent()).await.map(|_| ()));
+    for r in refused {
+        let code = r.unwrap_err().code();
+        assert_eq!(code, tonic::Code::FailedPrecondition);
+    }
+    assert_eq!((says.calls(), says.shown()), (0, None));
+    // One of its own is.
+    let mut rpc = SchedulingClient::with_interceptor(one, Number(Some(number())));
+    let answers = rpc.state(sent()).await.unwrap();
+    eventually_shown(&says, true).await;
+    assert_eq!(says.calls(), 1);
+    drop(answers);
+    s.stop().await;
+}
+
 /// #571 AS-3 (fails first while the end of a call was seen only after the states before it, one
 /// every 50 ms: 1,000 of them for 50 s): what a scheduling program that is gone left unread is not
 /// taken, and what it said is shown no more.

@@ -39,7 +39,8 @@ node; without them no update can be made.
   `torngat-controller-serve`. If you have an alert on that line, change its unit.
 - While the nodes' heartbeats do not reach the scheduler, the scheduler says so itself. If its store does not answer either, the node
   shows `store_unanswered`, with the `controller` role in `error`, where it showed `waiting_for_nodes` before.
-- `since` of `waiting_for_nodes` is when the scheduler stopped getting the heartbeats, up to a few seconds after they stopped.
+- `since` of `waiting_for_nodes` is when the scheduler stopped getting the heartbeats, up to a few seconds after they stopped, or when
+  it started to lead, if it was still waiting then.
 
 All the programs of a controller must be of the same release, as before.
 
