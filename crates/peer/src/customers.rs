@@ -10,8 +10,10 @@
 //! **On the controller that asks** ([`Sender`]) a call is sent at most twice, both within
 //! [`crate::PASS_ON_WITHIN`], and the second time only when it is certain that the first did
 //! nothing: the member asked said that it does not lead (then to the leader it names), its class is
-//! full or its services do not run, or no connection to it was made. After any other failure the call
-//! may have been made, and it is not sent again ([`NotAnswered::Unknown`]).
+//! full, its services do not run or it cannot read its member records, or no connection to it was
+//! made. After any other failure the call may have been made, and it is not sent again
+//! ([`NotAnswered::Unknown`]). That is also said of a call that never left: one that still waits for
+//! its connection when its time is over (a handshake that hangs) looks here as one without an answer.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -34,13 +36,11 @@ use crate::auth::{Authority, Caller, Place, Refusal};
 use crate::dial::{CallError, Dialer, Lane};
 use crate::listen::Stats;
 use crate::service::{caller, refused};
-use crate::{
-    LogLimit, MAX_BY_BYTES, MAX_CUSTOMERS_PER_MEMBER, MAX_REPLY_BYTES, PASS_ON_WITHIN, shown,
-};
+use crate::{LogLimit, MAX_CUSTOMERS_PER_MEMBER, MAX_REPLY_BYTES, PASS_ON_WITHIN};
 
 /// How long the sender waits before it sends a call again to a member that had no room for it, or
 /// that it could not reach.
-const AGAIN_AFTER: Duration = Duration::from_millis(100);
+pub(crate) const AGAIN_AFTER: Duration = Duration::from_millis(100);
 
 /// What a listener answers a customers' call with: the member that passed it on, as the gate admitted
 /// it, and the call. A status is a refusal of a call that was not made.
@@ -68,7 +68,7 @@ impl CustomersService {
         }
     }
 
-    /// The envelope, the seam's protocol number and who asked checked, then the answerer's answer.
+    /// The envelope and the seam's protocol number checked, then the answerer's answer.
     async fn answer(
         &self,
         req: Request<CustomersRequest>,
@@ -88,17 +88,11 @@ impl CustomersService {
                 "this controller takes customers' calls of seam protocol {SEAM_PROTOCOL} only"
             )));
         }
-        if msg.by.len() > MAX_BY_BYTES {
-            return Err(Status::invalid_argument(
-                "a name of who asked over its bound",
-            ));
-        }
         let call = msg
             .call
             .ok_or_else(|| Status::invalid_argument("no call is passed on"))?;
         tracing::debug!(
             member = caller.id,
-            by = shown(&msg.by),
             call = call.path(),
             "a customers' call passed on by another controller"
         );
@@ -164,7 +158,7 @@ pub enum NotMade {
     #[error(transparent)]
     Call(#[from] CallError),
     /// The same, of a member that may take it in a moment: it has no room now, its services do not
-    /// run, or no connection to it was made.
+    /// run, it cannot read its member records, or no connection to it was made.
     #[error(transparent)]
     NotNow(CallError),
 }
@@ -187,32 +181,35 @@ impl Sender {
         }
     }
 
-    /// The leader's answer to `call`, which `by` asked of this controller's customers' API. An answer
-    /// can say that the member asked does not lead: nothing was done then.
-    pub async fn pass_on(&self, by: &str, call: Call) -> Result<Answer, NotAnswered> {
+    /// The leader's answer to `call`. An answer can say that the member asked does not lead: nothing
+    /// was done then.
+    pub async fn pass_on(&self, call: Call) -> Result<Answer, NotAnswered> {
         let deadline = Instant::now() + PASS_ON_WITHIN;
         let _place = self
             .places
             .try_acquire()
             .map_err(|_| NotAnswered::NotMade(NotMade::TooMany))?;
         let leader = self.leader().map_err(NotAnswered::NotMade)?;
-        let first = self.send(leader, by, call.clone(), deadline).await;
-        let to = match &first {
+        let first = self.send(leader, call.clone(), deadline).await;
+        let named = match &first {
             Ok(answer) => match not_leader(answer) {
-                // Itself: this member leads now, and its own store answers, not a call to itself.
-                Some(Some(named)) if named != self.store.id() => named,
+                Some(Some(named)) => Some(named),
                 _ => return first,
             },
-            Err(NotAnswered::NotMade(NotMade::NotNow(_))) => {
-                tokio::time::sleep(AGAIN_AFTER).await;
-                match self.leader() {
-                    Ok(leader) => leader,
-                    Err(_) => return first,
-                }
-            }
+            Err(NotAnswered::NotMade(NotMade::NotNow(_))) => None,
             Err(_) => return first,
         };
-        self.send(to, by, call, deadline).await
+        // A leader just named may not know of its lead yet.
+        tokio::time::sleep(AGAIN_AFTER).await;
+        let to = match named {
+            Some(named) => named,
+            None => match self.leader() {
+                Ok(leader) => leader,
+                Err(NotMade::Leading) => return Err(NotAnswered::NotMade(NotMade::Leading)),
+                Err(_) => return first,
+            },
+        };
+        self.send(to, call, deadline).await
     }
 
     /// The leader that this replica knows of, another member.
@@ -231,13 +228,7 @@ impl Sender {
     }
 
     /// Sends `call` to the member `to`, once.
-    async fn send(
-        &self,
-        to: NodeId,
-        by: &str,
-        call: Call,
-        deadline: Instant,
-    ) -> Result<Answer, NotAnswered> {
+    async fn send(&self, to: NodeId, call: Call, deadline: Instant) -> Result<Answer, NotAnswered> {
         let channel = self
             .dialer
             .channel_of(to, Lane::Customers)
@@ -247,7 +238,6 @@ impl Sender {
         let mut req = Request::new(CustomersRequest {
             envelope: Some(envelope),
             seam_protocol: SEAM_PROTOCOL,
-            by: by.to_owned(),
             call: Some(call),
         });
         req.set_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -260,16 +250,27 @@ impl Sender {
         self.dialer
             .check_answer(to, sent, reply.envelope.as_ref())
             .map_err(NotAnswered::Unknown)?;
-        reply
+        let answer = reply
             .answer
-            .ok_or(NotAnswered::Unknown(CallError::Answer(to, "no answer")))
+            .ok_or(NotAnswered::Unknown(CallError::Answer(to, "no answer")))?;
+        // This member leads now: its own store answers, not a call to itself.
+        if not_leader(&answer) == Some(Some(self.store.id())) {
+            return Err(NotAnswered::NotMade(NotMade::Leading));
+        }
+        Ok(answer)
     }
 
     /// What the status `s` of the member `to` says of the call.
     fn failed(&self, to: NodeId, s: &Status) -> NotAnswered {
         let e = CallError::status(to, s);
         self.dialer.report(&e);
-        if is(s, &Refusal::BusyCustomers) || is(s, &Refusal::NotServing) || never_connected(s) {
+        // The gate gives the first two before it reads the body, and the last is the desk's.
+        let refused = [
+            Refusal::BusyCustomers,
+            Refusal::Unavailable,
+            Refusal::NotServing,
+        ];
+        if refused.iter().any(|refusal| is(s, refusal)) || never_connected(s) {
             return NotAnswered::NotMade(NotMade::NotNow(e));
         }
         match s.code() {

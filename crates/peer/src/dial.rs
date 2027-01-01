@@ -26,7 +26,7 @@ use crate::members::{Member, Records, Roster};
 use crate::trust::HandOvers;
 use crate::{
     CONNECT_TIMEOUT, DIAL_CONNECTION_AGE, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT,
-    Limits, LogLimit, MAX_CALLS_QUEUED, Protocol, RENEW_RETRY, Who,
+    Limits, LogLimit, MAX_CALLS_QUEUED, MAX_IN_FLIGHT_PER_MEMBER, Protocol, RENEW_RETRY, Who,
 };
 
 /// Why a call to a member was not made or not answered. Its text names no secret, and nothing a
@@ -283,7 +283,7 @@ impl Dialer {
             }
             return Ok(d.channel.clone());
         }
-        let channel = self.connect(&member, source)?;
+        let channel = self.connect(&member, source, lane)?;
         dialed.insert(
             (target, lane),
             Dialed {
@@ -308,7 +308,7 @@ impl Dialer {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return false;
         };
-        let Ok((endpoint, connector)) = self.endpoint(member, source) else {
+        let Ok((endpoint, connector)) = self.endpoint(member, source, kept.1) else {
             return false;
         };
         let dialed = self.dialed.clone();
@@ -378,7 +378,7 @@ impl Dialer {
             .by_id(self.own)
             .filter(|m| !m.removed)
             .map(|m| m.address.ip());
-        self.connect(member, source)
+        self.connect(member, source, Lane::Members)
     }
 
     /// A new connection to `member` as the caller names it, from `source` as the caller gives
@@ -390,7 +390,7 @@ impl Dialer {
         member: &Member,
         source: IpAddr,
     ) -> Result<Channel, CallError> {
-        self.connect(member, Some(source))
+        self.connect(member, Some(source), Lane::Members)
     }
 
     /// Logs at error, once a minute per cause and member, a failure Raft sees only as
@@ -441,8 +441,13 @@ impl Dialer {
 
     /// A new connection (made at its first call) to `member`, verified for its name and recorded
     /// key, with a TLS configuration of its own.
-    fn connect(&self, member: &Member, source: Option<IpAddr>) -> Result<Channel, CallError> {
-        let (endpoint, connector) = self.endpoint(member, source)?;
+    fn connect(
+        &self,
+        member: &Member,
+        source: Option<IpAddr>,
+        lane: Lane,
+    ) -> Result<Channel, CallError> {
+        let (endpoint, connector) = self.endpoint(member, source, lane)?;
         Ok(endpoint.connect_with_connector_lazy(connector))
     }
 
@@ -453,6 +458,7 @@ impl Dialer {
         &self,
         member: &Member,
         source: Option<IpAddr>,
+        lane: Lane,
     ) -> Result<
         (
             Endpoint,
@@ -490,6 +496,12 @@ impl Dialer {
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true);
+        let endpoint = match lane {
+            // As many as the listener's gate takes: one more waits here for an answer, and is not
+            // refused there, as a connection may have more streams than that (`Limits::streams`).
+            Lane::Members => endpoint.concurrency_limit(MAX_IN_FLIGHT_PER_MEMBER),
+            Lane::Customers => endpoint,
+        };
         Ok((endpoint, connector))
     }
 }

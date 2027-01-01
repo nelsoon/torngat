@@ -17,7 +17,7 @@ use torngat_proto::seam::{SEAM_PROTOCOL, v1 as seam};
 use super::sockets::{authorized, dial, get, peer_config, sized, until};
 use super::*;
 use crate::auth::{Caller, Refusal};
-use crate::customers::{Answerer, NotAnswered, NotMade, Sender};
+use crate::customers::{AGAIN_AFTER, Answerer, NotAnswered, NotMade, Sender};
 use crate::dial::CallError;
 use crate::*;
 
@@ -86,7 +86,6 @@ fn request(c: &Cluster, from: NodeId) -> CustomersRequest {
     CustomersRequest {
         envelope: Some(envelope(&c.uid, from, 1)),
         seam_protocol: SEAM_PROTOCOL,
-        by: "alice".into(),
         call: Some(put()),
     }
 }
@@ -192,8 +191,8 @@ async fn a_customers_call_is_taken_only_from_a_voting_controller() {
     change.abort();
 }
 
-/// What a request must say before its call is made: its envelope, the seam's protocol number, a name
-/// of at most its bound, a call; and the service's bound on its size. A listener without an answerer
+/// What a request must say before its call is made: its envelope, the seam's protocol number, a
+/// call; and the service's bound on its size. A listener without an answerer
 /// refuses the call as unknown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_customers_call_is_checked_before_it_is_made() {
@@ -205,12 +204,10 @@ async fn a_customers_call_is_checked_before_it_is_made() {
         change(&mut r);
         r
     };
-    let named = |n| with(&|r| r.by = "a".repeat(n));
     for (r, code) in [
         (with(&|r| r.envelope = None), Code::InvalidArgument),
         (with(&|r| r.seam_protocol -= 1), Code::FailedPrecondition),
         (with(&|r| r.seam_protocol += 1), Code::FailedPrecondition),
-        (named(MAX_BY_BYTES + 1), Code::InvalidArgument),
         (with(&|r| r.call = None), Code::InvalidArgument),
     ] {
         assert_eq!(ask(&ch, r).await.unwrap_err().code(), code);
@@ -226,21 +223,19 @@ async fn a_customers_call_is_checked_before_it_is_made() {
     assert_eq!(over.unwrap_err().code(), Code::OutOfRange);
     assert!(heard.lock().unwrap().is_empty());
     ask(&ch, big(MAX_CUSTOMERS_MESSAGE_BYTES)).await.unwrap();
-    ask(&ch, named(MAX_BY_BYTES)).await.unwrap();
 
     let without = super::sockets::solo(Limits::DEFAULT).await;
     let r = ask(&from(&without, 2), request(&without, 2)).await;
     is_refused(r, Refusal::UnknownCall);
 }
 
-/// The bounds of the customers' calls; the seam's largest write fits them, with the longest name and
-/// an envelope of the largest numbers.
+/// The bounds of the customers' calls; the seam's largest write fits them, with an envelope of
+/// the largest numbers.
 #[test]
 fn the_customers_bounds_are_pinned() {
     use prost::Message;
     assert_eq!(MAX_CUSTOMERS_PER_MEMBER, 64);
     assert_eq!(MAX_CUSTOMERS_MESSAGE_BYTES, (1 << 20) + (65 << 10));
-    assert_eq!(MAX_BY_BYTES, 256);
     assert_eq!(PASS_ON_WITHIN, Duration::from_secs(10));
     assert_eq!(
         Limits::DEFAULT.customers_per_member,
@@ -257,7 +252,6 @@ fn the_customers_bounds_are_pinned() {
             to_id: u64::MAX,
         }),
         seam_protocol: u32::MAX,
-        by: "a".repeat(MAX_BY_BYTES),
         call: None,
     };
     // And the call's tag and length.
@@ -272,7 +266,6 @@ fn a_customers_call_shows_nothing_of_itself() {
     let call = Call::ProviderSealSecret(sealed);
     assert_eq!(format!("{call:?}"), "Call(<redacted>)");
     let request = CustomersRequest {
-        by: "alice".into(),
         call: Some(call),
         ..Default::default()
     };
@@ -444,7 +437,7 @@ impl Three {
         *self.answers.lock().unwrap() =
             BTreeMap::from([(leader, (first, 0)), (third, (second, 0))]);
         let sender = self.sender(self.asks);
-        let answer = sender.pass_on("alice", put()).await;
+        let answer = sender.pass_on(put()).await;
         let answers = self.answers.lock().unwrap();
         (answer, [leader, third].map(|id| answers[&id].1))
     }
@@ -488,16 +481,26 @@ async fn a_call_is_sent_again_only_after_a_definite_refusal_and_once() {
     ] {
         assert_eq!(t.asked(Ok(first), Ok(done())).await, (Ok(done()), [1, 1]));
     }
-    // None named, or the one that asks.
-    for nobody in [None, Some(asks)] {
-        let asked = t.asked(Ok(moved(nobody)), Ok(done())).await;
-        assert_eq!(asked, (Ok(moved(nobody)), [1, 0]));
+    // None named.
+    let asked = t.asked(Ok(moved(None)), Ok(done())).await;
+    assert_eq!(asked, (Ok(moved(None)), [1, 0]));
+    // The one that asks: its own store answers then, whichever member says it.
+    let leading = || Err(NotAnswered::NotMade(NotMade::Leading));
+    let asked = t.asked(Ok(moved(Some(asks))), Ok(done())).await;
+    assert_eq!(asked, (leading(), [1, 0]));
+    let asked = t.asked(Ok(moved(Some(third))), Ok(moved(Some(asks)))).await;
+    assert_eq!(asked, (leading(), [1, 1]));
+    // A leader just named has a moment to know of its lead.
+    let sent = std::time::Instant::now();
+    t.asked(Ok(moved(Some(third))), Ok(done())).await.0.unwrap();
+    assert!(sent.elapsed() >= AGAIN_AFTER);
+    // Its services do not run, or its gate cannot read its member records: asked again once.
+    for refusal in [Refusal::NotServing, Refusal::Unavailable] {
+        let (answer, asked) = t.asked(Err(refusal.status()), Ok(done())).await;
+        let not_now = matches!(answer, Err(NotAnswered::NotMade(NotMade::NotNow(_))));
+        assert!(not_now, "{answer:?}");
+        assert_eq!(asked, [2, 0]);
     }
-    // Its services do not run: asked again once.
-    let (answer, asked) = t.asked(Err(Refusal::NotServing.status()), Ok(done())).await;
-    let not_now = matches!(answer, Err(NotAnswered::NotMade(NotMade::NotNow(_))));
-    assert!(not_now, "{answer:?}");
-    assert_eq!(asked, [2, 0]);
 
     // Refused for good before it was made.
     let (answer, asked) = t
@@ -530,7 +533,7 @@ async fn a_call_is_sent_again_only_after_a_definite_refusal_and_once() {
     }
 
     // The one that leads asks nobody.
-    let leads = t.sender(leader).pass_on("alice", put()).await;
+    let leads = t.sender(leader).pass_on(put()).await;
     assert_eq!(leads, Err(NotAnswered::NotMade(NotMade::Leading)));
 
     // Nobody listens where the leader's record says: none of the call was sent.
@@ -541,7 +544,7 @@ async fn a_call_is_sent_again_only_after_a_definite_refusal_and_once() {
     let nowhere = gone.local_addr().unwrap();
     drop(gone);
     t.c.change(leader, |m| m.address = nowhere);
-    let unreached = sender.pass_on("alice", put()).await;
+    let unreached = sender.pass_on(put()).await;
     let not_now = matches!(
         unreached,
         Err(NotAnswered::NotMade(NotMade::NotNow(CallError::Status {
@@ -551,7 +554,7 @@ async fn a_call_is_sent_again_only_after_a_definite_refusal_and_once() {
     );
     assert!(not_now, "{unreached:?}");
     t.c.change(leader, |m| m.address = there);
-    assert_eq!(sender.pass_on("alice", put()).await, Ok(done()));
+    assert_eq!(sender.pass_on(put()).await, Ok(done()));
     t.c.stop_all().await;
 }
 
@@ -565,12 +568,12 @@ async fn a_call_whose_answer_is_lost_is_not_sent_again() {
     let mut t = Three::of(c, Answers::default(), |_| answerer.clone()).await;
     let sender = Arc::new(t.sender(t.asks));
     let s = sender.clone();
-    let lost = tokio::spawn(async move { s.pass_on("alice", put()).await });
+    let lost = tokio::spawn(async move { s.pass_on(put()).await });
     until("held", || holds.load(Ordering::SeqCst) == 1).await;
 
     let stats = t.c.stats(t.leader);
     let refused = get(&stats.refused_calls);
-    let full = sender.pass_on("alice", put()).await;
+    let full = sender.pass_on(put()).await;
     let not_now = matches!(
         full,
         Err(NotAnswered::NotMade(NotMade::NotNow(CallError::Status {
@@ -590,6 +593,47 @@ async fn a_call_whose_answer_is_lost_is_not_sent_again() {
     t.c.stop_all().await;
 }
 
+/// A leader that never answers: the caller is told after [`PASS_ON_WITHIN`] that the call may have
+/// been made. Until then it holds its place, and with every place held one more is not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sender_waits_its_time_and_keeps_its_places() {
+    let (answerer, _go, holds) = held();
+    let mut t = Three::of(Cluster::new(), Answers::default(), |_| answerer.clone()).await;
+    let sender = Arc::new(t.sender(t.asks));
+    let sent = std::time::Instant::now();
+    let mut calls = JoinSet::new();
+    for _ in 0..MAX_CUSTOMERS_PER_MEMBER {
+        let s = sender.clone();
+        calls.spawn(async move { s.pass_on(put()).await });
+    }
+    let all = || holds.load(Ordering::SeqCst) == MAX_CUSTOMERS_PER_MEMBER;
+    until("all held", all).await;
+    let refused = get(&t.c.stats(t.leader).refused_calls);
+    let more = sender.pass_on(put()).await;
+    assert_eq!(more, Err(NotAnswered::NotMade(NotMade::TooMany)));
+    assert_eq!(get(&t.c.stats(t.leader).refused_calls), refused);
+    let ended = tokio::time::timeout(PASS_ON_WITHIN + Duration::from_secs(5), async {
+        while let Some(call) = calls.join_next().await {
+            let answer = call.unwrap();
+            assert!(matches!(answer, Err(NotAnswered::Unknown(_))), "{answer:?}");
+        }
+    });
+    ended.await.expect("a call waits on");
+    assert!(sent.elapsed() >= PASS_ON_WITHIN);
+    t.c.stop_all().await;
+}
+
+/// A controller that knows no leader sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_leader_nothing_is_sent() {
+    let (answerer, heard) = answering();
+    let mut c = solo_answering(Limits::DEFAULT, answerer).await;
+    let sender = Sender::new(Arc::new(c.dialer(1)), c.store(1).clone());
+    let answer = sender.pass_on(put()).await;
+    assert_eq!(answer, Err(NotAnswered::NotMade(NotMade::NoLeader)));
+    assert!(heard.lock().unwrap().is_empty());
+}
+
 /// Customers' calls have a connection of their own: one of up to 1 MiB stands before none of Raft's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn customers_calls_go_on_a_connection_of_their_own() {
@@ -606,7 +650,7 @@ async fn customers_calls_go_on_a_connection_of_their_own() {
     read.await.unwrap();
     assert_eq!(handshakes(), before + 1);
     for _ in 0..2 {
-        sender.pass_on("alice", put()).await.unwrap();
+        sender.pass_on(put()).await.unwrap();
     }
     assert_eq!(handshakes(), before + 2);
     t.c.stop_all().await;

@@ -49,6 +49,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .codec_path("crate::seam::SeamCodec")
+        // Written by hand, for the bound of their lists (`src/seam.rs`).
+        .extern_path(
+            ".torngat.seam.v1.Transaction",
+            "crate::seam::v1::Transaction",
+        )
+        .extern_path(".torngat.seam.v1.Proof", "crate::seam::v1::Proof")
         .skip_debug([
             "torngat.seam.v1.Versioned",
             "torngat.seam.v1.PutRequest",

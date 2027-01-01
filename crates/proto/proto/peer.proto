@@ -258,18 +258,15 @@ message CustomersRequest {
   // The seam's protocol number of the sender (`SEAM_PROTOCOL`), whose messages the call below is
   // made of. Another than the receiver's is refused (`FAILED_PRECONDITION`): nothing was done.
   uint32 seam_protocol = 2;
-  // Who asked the customers' API, for the leader's log only: the sender's word, never decided on.
-  // At most 256 bytes.
-  string by = 3;
   // The seven calls that are passed on, and no other.
   oneof call {
-    torngat.seam.v1.PutRequest put = 4;
-    torngat.seam.v1.DeleteRequest delete = 5;
-    torngat.seam.v1.TransactRequest transact = 6;
-    torngat.seam.v1.UidNewRequest uid_new = 7;
-    torngat.seam.v1.ProjectEndRequest project_end = 8;
-    torngat.seam.v1.QuotaUseRequest quota_use = 9;
-    torngat.seam.v1.ProviderSealSecretRequest provider_seal_secret = 10;
+    torngat.seam.v1.PutRequest put = 3;
+    torngat.seam.v1.DeleteRequest delete = 4;
+    torngat.seam.v1.TransactRequest transact = 5;
+    torngat.seam.v1.UidNewRequest uid_new = 6;
+    torngat.seam.v1.ProjectEndRequest project_end = 7;
+    torngat.seam.v1.QuotaUseRequest quota_use = 8;
+    torngat.seam.v1.ProviderSealSecretRequest provider_seal_secret = 9;
   }
 }
 message CustomersReply {

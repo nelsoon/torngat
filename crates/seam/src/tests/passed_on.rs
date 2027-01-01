@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::Semaphore;
 use torngat_proto::peer::v1::customers_reply::Answer;
 use torngat_proto::peer::v1::customers_request::Call;
 use torngat_proto::seam::v1;
@@ -17,7 +18,8 @@ use super::api_callers::forms;
 use super::customers_write::{Kind, issued, kinds};
 use super::quotas::at_most;
 use super::{key, n, open, scheduling};
-use crate::passed_on::{Answers, Desk};
+use crate::bounds::PROJECT_ENDS;
+use crate::passed_on::{Answers, Desk, MEMBERS, QUOTA_USES};
 use crate::server::{TENANT_CALLS, passed_on, write_answer};
 use crate::wire::Wire;
 use crate::{Caller, OpError, ProviderAt, QuotaAsk, Seam};
@@ -353,4 +355,209 @@ async fn the_desk_is_open_only_while_it_is_held() {
     drop(open);
     assert!(desk.answers().is_none());
     store.shutdown().await.unwrap();
+}
+
+/// The uids of at most [`MEMBERS`] controllers are kept. For one more, those of the controllers that
+/// do not vote any more are forgotten, and a voter's are kept, also one of a lower id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_uids_of_former_controllers_are_forgotten_first() {
+    assert_eq!(MEMBERS, 16);
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let ready = store.put(key("compute/ready"), b"1".to_vec(), PUT);
+    ready.await.unwrap();
+    let answers = Answers::new(&Seam::serving(store.clone(), None)).unwrap();
+    let [instance, ..] = kinds();
+    let make = async |member, name: &str, uid| {
+        let record = instance.new_record(name, uid);
+        let call = put(&instance.key(name), &record, Precondition::Absent);
+        answers.answer(member, call).await.unwrap()
+    };
+    let none = Answer::Written(write_answer(Err(StoreError::UidNotIssued)));
+    // The one voter, and as many former ones as there is room for.
+    let mut given = Vec::new();
+    for member in 1..=MEMBERS as u64 {
+        given.push(uid_of(&answers, member).await);
+    }
+    assert_ne!(make(2, "a", given[1]).await, none, "one was forgotten");
+    uid_of(&answers, MEMBERS as u64 + 1).await;
+    assert_ne!(make(1, "b", given[0]).await, none, "a voter's");
+    for member in [3, MEMBERS as u64] {
+        let uid = given[member as usize - 1];
+        assert_eq!(make(member, "c", uid).await, none, "{member}");
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// One end of a project runs at a time for all the other controllers together, and
+/// [`QUOTA_USES`] of their quota reads, fewer than the customers' places of the ledger; one more is
+/// answered as on the socket when its places are taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_other_controllers_share_their_places() {
+    assert_eq!((PROJECT_ENDS, QUOTA_USES), (1, 4));
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let answers = Answers::new(&Seam::serving(store.clone(), None)).unwrap();
+    let web = torngat_api::Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    };
+    let end = async |member| {
+        let call = Call::ProjectEnd((web.clone(), Uuid::now_v7(), 1).to_wire());
+        answers.answer(member, call).await.unwrap()
+    };
+    let busy = crate::operations::PROJECT_END_BUSY;
+    let busy = Answer::Done(Err::<(), _>(OpError::Conflict(busy.into())).to_wire());
+    let place = answers.project_ends.try_acquire().unwrap();
+    for member in [2, 3] {
+        assert_eq!(end(member).await, busy, "{member}");
+    }
+    drop(place);
+    assert_ne!(end(2).await, busy);
+
+    // A count, which the customers' caller is refused once a place is had.
+    let asked = async |member| {
+        let acme = torngat_api::Scope::Organization { org: n("acme") };
+        let call = Call::QuotaUse((acme, QuotaAsk::Recount).to_wire());
+        answers.answer(member, call).await.unwrap()
+    };
+    let unavailable = Err::<crate::Quota, OpError>(StoreError::Unavailable.into());
+    let unavailable = Answer::Quota(unavailable.to_wire());
+    let places = answers.quota_uses.try_acquire_many(QUOTA_USES as u32);
+    let places = places.unwrap();
+    for member in [2, 3] {
+        assert_eq!(asked(member).await, unavailable, "{member}");
+    }
+    drop(places);
+    assert_ne!(asked(2).await, unavailable);
+    store.shutdown().await.unwrap();
+}
+
+/// A transaction of more entries than the store takes is refused with the store's own answer, and is
+/// not kept whole while it is decoded: an empty entry is 2 bytes of a message and many more in memory.
+/// What is kept of 1 MiB of them is some kilobytes, so what a message decodes into is bounded by its
+/// own size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_entries_of_a_transaction_are_bounded_while_it_is_decoded() {
+    use prost::Message;
+    use torngat_proto::peer::v1::CustomersRequest;
+    use torngat_proto::seam::MAX_ENTRIES;
+    assert_eq!(MAX_ENTRIES, torngat_store::MAX_CONDITIONS);
+    assert_eq!(MAX_ENTRIES, torngat_store::MAX_OPERATIONS);
+    let received = |call| {
+        let sent = CustomersRequest {
+            call: Some(call),
+            ..Default::default()
+        };
+        let received = CustomersRequest::decode(&*sent.encode_to_vec()).unwrap();
+        received.call.unwrap()
+    };
+    let at = |i| key(&format!("iam/orgs/acme/roles/r{i}"));
+    let of = |conditions, operations| {
+        let conditions = (0..conditions).map(|i| Condition::Absent { key: at(i) });
+        let operations = (0..operations).map(|i| Operation::Put {
+            key: at(i),
+            value: b"{}".to_vec(),
+        });
+        Transaction::new(conditions.collect(), operations.collect())
+    };
+    let full = transact(of(MAX_ENTRIES, MAX_ENTRIES));
+    assert_eq!(
+        received(full.clone()),
+        full,
+        "what the store takes is whole"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).for_customers();
+    let answers = Answers::new(&seam).unwrap();
+    for over in [of(1, 100), of(100, 1)] {
+        let own = seam.transact(over.clone()).await;
+        assert!(own.is_err());
+        let answer = answers.answer(2, received(transact(over))).await.unwrap();
+        assert_eq!(answer, Answer::Written(write_answer(own)));
+    }
+
+    let half = (1 << 20) / 4;
+    let empty = v1::Transaction {
+        version: 1,
+        conditions: vec![v1::Condition::default(); half],
+        operations: vec![v1::Operation::default(); half],
+    };
+    let sent = Call::Transact(v1::TransactRequest {
+        transaction: Some(empty),
+    });
+    let Call::Transact(kept) = received(sent) else {
+        panic!("another call");
+    };
+    let kept = kept.transaction.unwrap();
+    let entries = (kept.conditions.len(), kept.operations.len());
+    assert_eq!(entries, (MAX_ENTRIES + 1, MAX_ENTRIES + 1));
+    let bytes = kept.conditions.capacity() * size_of::<v1::Condition>()
+        + kept.operations.capacity() * size_of::<v1::Operation>();
+    println!("{bytes} bytes");
+    assert!(bytes <= 4 << 10, "{bytes} bytes");
+
+    // A proof's conditions likewise.
+    let proof = v1::Proof {
+        conditions: vec![v1::Condition::default(); half],
+    };
+    let kept = v1::Proof::decode(&*proof.encode_to_vec()).unwrap();
+    assert_eq!(kept.conditions.len(), MAX_ENTRIES + 1);
+    store.shutdown().await.unwrap();
+}
+
+/// The close of the desk waits for the operations that other controllers' calls began, and none that
+/// comes after is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_desk_waits_for_the_calls_that_run() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (began, go) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+    let seam = Seam::serving(store.clone(), None)
+        .with_provider_secret_operations(Arc::new(Waits(began.clone(), go.clone())));
+    let desk = Desk::default();
+    let open = desk.open(Answers::new(&seam).unwrap());
+    let answers = desk.answers().unwrap();
+    let [.., seal] = one_of_each();
+    let (a, call) = (answers.clone(), seal.clone());
+    let runs = tokio::spawn(async move { a.answer(2, call).await });
+    began.acquire().await.unwrap().forget();
+
+    let closed = tokio::spawn(open.close());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(desk.answers().is_none());
+    assert!(!closed.is_finished(), "closed with a call running");
+    let late = answers.answer(2, seal.clone()).await.unwrap_err();
+    assert_eq!(late.code(), tonic::Code::FailedPrecondition);
+    go.add_permits(1);
+    runs.await.unwrap().unwrap();
+    closed.await.unwrap();
+    let late = answers.answer(2, seal).await.unwrap_err();
+    assert_eq!(late.code(), tonic::Code::FailedPrecondition);
+    store.shutdown().await.unwrap();
+}
+
+/// Says that it began, and ends with a permit of the second.
+struct Waits(Arc<Semaphore>, Arc<Semaphore>);
+
+impl crate::ProviderSecretOperations for Waits {
+    fn seal_provider_secret(
+        &self,
+        _: ProviderAt,
+        _: Arc<torngat_keys::Text>,
+        _: String,
+        _: crate::Proof,
+    ) -> crate::OpFuture<'_, ()> {
+        Box::pin(async {
+            self.0.add_permits(1);
+            self.1.acquire().await.unwrap().forget();
+            Ok(())
+        })
+    }
+
+    fn open_provider_secret(&self, _: ProviderAt) -> crate::OpFuture<'_, torngat_keys::Text> {
+        Box::pin(async { Err(OpError::Unimplemented("not asked".into())) })
+    }
 }

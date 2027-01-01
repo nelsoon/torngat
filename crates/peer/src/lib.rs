@@ -72,7 +72,10 @@
 //!   head (a vote and a bounded membership) only once it holds the listener's one receiving slot.
 //!   With 3 appends, the other 5 add at most 5 × 2 × (1 MiB + 64 KiB), under 11 MiB.
 //! - Its customers' calls ([`MAX_CUSTOMERS_PER_MEMBER`], 64): a message of at most
-//!   [`MAX_CUSTOMERS_MESSAGE_BYTES`] and its copy each: 64 × 2 × 1.07 MiB, about 136 MiB.
+//!   [`MAX_CUSTOMERS_MESSAGE_BYTES`] and its copy each: 64 × 2 × 1.07 MiB, about 136 MiB. The copy
+//!   is no larger than the message but for some kilobytes: the lists of a transaction or a proof are
+//!   bounded while they are decoded ([`torngat_proto::seam::MAX_ENTRIES`]), and every other field is
+//!   text or bytes of the message's own size.
 //! - Its connections ([`MAX_CONNECTIONS_PER_MEMBER`], 8): HTTP/2 (hyper's defaults, which tonic
 //!   keeps) holds per connection at most its 1 MiB receive window, the headers of its 72 streams
 //!   ([`Limits::streams`]; [`MAX_HEADER_LIST_BYTES`] each: 1.1 MiB) and its answers waiting to be
@@ -231,11 +234,8 @@ pub const MAX_ELECTION_MESSAGE_BYTES: usize = 64 << 10;
 /// CSR of a P-256 key (a peer renewal, an API certificate) a few hundred.
 pub const MAX_CLUSTER_MESSAGE_BYTES: usize = 4 << 10;
 /// The largest message the `Customers` service decodes: the seam's largest of the calls passed on (a
-/// write of the store's 1 MiB with its keys and framing), and room for the envelope and for who
-/// asked ([`MAX_BY_BYTES`]).
+/// write of the store's 1 MiB with its keys and framing), and room for the envelope.
 pub const MAX_CUSTOMERS_MESSAGE_BYTES: usize = (1 << 20) + (65 << 10);
-/// The longest name of who asked for a customers' call.
-pub const MAX_BY_BYTES: usize = 256;
 /// The largest answer a dialer decodes: Raft's answers and a read index are small (a vote, a log
 /// id, a conflict hint).
 pub const MAX_REPLY_BYTES: usize = 64 << 10;
@@ -336,8 +336,9 @@ pub const REMOVED_GRACE: Duration = Duration::from_secs(60);
 /// TLS handshakes in progress at once on the peer listener from the address of a current member,
 /// which no other address can take: an honest member has at most a kept connection, its
 /// replacement, a probe and one meeting call in a handshake at once. One that passes on customers'
-/// calls has a second kept connection: should it be the fifth, it is closed, and the call, which was
-/// not made, is sent once more. In all, at most this for each
+/// calls has a second kept connection, with its replacement. The fifth at once is closed, whichever it
+/// is, one for Raft's calls too, and is made again at the next call; a customers' call that it was for
+/// was not made, and is sent once more. In all, at most this for each
 /// current member's address and [`MAX_HANDSHAKES_SHARED`], each on a blocking thread (#205 item 8a,
 /// P205-Q7 a; 205-C, owner's decision Q476 b).
 pub const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
@@ -373,7 +374,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// nothing takes a call given up out of the queue, so its message stays in memory: these and the
 /// one waiting for the connection, 3 in all, whatever the handshake takes. Another call waits for
 /// a place, holding its own message, until its own limit. Once the connection is up the queue is
-/// emptied as it fills, those given up unsent, so a place is never waited for as long as an answer.
+/// emptied as it fills, those given up unsent, so a place is never waited for as long as an answer,
+/// but behind [`MAX_IN_FLIGHT_PER_MEMBER`] calls in progress on it: a further one waits for one of
+/// those to end.
 pub const MAX_CALLS_QUEUED: usize = 2;
 /// HTTP/2 keepalive of a connection between members, the same as the seam's
 /// (`torngat_proto::http2`): a dead member is noticed well within an election timeout.

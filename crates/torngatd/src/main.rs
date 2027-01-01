@@ -2868,15 +2868,20 @@ impl Services {
     }
 
     /// Closes the desks of the customers' calls passed on and of the keys a leader needs, then the
-    /// seam's servers (with `CALL_WITHIN` for their calls, [`seam_sockets::SeamTasks::stop`]). The serving program's
-    /// listeners closed before: its unit stops first.
+    /// seam's servers, with `CALL_WITHIN` for the calls of both ([`seam_sockets::SeamTasks::stop`],
+    /// [`torngat_seam::passed_on::Open::close`]). The serving program's listeners closed before: its
+    /// unit stops first.
     async fn stop(self) {
-        drop(self.passed_on);
+        // Closed here; the calls running end beside the seam's own.
+        let passed_on = self.passed_on.map(|open| tokio::spawn(open.close()));
         self.follower.abort();
         if !self.follower.is_finished() {
             let _ = self.follower.await;
         }
         self.seam.stop().await;
+        if let Some(ended) = passed_on {
+            let _ = ended.await;
+        }
     }
 }
 
@@ -7162,6 +7167,86 @@ mod tests {
         opened.wired.store.shutdown().await.unwrap();
         let (after, e) = attempt().await;
         assert_eq!(after, Some(AfterStart::Fatal), "{e}");
+    }
+
+    /// The services of a controller answer the customers' calls that others pass on, from their start
+    /// to their stop; and the peer listener of `run_controller` takes such calls, for that very desk (a
+    /// scan of the source, so a signal).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_services_open_and_close_the_desk_of_the_calls_passed_on() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        controller_data(d, &[1]).await;
+        let ca = Ca::generate().unwrap();
+        private_dir(&d.join("pki")).unwrap();
+        ca.save(&d.join("pki")).unwrap();
+        let cfg = node_config(d).unwrap();
+        let section = cfg.member.clone().unwrap();
+        // Its agent, not reached here.
+        let agent = Arc::new(
+            program::Agent::unreachable(&d.join("agent.sock"), ca.cert_pem(), section.id).unwrap(),
+        );
+        let reports = program::Reports::default();
+        let peer_key = member_key::MemberKey::load_or_make(d, section.id).unwrap();
+        let (opened, ..) = open_member(d, &section, &cfg.name).await.unwrap();
+        let store = &opened.wired.store;
+        leader_known(store).await.unwrap();
+        // What a start reads of a store that `init` made.
+        let fingerprint = format!("torngatk1-sha256:{}", "ab".repeat(32));
+        let keys = admin_keys_from(&fingerprint, ADMIN_KEY_NAME).unwrap();
+        store
+            .put(
+                torngat_apiserver::admin_keys::admin_keys_key().unwrap(),
+                keys.encode().unwrap(),
+                torngat_store::Precondition::Absent,
+            )
+            .await
+            .unwrap();
+        torngat_controller::tpm_roots::write(store, &[])
+            .await
+            .unwrap();
+        let level = torngat_controller::level::own().unwrap();
+        torngat_members::level::write_first(store, level)
+            .await
+            .unwrap();
+        let first = torngat_members::NewMember {
+            node: cfg.name.clone(),
+            kind: torngat_api::node::MemberKind::Controller,
+            address: None,
+            spki_sha256: peer_key.spki_sha256(),
+        };
+        torngat_members::init_first(store, first, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        let seam = seam_sockets::SeamAt::Test(d.join("seam"));
+        let program = torngat_seam::server::Program::new(torngat_seam::Mode::Services);
+        let passed_on = torngat_seam::passed_on::Desk::default();
+        let desk = Default::default();
+        let services = start_services(
+            d,
+            &cfg.name,
+            (&agent, &reports),
+            &opened,
+            &desk,
+            (&seam, program, &passed_on),
+        );
+        let services = services.await.unwrap();
+        assert!(passed_on.answers().is_some());
+        services.stop().await;
+        assert!(passed_on.answers().is_none());
+        opened.wired.store.shutdown().await.unwrap();
+
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"))
+                .unwrap();
+        let run = item(code_of(&text), "\nasync fn run_controller(");
+        for passes in [
+            "seam_sockets::answers_passed_on(passed_on.clone())",
+            ".with_customers(customers.clone())",
+            "(&seam, program, &passed_on)",
+        ] {
+            assert!(run.contains(passes), "{passes}");
+        }
     }
 
     /// Member 2's records: its own record in `own` (`Err`: one that cannot be read), and the id
