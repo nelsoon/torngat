@@ -89,6 +89,9 @@ pub(crate) enum ImageCmd {
     /// Import an image from an https URL
     #[command(alias = "create")]
     Import(ImageImport),
+    /// Create an image from a local file: its SHA-256 is taken before it is sent and checked by the
+    /// API after. Run again, it takes up an upload that ended early
+    Upload(crate::upload::ImageUpload),
 }
 
 #[derive(Args, Debug)]

@@ -1037,8 +1037,25 @@ torngat --project acme/web image delete mine
   on a node is removed at once.
 - `list` shows the phase (`pending`, `importing`, `ready`, `failed`, `deleting`), the format and the size of the disk.
   `show` prints the whole image, including `status.message`.
-- An image without a URL is uploaded in parts through the API (see the [user guide](../user/README.md#images)); the
-  client does not do that yet.
+- `upload NAME FILE --type TYPE` makes an image from a local file (qcow2 or raw), with `--description` if you like:
+  `torngat --project acme/web image upload mine ./debian.qcow2 --type fast`, or `torngat image --platform upload
+  debian-13 ./debian.qcow2 --type fast`.
+  - It reads the file once to take its SHA-256, which the image is created with. With `--checksum` (the publisher's
+    SHA-256, 64 hex digits) it compares first, and sends nothing when they differ.
+  - It refuses a folder, a device, an empty file and a file larger than an upload can be (625 GiB; with `--platform`,
+    also the operator's image size limit if you may read it) before it creates anything. A project's limit is
+    checked by the API when the upload is finished.
+  - It sends the file in parts of 16 MiB (larger ones for a file over 156 GiB), one at a time, and shows progress
+    when standard error is a terminal. A part that fails because the API is busy or was not reached is sent again.
+  - After the upload it says `the API's check matched` and shows the SHA-256, on standard error. Then it prints the
+    operation, as `import` does, or waits with `--wait` and `--timeout`, with the same exit codes.
+  - If the file changes while it is sent, the command says so, deletes the image and exits with 1.
+  - A run that was cut, or failed, is taken up by running the same command again: parts the API already has are not
+    sent again. The message of a failure says what is left and gives the command that removes the image. An upload in
+    which nothing changed for a day is removed by the service.
+  - If the API's check does not match, delete the image with the command shown and upload the file again.
+
+See the [user guide](../user/README.md#images) for the upload's API.
 
 See [storage](storage.md#images).
 

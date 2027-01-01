@@ -34,6 +34,7 @@ mod support;
 mod suspension;
 mod tag;
 mod tenancy;
+mod upload;
 mod user;
 
 use std::path::PathBuf;
@@ -573,6 +574,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<Exi
             match cmd {
                 ImageCmd::Read(cmd) => read(&c, kind, cli, cmd).await.map(|()| ExitCode::SUCCESS),
                 ImageCmd::Delete(a) => compute::delete(&c, cli, (kind, "image"), a).await,
+                ImageCmd::Upload(a) => upload::run(&c, cli, kind, a).await,
                 ImageCmd::Import(a) => {
                     let image = (&a.name, image_body(a)?);
                     compute::create(&c, cli, kind, image, &a.wait).await

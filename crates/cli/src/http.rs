@@ -742,7 +742,8 @@ impl Client {
     /// Says once, before it is sent, in which organization a request changes something, and with what. The
     /// path's, as that is where it is done.
     fn say_organization(&self, method: &Method, path: &str) {
-        if can_repeat(method, path) {
+        // A part of an upload is a change, though it can be sent again.
+        if can_repeat(method, path) && !is_upload_part(method, path) {
             return;
         }
         if let (Some(org), Some(with)) = (customer_in(path), &self.acts_with)
@@ -781,6 +782,30 @@ impl Client {
         body: Option<Vec<u8>>,
         within: Duration,
     ) -> Result<Answer, ApiError> {
+        self.fetch_bytes(method, path, body.map(Bytes::from), within)
+            .await
+    }
+
+    /// [`Client::fetch`] of a body that is not copied, for one that is large or sent again; the
+    /// answer is read and dropped.
+    pub async fn send_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Bytes>,
+        within: Duration,
+    ) -> Result<(), ApiError> {
+        let answer = self.fetch_bytes(method, path, body, within).await?;
+        answer.bytes().await.map(drop)
+    }
+
+    async fn fetch_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Bytes>,
+        within: Duration,
+    ) -> Result<Answer, ApiError> {
         if Side::of(path) == Side::Customers {
             let customer = self.customer().map_err(settled)?;
             if let Some(linked) = customer.linked(path).map_err(settled)? {
@@ -796,7 +821,7 @@ impl Client {
         &self,
         method: &str,
         path: &str,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         within: Duration,
     ) -> Result<Answer, ApiError> {
         let method = METHODS
@@ -806,7 +831,6 @@ impl Client {
             .ok_or_else(|| {
                 local("not an HTTP method: GET, HEAD, POST, PATCH, PUT or DELETE".into())
             })?;
-        let body = body.map(Bytes::from);
         let body = body.as_ref();
         let Some(session) = &self.session else {
             self.say_organization(&method, path);
@@ -1102,7 +1126,12 @@ impl Client {
             .uri(path)
             .header(HOST, &api.authority);
         if body.is_some() {
-            req = req.header(CONTENT_TYPE, "application/json");
+            let content = if is_upload_part(method, path) {
+                "application/octet-stream"
+            } else {
+                "application/json"
+            };
+            req = req.header(CONTENT_TYPE, content);
         }
         if let Some(token) = token {
             req = req.header(AUTHORIZATION, bearer(token).map_err(not_sent)?);
@@ -1164,11 +1193,37 @@ fn is_read(method: &Method) -> bool {
     *method == Method::GET || *method == Method::HEAD
 }
 
+/// Whether the request sends a part of an image's upload.
+fn is_upload_part(method: &Method, path: &str) -> bool {
+    let path: Vec<_> = path.split('/').collect();
+    *method == Method::PUT
+        && matches!(
+            path[..],
+            ["", "v1", "platform", "images", _, "upload", "parts", _]
+                | [
+                    "",
+                    "v1",
+                    "orgs",
+                    _,
+                    "projects",
+                    _,
+                    "images",
+                    _,
+                    "upload",
+                    "parts",
+                    _
+                ]
+        )
+}
+
 /// Whether the request does no harm when it is made twice: any `503` to it is passed over to the
 /// next address. A read; a sign-in, or a session, handed in for a session (one whose answer was lost is
-/// nobody's, and ends by itself); the end of a session; and a formula tried or a permission asked
-/// about, which change nothing.
+/// nobody's, and ends by itself); the end of a session; a formula tried or a permission asked
+/// about, which change nothing; and a part of an upload, which takes the place of one of its number.
 fn can_repeat(method: &Method, path: &str) -> bool {
+    if is_upload_part(method, path) {
+        return true;
+    }
     let path: Vec<_> = path.split('/').collect();
     match path[..] {
         [
