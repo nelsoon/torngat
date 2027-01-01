@@ -508,7 +508,7 @@ async fn with_server_records(
 ) -> Result<Node, ApiError> {
     let records = NodeRecords::read(st, &[&node.metadata.name]).await?;
     let mut holders = super::removals::holders_among(st, &records, [&node.metadata.name]).await?;
-    with_server_status(st, &mut node, members, &records, &mut holders)?;
+    with_server_status(st, &mut node, members, &records, &mut holders).await?;
     Ok(node)
 }
 
@@ -517,7 +517,7 @@ async fn with_server_records(
 /// of its member roles that are not over (from `members` and the node's own report), and the last
 /// check of its boot, whatever the stored status says. `records` were read for this node, after
 /// its record, and `holders` after them.
-fn with_server_status(
+async fn with_server_status(
     st: &AppState,
     node: &mut Node,
     members: &torngat_members::Members,
@@ -537,11 +537,12 @@ fn with_server_status(
     let compute = super::removals::compute_entry(node, now, records, holders)?;
     node.status.role_removals.extend(compute);
     // What this controller's scheduler says of itself while it leads (#157 PR B2): on its own
-    // node only, from memory, never stored; before the roles, whose health shows a pause.
-    node.status.scheduler = st
-        .scheduler
-        .get()
-        .filter(|_| st.seam.node() == Some(&node.metadata.name));
+    // node only, from the controller program's memory, never stored; before the roles, whose health
+    // shows a pause. Display only: without an answer the node is shown without it.
+    node.status.scheduler = None;
+    if st.seam.node() == Some(&node.metadata.name) {
+        node.status.scheduler = st.seam.scheduler_state().await.unwrap_or_default();
+    }
     // Each role with its placement and its health (#167 PR 6), from all of the above.
     node.status.roles = torngat_api::node::roles_view(node);
     node.status.boot = records
@@ -841,7 +842,7 @@ pub async fn list_nodes(
     let records = NodeRecords::read(&st, &names).await?;
     let mut holders = super::removals::holders_among(&st, &records, names).await?;
     for node in found.items_mut() {
-        with_server_status(&st, node, &members, &records, &mut holders)?;
+        with_server_status(&st, node, &members, &records, &mut holders).await?;
     }
     Ok(Json(found.page()))
 }

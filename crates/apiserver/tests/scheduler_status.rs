@@ -15,7 +15,8 @@ use tempfile::TempDir;
 use torngat_api::Name;
 use torngat_api::node::{SchedulerRunState, SchedulerStatus};
 use torngat_apiserver::{AppState, testing};
-use torngat_seam::SchedulerStatusHandle;
+use torngat_seam::SchedulerSays;
+use torngat_seam::testing::SaidScheduler;
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
 
@@ -23,7 +24,7 @@ struct Env {
     app: Router,
     store: Store,
     /// What the scheduler of the controller serving `app` says.
-    told: SchedulerStatusHandle,
+    told: SaidScheduler,
     _dir: TempDir,
 }
 
@@ -31,10 +32,11 @@ struct Env {
 async fn env(own: Option<&str>) -> Env {
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
-    let told = SchedulerStatusHandle::default();
+    let says = SchedulerSays::default();
+    let told = SaidScheduler::on(&says);
+    let seam = torngat_seam::Seam::serving(store.clone(), own.map(name));
     let state = AppState {
-        seam: torngat_seam::Seam::serving(store.clone(), own.map(name)),
-        scheduler: told.clone(),
+        seam: seam.with_scheduler_says(says),
         ..testing::state(&store, dir.path())
     };
     Env {
@@ -195,6 +197,34 @@ async fn no_other_node_and_no_other_controller_shows_it() {
     e.told.set(Some(paused("store_unanswered")));
     let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/m1", None).await;
     assert!(v["status"].get("scheduler").is_none(), "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// #571 AS-3: display only. A controller program that does not answer for its scheduler (here one
+/// that knows of none) takes nothing else away: its node is shown without the field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_is_shown_without_an_answer_about_the_scheduler() {
+    let dir = TempDir::new().unwrap();
+    let store = testing::open_store(dir.path()).await;
+    let seam = torngat_seam::Seam::serving(store.clone(), Some(name("m1")));
+    assert!(seam.scheduler_state().await.is_err());
+    let e = Env {
+        app: testing::both_sides(AppState {
+            seam,
+            ..testing::state(&store, dir.path())
+        }),
+        store,
+        told: SaidScheduler::on(&SchedulerSays::default()),
+        _dir: dir,
+    };
+    node(&e, "m1", json!(["controller"])).await;
+    let (s, v) = call(&e.app, "GET", "/v1/platform/nodes/m1", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["metadata"]["name"], "m1");
+    assert!(v["status"].get("scheduler").is_none(), "{v}");
+    let (s, list) = call(&e.app, "GET", "/v1/platform/nodes", None).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
     e.store.shutdown().await.unwrap();
 }
 

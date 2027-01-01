@@ -30,6 +30,20 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The scheduler's state comes from the controller program
+
+`status.scheduler` of the leading controller's node keeps its values and their meaning
+([A paused scheduler](nodes.md#a-paused-scheduler)). Three things differ:
+
+- The warning that a leading controller has no scheduling program is in the log of `torngat-controller`, no longer in that of
+  `torngat-controller-serve`. If you have an alert on that line, change its unit.
+- While the nodes' heartbeats do not reach the scheduler, the scheduler says so itself. If its store does not answer either, the node
+  shows `store_unanswered`, with the `controller` role in `error`, where it showed `waiting_for_nodes` before.
+- `since` of `waiting_for_nodes` is when the scheduler stopped getting the heartbeats, up to a few seconds after they stopped, or when
+  it started to lead, if it was still waiting then.
+
+All the programs of a controller must be of the same release, as before.
+
 ## Names changed to standard terms (breaking)
 
 Commands, routes, permissions, fields and error reasons take the names below. There are no aliases: update `torngat` and the API

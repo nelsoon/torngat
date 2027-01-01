@@ -2054,6 +2054,41 @@ async fn the_hold_warns_once_when_the_source_cannot_tell_over_the_stream() {
     the_hold_warns_once_when_the_source_cannot_tell_over(crate::Over::Stream).await;
 }
 
+/// #571 AS-3 (fails first: since the lead began, however long the scheduler had placed since): a
+/// scheduler whose liveness source stops telling after its hold ended says so itself, since the pass
+/// that found it so, and keeps that beginning; it is not one that does not run.
+async fn a_blind_scheduler_says_since_when_it_waits_over(over: crate::Over) {
+    let (_dir, st) = store().await;
+    let mut ctl = controller_of(st).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, false).await;
+    let s = Duration::from_secs;
+    let t0 = Instant::now();
+    let source = crate::TestSource::new(over, &ctl.live, Some(t0)).await;
+    ctl.sched.live = source.heard();
+    assert_eq!(loop_pass(&ctl, t0).await.unwrap(), 0);
+    source.touch_at(node_uid("n1"), t0 + s(1)).await;
+    assert_eq!(loop_pass(&ctl, t0 + s(2)).await.unwrap(), 0);
+    assert_eq!(ctl.scheduler_state(), Some(SchedulerState::Placing));
+    source.set(None).await;
+    for later in [40, 41, 100] {
+        assert_eq!(loop_pass(&ctl, t0 + s(later)).await.unwrap(), 0);
+        assert_eq!(ctl.scheduler_state(), waiting(t0 + s(40)), "{later} s");
+    }
+    let told = ctl.scheduler_status().get().unwrap();
+    assert_eq!(told.reason.as_deref(), Some("waiting_for_nodes"));
+    ctl.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blind_scheduler_says_since_when_it_waits() {
+    a_blind_scheduler_says_since_when_it_waits_over(crate::Over::Table).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blind_scheduler_says_since_when_it_waits_over_the_stream() {
+    a_blind_scheduler_says_since_when_it_waits_over(crate::Over::Stream).await;
+}
+
 /// #157 PR B2: once the hold of a lead is over it stays over: a node that takes instances and is
 /// not heard (added after the hold ended) holds nothing in the same lead, and neither does a pass
 /// whose confirmation failed between.

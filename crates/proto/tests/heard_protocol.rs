@@ -59,8 +59,8 @@ fn heard_proto_change_has_a_protocol_number() {
     );
 }
 
-/// The one service and its one call, both ways: `Listen`, `Says` up and `Hears` down. Nothing
-/// else is served on the socket.
+/// The one service and its one call: `Listen`, which asks nothing (protocol 2: the scheduler's state
+/// went up it before), and `Hears` in answer. Nothing else is served on the socket.
 #[test]
 fn the_liveness_stream_is_one_call() {
     let text = proto();
@@ -73,7 +73,7 @@ fn the_liveness_stream_is_one_call() {
         .lines()
         .filter_map(|l| l.trim().strip_prefix("rpc "))
         .collect();
-    assert_eq!(calls, ["Listen(stream Says) returns (stream Hears);"]);
+    assert_eq!(calls, ["Listen(ListenRequest) returns (stream Hears);"]);
 }
 
 /// A message of the call without a bound would be refused whole: both have one, and the table
@@ -81,7 +81,7 @@ fn the_liveness_stream_is_one_call() {
 #[test]
 fn every_liveness_message_has_a_bound() {
     let bounded: BTreeSet<&str> = heard::BOUNDED.iter().copied().collect();
-    assert_eq!(bounded, BTreeSet::from(["Says", "Hears"]));
+    assert_eq!(bounded, BTreeSet::from(["ListenRequest", "Hears"]));
 }
 
 /// The encoding of every message, byte by byte: the field numbers, the `oneof`s and their
@@ -125,38 +125,15 @@ fn liveness_messages_encode_as_known_answers() {
         })),
     };
     assert_eq!(quiet.encode_to_vec(), [0x12, 2, 0x08, 1]);
-    use v1::says::Message as Up;
-    use v1::state::State;
-    let state = |s| v1::Says {
-        message: Some(Up::State(v1::State { state: Some(s) })),
-    };
-    assert_eq!(
-        state(State::None(v1::Unit {})).encode_to_vec(),
-        [0x0a, 2, 0x0a, 0]
-    );
-    assert_eq!(
-        state(State::Placing(v1::Unit {})).encode_to_vec(),
-        [0x0a, 2, 0x12, 0]
-    );
-    let paused = state(State::Paused(v1::Paused {
-        reason: "w".into(),
-        since_unix_ms: 300,
-    }));
-    assert_eq!(
-        paused.encode_to_vec(),
-        [
-            0x0a, 8, // state {
-            0x1a, 6, // paused {
-            0x0a, 1, b'w', // reason
-            0x10, 0xac, 0x02 // since_unix_ms: 300 } }
-        ]
-    );
+    // The vectors of `Says` went with that message at protocol 2: the scheduler's state has the same
+    // bytes on the seam (`seam_messages_encode_as_known_answers`).
+    assert_eq!(v1::ListenRequest {}.encode_to_vec(), [0u8; 0]);
 }
 
 /// No field of the stream is a secret (spec-144-s2-8 S8-N2): it names no key, token, secret,
-/// certificate or password; its only field of bytes is a node's id and its only text a pause's
-/// reason. A check of the file's text, as `no_seam_field_is_a_cluster_key`: a secret sent under
-/// one of these names would pass it, which the protocol number's review is for.
+/// certificate or password; its only field of bytes is a node's id and it has no text. A check of the
+/// file's text, as `no_seam_field_is_a_cluster_key`: a secret sent under one of these names
+/// would pass it, which the protocol number's review is for.
 #[test]
 fn no_liveness_field_is_a_secret() {
     let code: String = proto()
@@ -191,5 +168,5 @@ fn no_liveness_field_is_a_secret() {
             .collect()
     };
     assert_eq!(fields("bytes "), BTreeSet::from(["id".to_owned()]));
-    assert_eq!(fields("string "), BTreeSet::from(["reason".to_owned()]));
+    assert_eq!(fields("string "), BTreeSet::new());
 }

@@ -3056,6 +3056,9 @@ const NAMED_AND_NOT_GIVEN: &[(&str, &str, &[&str])] = &[
     // Not run: the two handles on the store itself, which only the controller program has.
     ("crates/seam/src/lib.rs", "scheduling", &["Scheduling"]),
     ("crates/seam/src/lib.rs", "serving", &["Serving"]),
+    // Not run: the seam's server, which only the controller program has. It follows the lead on the
+    // scheduling program's socket.
+    ("crates/seam/src/server/mod.rs", "serve", &["Scheduling"]),
     // What each caller has, by the caller: this program connects as `Caller::Tenant`.
     ("crates/seam/src/bounds.rs", "of", CALLERS),
     ("crates/seam/src/lib.rs", "reads", CALLERS),
@@ -3084,7 +3087,7 @@ fn names_a_link_or_an_endpoint(t: &[Tok]) -> BTreeSet<&str> {
         "HeardThrough",
         "bind_heard",
         "bind_consoles",
-        "show_scheduler",
+        "with_scheduler_says",
         "report_serving",
     ];
     let words = t.iter().filter_map(|x| match x {

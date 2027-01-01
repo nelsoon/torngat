@@ -1669,15 +1669,17 @@ gate must keep meaning "every placement call ended"); the hold does not hold the
 unknown answer to one leaves the view settled, and after the first store error or unknown answer
 the pass starts no other, so a silent store costs it one wave, not one per wave. The round no longer completes operations. The
 scheduler's state is shown by the API on the leader's own node as `status.scheduler` (`placing`,
-or `paused` with its reason and since when), from memory and never stored. Since S2-8c the
-scheduling program says it on the liveness stream and the serving program shows it
-(`serve::show_scheduler`); on a controller that leads, the serving program says itself what it
-knows and the scheduling program cannot: `waiting_for_nodes` while it gives that program no table
-(the stream's gaps, below), and `scheduler_not_running` once no liveness call is open and none stayed for
-5 s (`Timing::away_after`), counted from the latest of its own start, the lead's beginning and the
-end of the last call that stayed or was ended for a gap, so that neither a gap nor a new lead shows
-it, and a program that ends again and again does. A pass under way ends when the stream opens again
-under it (`scheduler::place`): the next one holds for the nodes not heard since. `store_unanswered` and
+or `paused` with its reason and since when), from memory and never stored. Since #571 AS-3 the
+scheduling program says it to the controller program on its own socket (`Client::report_scheduler`)
+and the operators' API asks for it there (`Seam::scheduler_state`); the serving program holds none.
+While the scheduling program gets no table (the liveness stream's gaps, below) its scheduler says
+`waiting_for_nodes` itself, since the pass that found it so (or the hold's start, while the hold of a
+new lead holds). What it cannot say, the controller program does: `scheduler_not_running` once no
+state call is open and none stayed for 5 s (`SchedulerSays`), counted from the latest of that
+program's start, the lead's beginning (`SchedulerSays::follow`, run by the scheduling socket's server)
+and the end of the last call that stayed, so that a new lead does not show it at once and a program
+that ends again and again does; warned once a minute, in that program's log. A pass under way ends
+when the stream opens again under it (`scheduler::place`): the next one holds for the nodes not heard since. `store_unanswered` and
 `scheduler_not_running` show the `controller` role in `error`.
 
 A new instance without disks costs four store writes: the API's create (the instance and its
@@ -2574,8 +2576,9 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   not: on `Scheduling.State` the scheduling program says its scheduler's state, the controller
   program keeps the last in memory (`SchedulerSays`, one given to the handles of its sockets with
   `Seam::with_scheduler_says`), and `Seam::scheduler_state` answers it to the operators' API and the
-  serving program, or that no scheduling program has run for 5 s, since when. No program says or
-  asks it yet: `status.scheduler` still comes from the liveness stream.
+  serving program, or that no scheduling program has run for 5 s, since when: `status.scheduler`.
+  The scheduling program opens its call again 50 ms after it ended, and ends itself once another
+  program's replaced it. A call whose program is gone ends at once, whatever states it left unread.
   None of these calls is bound by the 30 s of a call (the server answers the head at once and a task
   holds the call), and the server sends HTTP/2 keepalives, so a program that hangs ends its
   calls. A member without the CA answers `Server.Certificate`'s
@@ -2685,9 +2688,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   the watch's own stream only after its replica applied the index and every change of the
   watch up to it was sent, and which the client's one reader takes only after it queued the
   changes before it (the order etcd's progress notifications came to). The seam must also carry
-  the scheduler's state (#157 PR B2), told by the scheduling program and read by the serving
-  program for `status.scheduler`: the liveness stream does, on the serving program's socket (S2-8c,
-  below).
+  the scheduler's state (#157 PR B2), told by the scheduling program and read by the operators' API
+  for `status.scheduler`: since #571 AS-3 it does (`Scheduling.State`, `Scheduler.State`, above).
   Since S2-5d the client is the second form of `Seam`, one type with the first: the serving code
   compiles against it unchanged and runs over either. The second form holds no store, checks no
   list of keys and takes no operation of its own (`with_operations` and the two others leave it
@@ -2873,7 +2875,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   heard, every 500 ms, on a socket of its own (Q311 a). The contract is built (S2-8a), and the
   serving program serves it (S2-8b) to the scheduling program (S2-8c), whose passes read nothing
   else: `heard.proto` (package `torngat.heard.v1`, its own protocol
-  number 1, `heard.proto.hashes`, known answers), one call both ways, `Heard.Listen`. The
+  number 2, `heard.proto.hashes`, known answers), one call that streams down, `Heard.Listen`. The
   serving program binds `heard.sock` with the seam's own socket code (`Socket::bind_named`, the
   accept loop `Socket::admit`: the directory's owner, group and mode checked, the scheduling
   user alone admitted by the kernel's credentials before a byte is read) and serves its table
@@ -2883,12 +2885,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   Linux), so an instant means the same to both programs. The protocol number and the release
   are matched before the body (`FAILED_PRECONDITION`, and the client's program ends); a newer
   call replaces the older (`ABORTED`, its client ends); a message the transport does not take in
-  5 s ends the call (the client's windows are 64 KiB). Up the same call the scheduling program
-  sends its scheduler's state after each `opened` and at each change, at most ten a second; the
-  serving program checks it as input (a lowercase token of at most 64 characters, a time not
-  before 1970 nor more than 5 s ahead of its clock; else dropped and warned once a minute), ends
-  the call past 20 a second, and shows what passed in its `SchedulerStatusHandle` while the call
-  lives and until a newer call attaches (Q524 a).
+  5 s ends the call (the client's windows are 64 KiB). Up the call goes one empty message: the
+  scheduler's state went with it until protocol 2 (#571 AS-3), which goes to the controller program.
   The client (`torngat_seam::heard::Listener`, the `Streamed` source of `Heard` in the
   controller crate) cannot tell (`since` `None`, no node heard) without a call or before its
   `opened`; at `opened` it takes the table whole and its opening is that moment on its own
@@ -2904,9 +2902,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   socket in it once the control endpoint listens (`seam_sockets::bind_heard`; in the test form in
   `heard` of the `--seam-dir`, made by itself) and removes it at its stop. It is one of the
   program's tasks: a start that cannot bind it fails, and the program ends once it is not served.
-  The server's status value is its own: `show_scheduler` decides what the API shows from it and
-  from what the server knows of its calls (`Calls`: whether one is open, when one was last, since
-  when the table is withheld). The whole table is read, for a call's opening, at most once each
+  The whole table is read, for a call's opening, at most once each
   100 ms, however many calls there are (`Timing::open_every`,
   `the_whole_table_is_read_at_a_bounded_rate`). The stream
   says nothing of a time that may lack heartbeats (`Table::since`): a call is ended

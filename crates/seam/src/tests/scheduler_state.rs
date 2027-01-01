@@ -2,7 +2,7 @@
 //! the scheduling program says it, a side of the API asks for it.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use torngat_api::node::{SchedulerRunState, SchedulerStatus};
@@ -207,4 +207,110 @@ async fn a_controller_that_does_not_lead_shows_no_scheduler() {
     let seam = Seam::serving(store.clone(), None).with_scheduler_says(says.clone());
     assert_eq!(seam.scheduler_state().await.unwrap(), None);
     store.shutdown().await.unwrap();
+}
+
+/// How long a scheduling program is away before it is said not to run.
+const AWAY: Duration = Duration::from_secs(5);
+
+fn away(s: &Option<SchedulerStatus>) -> bool {
+    s.as_ref()
+        .is_some_and(|s| s.reason.as_deref() == Some("scheduler_not_running"))
+}
+
+/// #571 AS-3 (fails first while the lead was not counted: said at once, since before the lead): a
+/// controller that takes the lead without a scheduling program does not say that none runs before
+/// 5 s of its lead, however long none was there before it; then it does, since no earlier than the
+/// lead. Over the sockets: the scheduling one's server follows the lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_leader_says_no_scheduler_runs_only_after_five_seconds_of_lead() {
+    let dir = TempDir::new().unwrap();
+    let net = torngat_store::testnet::TestNet::default();
+    let config = torngat_store::default_config();
+    let store = Store::open(dir.path(), 1, config, net.factory(1))
+        .await
+        .unwrap();
+    net.register(1, store.raft().clone());
+    let says = SchedulerSays::default();
+    let scheduling = Seam::scheduling(store.clone()).with_scheduler_says(says.clone());
+    let scheduling = over(&store, scheduling).await;
+    let operators = Seam::serving(store.clone(), None)
+        .of_caller(Caller::Platform)
+        .with_scheduler_says(says);
+    let operators = over(&store, operators).await;
+    tokio::time::sleep(AWAY + Duration::from_secs(1)).await;
+    assert_eq!(operators.seam.scheduler_state().await.unwrap(), None);
+
+    let (led, led_at) = (Instant::now(), time::OffsetDateTime::now_utc());
+    let voters = std::collections::BTreeMap::from([(1, torngat_store::Node::default())]);
+    store.initialize(voters).await.unwrap();
+    until(&operators.seam, |s| {
+        assert!(s.is_none() || led.elapsed() >= AWAY, "{s:?}");
+        away(s)
+    })
+    .await;
+    let shown = operators.seam.scheduler_state().await.unwrap().unwrap();
+    assert!(
+        shown.since.unwrap() >= led_at - Duration::from_millis(1),
+        "{shown:?}"
+    );
+    drop((scheduling, operators));
+    store.shutdown().await.unwrap();
+}
+
+/// S8 (#144 S2-8c, Q525 a), here since #571 AS-3: what is shown is the scheduling program's word
+/// while its call lives, nothing just after, and `scheduler_not_running` once it was away for 5 s,
+/// with one beginning, also between the calls of a program that ends again and again; it is its word
+/// again once it is back; and on a controller that does not lead, nothing, until 5 s of a new lead.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_is_shown_only_while_its_stream_lives() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "not in time: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let says = SchedulerSays::default();
+    let leads = Arc::new(AtomicBool::new(true));
+    let (follows, of) = (says.clone(), leads.clone());
+    let follows = tokio::spawn(async move { follows.follow(|| of.load(SeqCst)).await });
+    let call = || {
+        let call = says.came();
+        call.said(crate::wire::Wire::to_wire(placing()));
+        call
+    };
+
+    let c = call();
+    let end = Instant::now() + AWAY + Duration::from_millis(500);
+    while Instant::now() < end {
+        assert_eq!(says.shown(), placing(), "its call lives");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let end = Instant::now();
+    drop(c);
+    assert_eq!(says.shown(), None);
+    until("away", || away(&says.shown())).await;
+    assert!(end.elapsed() >= AWAY, "{:?}", end.elapsed());
+    let first = says.shown();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(says.shown(), first, "one pause, one beginning");
+    // It ends again and again, soon after it called: still away between its calls.
+    for _ in 0..5 {
+        let c = call();
+        assert_eq!(says.shown(), placing());
+        drop(c);
+        assert_eq!(says.shown(), first, "away between its calls");
+    }
+
+    leads.store(false, SeqCst);
+    until("it does not lead", || says.shown().is_none()).await;
+    tokio::time::sleep(AWAY).await;
+    assert_eq!(says.shown(), None);
+    // A new lead: the time is counted from it.
+    let led = Instant::now();
+    leads.store(true, SeqCst);
+    until("away under the new lead", || away(&says.shown())).await;
+    assert!(led.elapsed() >= AWAY, "{:?}", led.elapsed());
+    follows.abort();
 }

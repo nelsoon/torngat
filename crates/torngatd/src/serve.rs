@@ -27,9 +27,7 @@
 //!   program in mode services, on a socket this program binds itself ([`bind_heard`]) once the
 //!   control endpoint listens, from the table through [`HeardThrough`], so that no node is called
 //!   offline for heartbeats this program could not take. It is one of this program's tasks: a
-//!   start that cannot bind it fails, and once it ends the program ends. What the scheduling
-//!   program says of its scheduler, or that there is none, is shown by the API
-//!   ([`show_scheduler`]).
+//!   start that cannot bind it fails, and once it ends the program ends.
 //! - **The consoles, for the customers' program** (#571, [`channel::consoles::Server`]): served on a
 //!   socket this program binds beside the liveness stream's ([`bind_consoles`]), again while it
 //!   cannot or once its server ended ([`keep_consoles`]). Which node an instance is on is read here.
@@ -48,7 +46,6 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
-use torngat_api::node::{SchedulerRunState, SchedulerStatus};
 use torngat_apiserver::load::Loads;
 use torngat_apiserver::places::Places;
 use torngat_apiserver::routes::Side;
@@ -61,7 +58,7 @@ use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop, local_ch
 use torngat_members::leader::{Current, Leader, Leading};
 use torngat_pki::ServerRole;
 use torngat_seam::client::{Client, Ended};
-use torngat_seam::{Caller, Mode, SchedulerStatusHandle, Seam, channel, heard};
+use torngat_seam::{Caller, Mode, Seam, channel, heard};
 use torngat_store::{NodeId, StoreError};
 use uuid::Uuid;
 
@@ -86,13 +83,6 @@ const REOPEN: Duration = Duration::from_secs(1);
 const FIRST_READ: Duration = Duration::from_secs(5);
 /// The wait before the member records are read again after a read that failed.
 const READ_AGAIN: Duration = Duration::from_secs(1);
-/// How long a controller that leads has had no scheduling program before the API says so
-/// (`scheduler_not_running`): the time the liveness stream's server counts its calls by.
-const NOT_RUNNING_AFTER: Duration = heard::TIMING.away_after;
-/// How often what the API shows of the scheduler is looked at again, beside each change.
-const SHOW_EVERY: Duration = Duration::from_millis(500);
-/// How often the log says again that the leader has no scheduling program.
-const NOT_RUNNING_SAID_EVERY: Duration = Duration::from_secs(60);
 
 /// The keys and chains of its server certificates ([`certs::files`]), in its directory.
 pub(crate) const TLS_DIR: &str = "tls";
@@ -271,14 +261,11 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         certs::ServerCert::load_or_issue(&tls, ServerRole::Platform, &asker, now).await?;
     let platform_slot = platform_cert.slot()?;
 
-    // What the API shows of the scheduler, written by `show_scheduler` alone.
-    let shown = SchedulerStatusHandle::default();
     let places = Places::operators();
     let operators = AppState {
         consoles: consoles(serving.links.clone()),
         leader: serving.leader.clone(),
         current: serving.current.clone(),
-        scheduler: shown.clone(),
         on_nodes: serving.on_nodes.clone(),
         uploads: Some(uploads.clone()),
         seam: seam.clone(),
@@ -340,11 +327,7 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         client: client.clone(),
         current: serving.current.clone(),
     };
-    // What the scheduling program says goes to a handle of its own: a call that begins or ends
-    // clears it.
-    let said = SchedulerStatusHandle::default();
-    let stream = heard::Server::new(Arc::new(table), said.clone());
-    let (leader, calls) = (serving.leader.clone(), stream.calls());
+    let stream = heard::Server::new(Arc::new(table));
     let stream = stream.serve(heard_socket, stopped.clone().requested());
     listeners.spawn(async move { format!("liveness stream stopped: {:?}", stream.await) });
     let reached = local_channel::Consoles::new(serving.seam.clone(), serving.links.clone());
@@ -359,10 +342,6 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         let dir = seam_dir.as_deref();
         keep_consoles(dir, consoles_socket, LISTEN_RETRY, stop, serve).await;
         "consoles' socket stopped".into()
-    });
-    tasks.spawn(async move {
-        let leads = || leader.leading() == Leading::Me;
-        show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER).await
     });
 
     tasks.spawn(log_places(places));
@@ -510,8 +489,6 @@ fn without_services(data: &Path, at: Addresses, client: Client) -> Res<Running> 
         places: Places::operators(),
         loads: Loads::default(),
         formulas: Formulas::default(),
-        // No scheduler runs on a standby: `status.scheduler` is never shown here.
-        scheduler: SchedulerStatusHandle::default(),
         on_nodes: torngat_seam::InstancesByNode::default(),
     };
     let members = Members::default();
@@ -562,111 +539,6 @@ async fn follow(client: Client, current: Current, members: Members) -> String {
         () = members.follow(client) => {}
     }
     "following the leader stopped".into()
-}
-
-/// What the API shows of the scheduler ([`scheduler_shows`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shows {
-    /// Nothing: this controller does not lead, or its scheduling program said nothing yet.
-    Nothing,
-    /// What the scheduling program says.
-    Said,
-    /// Paused, for this reason, since then.
-    Paused(&'static str, Instant),
-}
-
-/// What is shown of the scheduler at `now` on a controller that has led since `led` (`None`: it
-/// does not take itself for the leader) and whose program began at `started`, from what the
-/// liveness stream's server knows of its `calls` (#144 S2-8c, owner's decision Q525 a):
-/// - no call open, and none that stayed for `after`, counted from the latest of the program's
-///   start, the new lead and the end of the last call that stayed or was refused the table
-///   ([`heard::Calls::last`]): `scheduler_not_running`, since then, also between the calls of a
-///   program that ends again and again;
-/// - the scheduling program calls and is not given the table, since heartbeats may be missed: it
-///   places nothing until it is, which is `waiting_for_nodes`, not a scheduling program away;
-/// - else what it says on its call.
-fn scheduler_shows(
-    now: Instant,
-    started: Instant,
-    led: Option<Instant>,
-    calls: &heard::Calls,
-    after: Duration,
-) -> Shows {
-    use torngat_api::node::{SCHEDULER_NOT_RUNNING, SCHEDULER_WAITING_FOR_NODES};
-    let Some(led) = led else {
-        return Shows::Nothing;
-    };
-    let there = calls.last.unwrap_or(started).max(started).max(led);
-    if !calls.open && now.saturating_duration_since(there) >= after {
-        return Shows::Paused(SCHEDULER_NOT_RUNNING, there);
-    }
-    match calls.withheld {
-        Some(since) => Shows::Paused(SCHEDULER_WAITING_FOR_NODES, since.max(led)),
-        None if calls.open => Shows::Said,
-        None => Shows::Nothing,
-    }
-}
-
-/// Writes in `shown`, which the API reads, what [`scheduler_shows`] gives, at each change of
-/// `calls` and of what the scheduling program `said`, and every [`SHOW_EVERY`]; warns once a
-/// minute while the leader has no scheduling program. Display only: nothing decides from it. It
-/// ends once the stream's server is gone.
-async fn show_scheduler(
-    leads: impl Fn() -> bool,
-    mut calls: tokio::sync::watch::Receiver<heard::Calls>,
-    said: SchedulerStatusHandle,
-    shown: SchedulerStatusHandle,
-    after: Duration,
-) -> String {
-    let started = Instant::now();
-    let mut led = None;
-    // The pause shown, with its beginning on the wall clock, told once.
-    let mut paused: Option<(Shows, time::OffsetDateTime)> = None;
-    let mut warned: Option<Instant> = None;
-    let mut told = said.changes();
-    let mut every = tokio::time::interval(SHOW_EVERY);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        let now = Instant::now();
-        led = leads().then(|| led.unwrap_or(now));
-        let shows = scheduler_shows(now, started, led, &calls.borrow_and_update(), after);
-        let status = match shows {
-            Shows::Nothing => None,
-            Shows::Said => said.get(),
-            Shows::Paused(reason, since) => {
-                let (_, at) = *paused.insert(paused.filter(|(p, _)| *p == shows).unwrap_or((
-                    shows,
-                    time::OffsetDateTime::now_utc() - now.saturating_duration_since(since),
-                )));
-                if reason == torngat_api::node::SCHEDULER_NOT_RUNNING
-                    && warned.is_none_or(|w| w.elapsed() >= NOT_RUNNING_SAID_EVERY)
-                {
-                    tracing::warn!(
-                        for_s = now.saturating_duration_since(since).as_secs(),
-                        "this controller leads and has no scheduling program: nothing is placed \
-                         and no delete finishes until it is back (said once a minute)"
-                    );
-                    warned = Some(now);
-                }
-                Some(SchedulerStatus {
-                    state: SchedulerRunState::Paused,
-                    reason: Some(reason.into()),
-                    since: Some(at),
-                })
-            }
-        };
-        shown.set(status);
-        tokio::select! {
-            r = calls.changed() => {
-                if r.is_err() {
-                    return "the liveness stream's server is gone".into();
-                }
-            }
-            // Its sender is `said`, held here.
-            _ = told.changed() => {}
-            _ = every.tick() => {}
-        }
-    }
 }
 
 /// The liveness table as the scheduling program is told it: nothing is heard while this program
@@ -1096,15 +968,13 @@ mod tests {
             client: client.clone(),
             current: serving.current.clone(),
         };
-        let shown = torngat_seam::SchedulerStatusHandle::default();
         let table = Arc::new(table);
         // The table itself tells a gap: under load the listener is also blind for its own reasons
         // (its last message too old), which begin and end no gap of the serving socket.
         let tells = || torngat_seam::heard::Table::since(&*table).is_some();
-        let mut server =
-            HeardOverSocket::new(table.clone(), shown.clone(), torngat_seam::heard::TIMING);
+        let mut server = HeardOverSocket::new(table.clone(), torngat_seam::heard::TIMING);
         server.start();
-        let l = torngat_seam::heard::Listener::start(server.config(), shown);
+        let l = torngat_seam::heard::Listener::start(server.config());
         until("opened", || l.since().is_some()).await;
         let node = Uuid::new_v4();
         let at = Instant::now();
@@ -1242,214 +1112,6 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
-    /// #144 S2-8c (spec-144-s2-8 section 17): what the API shows of the scheduler, case by case.
-    /// The 5 s of a scheduling program that is away are counted from the latest of the serving
-    /// program's start, the new lead and the last call; a program that calls and is not given the
-    /// table is not away.
-    #[test]
-    fn a_scheduling_program_is_away_only_when_it_does_not_call() {
-        use torngat_api::node::{SCHEDULER_NOT_RUNNING, SCHEDULER_WAITING_FOR_NODES};
-        let zero = Instant::now();
-        let at = |s: u64| zero + Duration::from_secs(s);
-        let calls = |open, last: Option<u64>, withheld: Option<u64>| {
-            let mut c = heard::Calls::default();
-            (c.open, c.last, c.withheld) = (open, last.map(at), withheld.map(at));
-            c
-        };
-        let shows = |now, led: Option<u64>, c: &heard::Calls| {
-            scheduler_shows(at(now), at(10), led.map(at), c, NOT_RUNNING_AFTER)
-        };
-        let away = |since| Shows::Paused(SCHEDULER_NOT_RUNNING, at(since));
-        let waits = |since| Shows::Paused(SCHEDULER_WAITING_FOR_NODES, at(since));
-        // It does not lead: nothing, whatever the calls.
-        for c in [calls(false, None, None), calls(true, Some(20), Some(20))] {
-            assert_eq!(shows(1000, None, &c), Shows::Nothing);
-        }
-        // Never called: from the serving program's start, or the lead's if later.
-        let never = calls(false, None, None);
-        assert_eq!(shows(14, Some(10), &never), Shows::Nothing);
-        assert_eq!(shows(15, Some(10), &never), away(10));
-        assert_eq!(shows(104, Some(100), &never), Shows::Nothing);
-        assert_eq!(shows(105, Some(100), &never), away(100));
-        // Its last call ended.
-        let ended = calls(false, Some(200), None);
-        assert_eq!(shows(204, Some(100), &ended), Shows::Nothing);
-        assert_eq!(shows(205, Some(100), &ended), away(200));
-        // A new lead after a call that ended long ago.
-        assert_eq!(shows(304, Some(300), &ended), Shows::Nothing);
-        // One that calls: its word, for as long as its call is open.
-        assert_eq!(
-            shows(900, Some(100), &calls(true, Some(200), None)),
-            Shows::Said
-        );
-        // Not given the table: it calls every 2 s or sooner.
-        for open in [false, true] {
-            assert_eq!(
-                shows(302, Some(100), &calls(open, Some(300), Some(250))),
-                waits(250)
-            );
-            assert_eq!(
-                shows(302, Some(299), &calls(open, Some(300), Some(250))),
-                waits(299)
-            );
-        }
-        // Then away too.
-        assert_eq!(
-            shows(305, Some(100), &calls(false, Some(300), Some(250))),
-            away(300)
-        );
-        // A program that ends again and again (fails first: each call began the 5 s again): it
-        // stayed until 400, then calls that live 1 s every 3 s. Between them it is away since 400,
-        // one beginning, from 405 on; while a call is open, its word.
-        let mut c = heard::Calls::default();
-        let call = c.came(at(300), NOT_RUNNING_AFTER);
-        assert!(c.ended(call, at(400), false, NOT_RUNNING_AFTER));
-        for n in 0..90 {
-            let came = 402 + 3 * n;
-            let between = if came < 405 {
-                Shows::Nothing
-            } else {
-                away(400)
-            };
-            assert_eq!(
-                shows(came, Some(100), &c),
-                between,
-                "before the call at {came}"
-            );
-            let call = c.came(at(came), NOT_RUNNING_AFTER);
-            assert_eq!(shows(came, Some(100), &c), Shows::Said);
-            assert!(c.ended(call, at(came + 1), false, NOT_RUNNING_AFTER));
-        }
-        // Calls as short that end for a gap are of a program that is there.
-        for n in 0..10 {
-            let call = c.came(at(700 + 2 * n), NOT_RUNNING_AFTER);
-            assert!(c.ended(call, at(700 + 2 * n), true, NOT_RUNNING_AFTER));
-            assert_eq!(shows(702 + 2 * n, Some(100), &c), waits(700));
-        }
-        // One replaced by a newer call: the older one had stayed, so the newer one's early end
-        // counts from the change.
-        let mut c = heard::Calls::default();
-        let older = c.came(at(800), NOT_RUNNING_AFTER);
-        let newer = c.came(at(900), NOT_RUNNING_AFTER);
-        assert!(!c.ended(older, at(900), false, NOT_RUNNING_AFTER));
-        assert!(c.ended(newer, at(901), false, NOT_RUNNING_AFTER));
-        assert_eq!(shows(904, Some(100), &c), Shows::Nothing);
-        assert_eq!(shows(905, Some(100), &c), away(900));
-    }
-
-    /// S8 (#144 S2-8c, Q525 a; fails first: the state shown was the loops' own, in this program):
-    /// over the real stream, what the API shows is the scheduling program's word while its stream
-    /// lives, nothing just after, and `scheduler_not_running` once it was away for the time
-    /// given, with one beginning; it is its word again once it is back; while the table is
-    /// withheld, `waiting_for_nodes`; and on a controller that does not lead, nothing.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_state_is_shown_only_while_its_stream_lives() {
-        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-        use torngat_seam::heard::{Listener, Table};
-        use torngat_seam::testing::{HEARD_TIMING, HeardOverSocket};
-        /// A table that listens, or may miss heartbeats, as the test says.
-        #[derive(Debug)]
-        struct Listens(AtomicBool, Instant);
-        impl Table for Listens {
-            fn heard_after(&self, _: u64) -> (Vec<(Uuid, Instant)>, u64) {
-                (Vec::new(), 0)
-            }
-            fn since(&self) -> Option<Instant> {
-                self.0.load(SeqCst).then_some(self.1)
-            }
-        }
-        let table = Arc::new(Listens(true.into(), Instant::now()));
-        let after = Duration::from_secs(2);
-        let timing = heard::Timing {
-            away_after: after,
-            ..HEARD_TIMING
-        };
-        let (said, shown) = (
-            SchedulerStatusHandle::default(),
-            SchedulerStatusHandle::default(),
-        );
-        let mut server = HeardOverSocket::new(table.clone(), said.clone(), timing);
-        server.start();
-        let leads = Arc::new(AtomicBool::new(true));
-        let (of, calls, writes) = (leads.clone(), server.calls(), shown.clone());
-        let shows = tokio::spawn(async move {
-            show_scheduler(|| of.load(SeqCst), calls, said, writes, after).await
-        });
-        let reason = || shown.get().and_then(|s| s.reason);
-        let away = || reason().as_deref() == Some("scheduler_not_running");
-        let placing = SchedulerStatus {
-            state: SchedulerRunState::Placing,
-            reason: None,
-            since: None,
-        };
-        let says = SchedulerStatusHandle::default();
-        says.set(Some(placing.clone()));
-        let client = || {
-            let clock = Arc::new(Instant::now);
-            Listener::start_with_clock(server.config(), says.clone(), HEARD_TIMING, clock)
-        };
-
-        let l = client();
-        until("its word", || shown.get().as_ref() == Some(&placing)).await;
-        let end = Instant::now() + after + Duration::from_millis(500);
-        while Instant::now() < end {
-            assert!(!away(), "its stream lives");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        until("still its word", || shown.get().as_ref() == Some(&placing)).await;
-        let end = Instant::now();
-        drop(l);
-        until("not its word", || shown.get().as_ref() != Some(&placing)).await;
-        assert!(shown.get().is_none() || end.elapsed() >= after);
-        until("away", away).await;
-        assert!(end.elapsed() >= after, "{:?}", end.elapsed());
-        let first = shown.get();
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert_eq!(shown.get(), first, "one pause, one beginning");
-        // It ends again and again, soon after it called: still away between its calls.
-        for _ in 0..5 {
-            let l = client();
-            until("its word", || shown.get().as_ref() == Some(&placing)).await;
-            drop(l);
-            until("not its word", || shown.get().as_ref() != Some(&placing)).await;
-            until("away between its calls", || shown.get() == first).await;
-        }
-
-        let l = client();
-        until("its word again", || shown.get().as_ref() == Some(&placing)).await;
-        table.0.store(false, SeqCst);
-        until("withheld", || {
-            reason().as_deref() == Some("waiting_for_nodes")
-        })
-        .await;
-        let end = Instant::now() + after * 4;
-        while Instant::now() < end {
-            assert!(!away(), "it calls");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        table.0.store(true, SeqCst);
-        until("given again", || shown.get().as_ref() == Some(&placing)).await;
-
-        leads.store(false, SeqCst);
-        until("it does not lead", || shown.get().is_none()).await;
-        drop(l);
-        tokio::time::sleep(after + Duration::from_millis(800)).await;
-        assert_eq!(shown.get(), None);
-        // A new lead: the time is counted from it.
-        leads.store(true, SeqCst);
-        let led = Instant::now();
-        until("away under the new lead", away).await;
-        assert!(led.elapsed() >= after, "{:?}", led.elapsed());
-        // The stream's server gone: the task ends, and the program with it.
-        server.stop().await;
-        let why = tokio::time::timeout(Duration::from_secs(10), shows).await;
-        assert!(
-            why.unwrap()
-                .unwrap()
-                .contains("the liveness stream's server")
-        );
-    }
-
     /// Section 17 of spec-144-s2-8 (#144 S2-8c), over the real stream and the real confirmations: a
     /// member that does not lead keeps its stream open, past the grace of the confirmations it
     /// has none of; at a new lead the stream opens once more, after the lead, and then stays.
@@ -1482,10 +1144,9 @@ mod tests {
         // The table tells whether its stream has a gap: under load the listener is also blind for
         // its own reasons (its last message too old).
         let tells = || heard::Table::since(&*table);
-        let told = SchedulerStatusHandle::default();
-        let mut server = HeardOverSocket::new(table.clone(), told.clone(), heard::TIMING);
+        let mut server = HeardOverSocket::new(table.clone(), heard::TIMING);
         server.start();
-        let l = heard::Listener::start(server.config(), told);
+        let l = heard::Listener::start(server.config());
         until("opened", || l.since().is_some()).await;
         let stays = async |what: &str| {
             let since = tells();

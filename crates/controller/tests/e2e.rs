@@ -131,7 +131,6 @@ async fn env() -> Env {
         places: torngat_apiserver::places::Places::default(),
         loads: torngat_apiserver::load::Loads::default(),
         formulas: torngat_apiserver::Formulas::default(),
-        scheduler: torngat_seam::SchedulerStatusHandle::default(),
         on_nodes,
     });
     Env {

@@ -381,8 +381,17 @@ async fn found_here(e: &Env, why: ConsoleError) -> Router {
 async fn the_customers_state_makes_no_backup_and_shows_no_scheduler() {
     const BACKUP: &str = "/v1/platform/backup";
     let e = Env::new().await;
-    let state = e.by_channel();
-    assert!(state.scheduler.get().is_none());
+    let mut state = e.by_channel();
+    // On a handle that knows the state, so that only the caller's refusal keeps it.
+    state.seam = state.seam.with_scheduler_says(Default::default());
+    let asked = state.seam.scheduler_state().await;
+    let refused = matches!(
+        asked,
+        Err(torngat_seam::OpError::Store(
+            torngat_store::StoreError::Refused(_)
+        ))
+    );
+    assert!(refused, "{asked:?}");
     let both = torngat_apiserver::router(state.clone());
     assert_eq!(get(&both, BACKUP).await.0, StatusCode::SERVICE_UNAVAILABLE);
     let customers = testing::router_of(Side::Tenant, state);

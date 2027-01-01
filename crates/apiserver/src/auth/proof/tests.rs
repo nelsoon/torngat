@@ -293,6 +293,8 @@ const KNOWN: &[&str] = &[
     "platform/quotas.rs get_quota: quota_use",
     "platform/quotas.rs change: quota_use",
     "quotas.rs quota: quota_use",
+    // Writes nothing: what the scheduler says of itself, from the controller program's memory.
+    "platform/nodes.rs with_server_status: scheduler_state",
     // Named operations of the controller program that write only while the proof they are given
     // holds (`Authorized::operate`; the proof is made nowhere else, below).
     "platform/renewal_tokens.rs create_renewal_token: renewal_token",

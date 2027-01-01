@@ -1,4 +1,5 @@
-//! The liveness stream's tests (#144 S2-8a, spec-144-s2-8 section 5: S1 to S5, S7, S9, H23, E27).
+//! The liveness stream's tests (#144 S2-8a, spec-144-s2-8 section 5: S1 to S5, S9, E27). Those of the
+//! scheduler's state, which it carried until its protocol 2, are in `tests/scheduler_state.rs`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -12,15 +13,12 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
-use torngat_api::node::{SchedulerRunState, SchedulerStatus};
 use torngat_proto::heard::{HEARD_PROTOCOL_HEADER, HEARD_RELEASE_HEADER, v1};
 use uuid::Uuid;
 
 use super::{
-    Config, Ended, Fault, Listener, MAX_TABLE, Server, Table, Timing, checked, instant, narrowest,
-    stamp,
+    Config, Ended, Fault, Listener, MAX_TABLE, Server, Table, Timing, instant, narrowest, stamp,
 };
-use crate::SchedulerStatusHandle;
 use crate::server::{RELEASE, Socket};
 use crate::testing::{HEARD_TIMING, HeardOverSocket};
 
@@ -98,36 +96,29 @@ async fn until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// A server of a new table of heartbeats, started, with what it shows.
-fn served(timing: Timing) -> (HeardOverSocket, Arc<Heartbeats>, SchedulerStatusHandle) {
+/// A server of a new table of heartbeats, started.
+fn served(timing: Timing) -> (HeardOverSocket, Arc<Heartbeats>) {
     let table = Arc::new(Heartbeats::default());
-    let shown = SchedulerStatusHandle::default();
-    let mut s = HeardOverSocket::new(table.clone(), shown.clone(), timing);
+    let mut s = HeardOverSocket::new(table.clone(), timing);
     s.start();
-    (s, table, shown)
+    (s, table)
 }
 
-/// A client of `config` with `timing`, its state that of a new handle.
+/// A client of `config` with `timing`.
 fn listen(config: Config, timing: Timing) -> Listener {
-    Listener::start_with_clock(
-        config,
-        SchedulerStatusHandle::default(),
-        timing,
-        Arc::new(Instant::now),
-    )
+    Listener::start_with_clock(config, timing, Arc::new(Instant::now))
 }
 
 /// A raw client's call on the socket at `config.path`, on a connection of its own: the protocol
-/// number and the release named as given, the flow-control window as given, the states sent from
-/// the receiver's other end. A socket takes two connections at once, and one the client closed
-/// holds its place until the server sees it closed: a test makes more than two calls on one
-/// connection it keeps ([`connection`], [`raw_on`]).
+/// number and the release named as given, the flow-control window as given. A socket takes two
+/// connections at once, and one the client closed holds its place until the server sees it closed: a
+/// test makes more than two calls on one connection it keeps ([`connection`], [`raw_on`]).
 async fn raw(
     config: &Config,
     protocol: &str,
     release: &str,
     window: u32,
-) -> (Result<Streaming<v1::Hears>, Status>, mpsc::Sender<v1::Says>) {
+) -> Result<Streaming<v1::Hears>, Status> {
     raw_on(connection(config, window).await, protocol, release).await
 }
 
@@ -152,34 +143,18 @@ async fn raw_on(
     channel: Channel,
     protocol: &str,
     release: &str,
-) -> (Result<Streaming<v1::Hears>, Status>, mpsc::Sender<v1::Says>) {
-    let (tx, rx) = mpsc::channel(64);
-    let mut request = Request::new(ReceiverStream::new(rx));
+) -> Result<Streaming<v1::Hears>, Status> {
+    let mut request = Request::new(v1::ListenRequest {});
     request
         .metadata_mut()
         .insert(HEARD_PROTOCOL_HEADER, protocol.parse().unwrap());
     request
         .metadata_mut()
         .insert(HEARD_RELEASE_HEADER, release.parse().unwrap());
-    let answer = v1::heard_client::HeardClient::new(channel)
+    v1::heard_client::HeardClient::new(channel)
         .listen(request)
         .await
-        .map(Response::into_inner);
-    (answer, tx)
-}
-
-/// A state as the stream carries it.
-fn said(state: v1::state::State) -> v1::Says {
-    v1::Says {
-        message: Some(v1::says::Message::State(v1::State { state: Some(state) })),
-    }
-}
-
-fn paused(reason: &str, since_unix_ms: i64) -> v1::Says {
-    said(v1::state::State::Paused(v1::Paused {
-        reason: reason.into(),
-        since_unix_ms,
-    }))
+        .map(Response::into_inner)
 }
 
 /// A stamp crosses as the same instant, and is the monotonic clock's.
@@ -240,7 +215,7 @@ fn the_anchor_is_the_narrowest_sample() {
 /// opening is after its call.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_stream_carries_the_table_and_each_heartbeat() {
-    let (server, table, _) = served(HEARD_TIMING);
+    let (server, table) = served(HEARD_TIMING);
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let t0 = Instant::now();
     table.touch(a, t0 - Duration::from_secs(5));
@@ -272,11 +247,7 @@ async fn a_liveness_socket_serves_its_own_user_only() {
     )
     .unwrap();
     let socket = Socket::bind_named(&dir, super::SOCKET_NAME, gid, uid + 1).unwrap();
-    let server = Server::new(
-        Arc::new(Heartbeats::default()),
-        SchedulerStatusHandle::default(),
-    )
-    .with_timing(HEARD_TIMING);
+    let server = Server::new(Arc::new(Heartbeats::default())).with_timing(HEARD_TIMING);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(server.serve(socket, async {
         let _ = stopped.await;
@@ -301,7 +272,7 @@ async fn a_liveness_socket_serves_its_own_user_only() {
     let _ = stop.send(());
     let _ = task.await;
 
-    let (mine, _, _) = served(HEARD_TIMING);
+    let (mine, _) = served(HEARD_TIMING);
     let wrong = listen(
         Config {
             server_uid: uid + 1,
@@ -321,7 +292,7 @@ async fn a_liveness_socket_serves_its_own_user_only() {
 /// on hearing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_stream_replaces_the_first() {
-    let (server, table, _) = served(HEARD_TIMING);
+    let (server, table) = served(HEARD_TIMING);
     let first = listen(server.config(), HEARD_TIMING);
     until("first opened", || first.since().is_some()).await;
     let second = listen(server.config(), HEARD_TIMING);
@@ -347,13 +318,9 @@ async fn a_reader_that_does_not_read_is_cut() {
         take_within: Duration::from_millis(300),
         ..HEARD_TIMING
     };
-    let mut server = HeardOverSocket::new(
-        Arc::new(Many(1000, Instant::now())),
-        SchedulerStatusHandle::default(),
-        timing,
-    );
+    let mut server = HeardOverSocket::new(Arc::new(Many(1000, Instant::now())), timing);
     server.start();
-    let (call, _up) = raw(&server.config(), "1", RELEASE, 64 << 10).await;
+    let call = raw(&server.config(), "2", RELEASE, 64 << 10).await;
     let mut down = call.unwrap();
     // It reads nothing for a while: about 30 KiB a batch, 50 batches a second.
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -391,7 +358,7 @@ impl v1::heard_server::Heard for Scripted {
 
     async fn listen(
         &self,
-        _: Request<Streaming<v1::Says>>,
+        _: Request<v1::ListenRequest>,
     ) -> Result<Response<Self::ListenStream>, Status> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(64);
@@ -590,10 +557,9 @@ async fn a_client_not_run_for_a_while_cannot_tell() {
 /// completed): a client whose task panics ends for good and cannot tell.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_panics_ends() {
-    let (server, _, _) = served(HEARD_TIMING);
+    let (server, _) = served(HEARD_TIMING);
     let l = Listener::start_with_clock(
         server.config(),
-        SchedulerStatusHandle::default(),
         HEARD_TIMING,
         Arc::new(|| panic!("a clock that fails")),
     );
@@ -648,7 +614,7 @@ async fn a_stale_stream_cannot_tell() {
 /// it cannot tell; after, its opening is later than before, and only the new table counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_opening_is_later_after_every_gap() {
-    let (mut server, table, _) = served(HEARD_TIMING);
+    let (mut server, table) = served(HEARD_TIMING);
     let node = Uuid::new_v4();
     let at = Instant::now();
     table.touch(node, at);
@@ -678,7 +644,7 @@ async fn the_opening_is_later_after_every_gap() {
 /// batches is seen too, by the table's later time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_that_missed_heartbeats_opens_the_stream_again() {
-    let (server, table, _) = served(HEARD_TIMING);
+    let (server, table) = served(HEARD_TIMING);
     let node = Uuid::new_v4();
     let at = Instant::now();
     table.touch(node, at);
@@ -726,13 +692,10 @@ async fn a_gap_during_the_opening_opens_nothing() {
             Some(*self.0.lock().unwrap())
         }
     }
-    let mut server = HeardOverSocket::new(
-        Arc::new(Breaks(Mutex::new(Instant::now()))),
-        SchedulerStatusHandle::default(),
-        HEARD_TIMING,
-    );
+    let mut server =
+        HeardOverSocket::new(Arc::new(Breaks(Mutex::new(Instant::now()))), HEARD_TIMING);
     server.start();
-    let (call, _up) = raw(&server.config(), "1", RELEASE, 64 << 10).await;
+    let call = raw(&server.config(), "2", RELEASE, 64 << 10).await;
     let mut down = call.unwrap();
     let status = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -751,143 +714,28 @@ async fn a_gap_during_the_opening_opens_nothing() {
     assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
 }
 
-/// S7 (fails first without the serving side's checks: each was shown): the scheduler's state is
-/// shown as it comes; a reason of 200 characters, one in upper case, a time a day ahead, are
-/// dropped and what is shown does not change; the end of the call shows nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_state_that_fails_its_checks_is_not_shown() {
-    let (server, _, shown) = served(HEARD_TIMING);
-    let (call, up) = raw(&server.config(), "1", RELEASE, 64 << 10).await;
-    let mut down = call.unwrap();
-    let reading = tokio::spawn(async move { while let Ok(Some(_)) = down.message().await {} });
-    let now_ms = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
-    up.send(paused("waiting_for_nodes", now_ms)).await.unwrap();
-    until("shown", || shown.get().is_some()).await;
-    let good = shown.get().unwrap();
-    assert_eq!(good.state, SchedulerRunState::Paused);
-    assert_eq!(good.reason.as_deref(), Some("waiting_for_nodes"));
-    for bad in [
-        paused(&"a".repeat(200), now_ms),
-        paused("Store_Unanswered", now_ms),
-        paused("store_unanswered", now_ms + 86_400_000),
-        paused("", now_ms),
-    ] {
-        up.send(bad).await.unwrap();
-    }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(shown.get(), Some(good), "unchanged");
-    // A good one after them, to know they were read.
-    up.send(paused("store_unanswered", now_ms)).await.unwrap();
-    until("the last shown", || {
-        shown.get().and_then(|s| s.reason) == Some("store_unanswered".into())
-    })
-    .await;
-    up.send(said(v1::state::State::Placing(v1::Unit {})))
-        .await
-        .unwrap();
-    until("placing", || {
-        shown.get().map(|s| s.state) == Some(SchedulerRunState::Placing)
-    })
-    .await;
-    drop(up);
-    until("nothing once the call ended", || shown.get().is_none()).await;
-    reading.abort();
-}
-
-/// S7's checks one by one, at a fixed clock.
-#[test]
-fn a_state_is_checked_as_input_from_another_program() {
-    use v1::state::State;
-    let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-    let ms = now.unix_timestamp() * 1000;
-    let state = |s| v1::State { state: Some(s) };
-    let pause = |reason: &str, since_unix_ms| {
-        state(State::Paused(v1::Paused {
-            reason: reason.into(),
-            since_unix_ms,
-        }))
-    };
-    assert_eq!(checked(state(State::None(v1::Unit {})), now), Ok(None));
-    assert_eq!(
-        checked(state(State::Placing(v1::Unit {})), now),
-        Ok(Some(SchedulerStatus {
-            state: SchedulerRunState::Placing,
-            reason: None,
-            since: None
-        }))
-    );
-    assert_eq!(
-        checked(pause("a_1", ms + 5000), now),
-        Ok(Some(SchedulerStatus {
-            state: SchedulerRunState::Paused,
-            reason: Some("a_1".into()),
-            since: Some(now + Duration::from_secs(5))
-        }))
-    );
-    assert_eq!(checked(pause(&"a".repeat(64), ms), now).map(|_| ()), Ok(()));
-    for (reason, since) in [
-        (&*"a".repeat(65), ms),
-        ("A", ms),
-        ("a-b", ms),
-        ("a b", ms),
-        ("", ms),
-        ("é", ms),
-    ] {
-        assert_eq!(
-            checked(pause(reason, since), now),
-            Err(super::Unchecked::Reason),
-            "{reason}"
-        );
-    }
-    assert_eq!(
-        checked(pause("a", ms + 5001), now),
-        Err(super::Unchecked::Since)
-    );
-    assert_eq!(
-        checked(pause("a", i64::MAX), now),
-        Err(super::Unchecked::Since)
-    );
-    // Round 1: before the Unix epoch (a negative year may not be written in RFC 3339).
-    for before in [-1, i64::MIN, -62_200_000_000_000] {
-        assert_eq!(
-            checked(pause("a", before), now),
-            Err(super::Unchecked::Since),
-            "{before}"
-        );
-    }
-    assert_eq!(checked(pause("a", 0), now).map(|_| ()), Ok(()));
-    assert_eq!(
-        checked(v1::State { state: None }, now),
-        Err(super::Unchecked::Unset)
-    );
-}
-
 /// S9 (fails first without the gate: the call was served): a call of another protocol number or
 /// another release, or naming none, is refused before its body (`FAILED_PRECONDITION`), and a
 /// client refused so ends for good.
 #[tokio::test(flavor = "multi_thread")]
 async fn another_liveness_protocol_is_a_fault() {
-    let (server, _, _) = served(HEARD_TIMING);
+    let (server, _) = served(HEARD_TIMING);
     // On one connection: a new one per call could find the socket's two places still held.
     let channel = connection(&server.config(), 64 << 10).await;
-    for (protocol, release) in [("2", RELEASE), ("1", "1999.1.0"), ("", RELEASE), ("1", "")] {
-        let (call, _up) = raw_on(channel.clone(), protocol, release).await;
+    for (protocol, release) in [("1", RELEASE), ("2", "1999.1.0"), ("", RELEASE), ("2", "")] {
+        let call = raw_on(channel.clone(), protocol, release).await;
         let status = call.expect_err("refused");
         assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
-        assert!(status.message().contains("protocol 1"), "{status:?}");
+        assert!(status.message().contains("protocol 2"), "{status:?}");
     }
     let table: Arc<dyn Table> = Arc::new(Heartbeats::default());
-    let mut other = HeardOverSocket::new(table, SchedulerStatusHandle::default(), HEARD_TIMING);
+    let mut other = HeardOverSocket::new(table, HEARD_TIMING);
     // A server of another release, as the client sees one: the client names its own.
     let (uid, gid) = me();
     let config = other.config();
     let dir = config.path.parent().unwrap().to_owned();
     let socket = Socket::bind_named(&dir, super::SOCKET_NAME, gid, uid).unwrap();
-    let server = Server::new(
-        Arc::new(Heartbeats::default()),
-        SchedulerStatusHandle::default(),
-    )
-    .with_release("1999.1.0");
+    let server = Server::new(Arc::new(Heartbeats::default())).with_release("1999.1.0");
     let task = tokio::spawn(server.serve(socket, std::future::pending()));
     let l = listen(config, HEARD_TIMING);
     let ended = tokio::time::timeout(Duration::from_secs(10), l.ended())
@@ -900,94 +748,6 @@ async fn another_liveness_protocol_is_a_fault() {
     assert_eq!(l.since(), None);
     task.abort();
     other.stop().await;
-}
-
-/// H23 (fails first without the bound: every state was taken): a taken-over scheduling program
-/// that floods states has its call ended at more than 20 a second (`RESOURCE_EXHAUSTED`), and
-/// nothing is shown after it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_flood_of_states_ends_the_stream() {
-    let (server, _, shown) = served(HEARD_TIMING);
-    let (call, up) = raw(&server.config(), "1", RELEASE, 64 << 10).await;
-    let mut down = call.unwrap();
-    for _ in 0..30 {
-        if up
-            .send(said(v1::state::State::Placing(v1::Unit {})))
-            .await
-            .is_err()
-        {
-            break;
-        }
-    }
-    let end = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match down.message().await {
-                Ok(Some(_)) => {}
-                Ok(None) => return None,
-                Err(s) => return Some(s),
-            }
-        }
-    })
-    .await
-    .expect("ended");
-    let status = end.expect("with a status");
-    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
-    until("nothing shown", || shown.get().is_none()).await;
-}
-
-/// #144 S2-8a round 1 (fails first while a new call kept the replaced call's state: it was shown
-/// for the new one): a new call shows nothing until it says a state.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_new_call_shows_nothing_of_the_call_it_replaced() {
-    let (server, _, shown) = served(HEARD_TIMING);
-    let (call, up) = raw(&server.config(), "1", RELEASE, 64 << 10).await;
-    let mut down = call.unwrap();
-    let reading = tokio::spawn(async move { while let Ok(Some(_)) = down.message().await {} });
-    up.send(said(v1::state::State::Placing(v1::Unit {})))
-        .await
-        .unwrap();
-    until("shown", || shown.get().is_some()).await;
-    // A second call, which says nothing.
-    let (second, _up2) = raw(&server.config(), "1", RELEASE, 64 << 10).await;
-    let mut second = second.unwrap();
-    second.message().await.unwrap().unwrap();
-    assert_eq!(shown.get(), None, "the replaced call's state is not shown");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(shown.get(), None, "nor later");
-    reading.abort();
-    drop(up);
-}
-
-/// The client sends its scheduler's state after `opened` and at each change, and the serving
-/// side shows it; a scheduler that does not lead shows nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_scheduler_s_state_crosses_the_stream() {
-    let (server, _, shown) = served(HEARD_TIMING);
-    let state = SchedulerStatusHandle::default();
-    let placing = SchedulerStatus {
-        state: SchedulerRunState::Placing,
-        reason: None,
-        since: None,
-    };
-    state.set(Some(placing.clone()));
-    let l = Listener::start_with_clock(
-        server.config(),
-        state.clone(),
-        HEARD_TIMING,
-        Arc::new(Instant::now),
-    );
-    until("placing shown", || shown.get() == Some(placing.clone())).await;
-    let since = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
-    let waiting = SchedulerStatus {
-        state: SchedulerRunState::Paused,
-        reason: Some("waiting_for_nodes".into()),
-        since: Some(since),
-    };
-    state.set(Some(waiting.clone()));
-    until("paused shown", || shown.get() == Some(waiting.clone())).await;
-    state.set(None);
-    until("none", || shown.get().is_none()).await;
-    drop(l);
 }
 
 /// S8-N5 (#144 S2-8c, fails first without the bound: each call read it at once): the whole table
@@ -1025,12 +785,12 @@ async fn the_whole_table_is_read_at_a_bounded_rate() {
     };
     let table = Arc::new(Reads(0.into(), Instant::now()));
     let reads = || table.0.load(std::sync::atomic::Ordering::SeqCst);
-    let mut server = HeardOverSocket::new(table.clone(), SchedulerStatusHandle::default(), timing);
+    let mut server = HeardOverSocket::new(table.clone(), timing);
     server.start();
     let channel = connection(&server.config(), 64 << 10).await;
     let begun = Instant::now();
     for _ in 0..5 {
-        let (call, _up) = raw_on(channel.clone(), "1", RELEASE).await;
+        let call = raw_on(channel.clone(), "2", RELEASE).await;
         opened(&mut call.unwrap()).await;
     }
     assert!(begun.elapsed() >= every * 4, "{:?}", begun.elapsed());
@@ -1039,10 +799,9 @@ async fn the_whole_table_is_read_at_a_bounded_rate() {
     let begun = Instant::now();
     let mut last = None;
     for _ in 0..100 {
-        let (call, up) = raw_on(channel.clone(), "1", RELEASE).await;
-        last = Some((call.unwrap(), up));
+        last = Some(raw_on(channel.clone(), "2", RELEASE).await.unwrap());
     }
-    let (mut last, _up) = last.unwrap();
+    let mut last = last.unwrap();
     opened(&mut last).await;
     let most = begun.elapsed().as_millis() / every.as_millis() + 1;
     assert!(u128::from(reads() - 5) <= most, "{} of {most}", reads() - 5);
@@ -1079,13 +838,13 @@ async fn each_opening_is_logged_with_its_count() {
             .enable_all()
             .build();
         runtime.unwrap().block_on(async {
-            let (server, _table, _) = served(HEARD_TIMING);
+            let (server, _table) = served(HEARD_TIMING);
             let l = listen(server.config(), HEARD_TIMING);
             until("opened", || l.since().is_some()).await;
         });
     };
     std::thread::spawn(elsewhere).join().unwrap();
-    let (server, table, _) = served(HEARD_TIMING);
+    let (server, table) = served(HEARD_TIMING);
     let l = listen(server.config(), HEARD_TIMING);
     for n in 1..=3 {
         until("opened", || l.since().is_some()).await;
@@ -1100,50 +859,4 @@ async fn each_opening_is_logged_with_its_count() {
         until("a gap", || l.since().is_none()).await;
         table.listens(Some(Instant::now()));
     }
-}
-
-/// #144 S2-8c (spec-144-s2-8 section 17): what the server knows of its calls tells a scheduling
-/// program that is away (no call open, the last one's end) from one that calls and is not given the
-/// table (`withheld`, from the first call ended for it, through the calls that follow, until one
-/// opens), and from one that has it.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_server_tells_a_program_that_is_away_from_one_without_its_table() {
-    // Its calls are short: each counts as one that stayed.
-    let timing = Timing {
-        away_after: Duration::ZERO,
-        ..HEARD_TIMING
-    };
-    let (server, table, _) = served(timing);
-    let calls = server.calls();
-    let now = || calls.borrow().clone();
-    assert!(!now().open && now().last.is_none() && now().withheld.is_none());
-    let l = listen(server.config(), HEARD_TIMING);
-    until("opened", || l.since().is_some()).await;
-    until("open", || now().open && now().withheld.is_none()).await;
-
-    // A gap: it calls again and again.
-    let gap = Instant::now();
-    table.listens(None);
-    until("withheld", || now().withheld.is_some()).await;
-    let (withheld, last) = (now().withheld, now().last);
-    assert!(withheld.unwrap() > gap);
-    until("it calls again", || now().last > last).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(now().withheld, withheld, "one gap");
-    table.listens(Some(Instant::now()));
-    until("opened again", || l.since().is_some()).await;
-    until("given", || now().open && now().withheld.is_none()).await;
-
-    // Away.
-    let end = Instant::now();
-    drop(l);
-    until("away", || !now().open).await;
-    assert!(now().last.unwrap() >= end && now().withheld.is_none());
-    let last = now().last;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(now().last, last);
-    // A program of another release calls, and is refused before it is one: still away.
-    let (call, _up) = raw(&server.config(), "1", "1999.1.0", 64 << 10).await;
-    assert!(call.is_err());
-    assert_eq!(now().last, last);
 }

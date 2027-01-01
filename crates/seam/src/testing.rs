@@ -306,13 +306,10 @@ type Served = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
 /// admitting the test's own user, started and stopped by the test (#144 S2-8a).
 pub struct HeardOverSocket {
     table: Arc<dyn crate::heard::Table>,
-    shown: crate::SchedulerStatusHandle,
     timing: crate::heard::Timing,
     dir: PathBuf,
     /// Its stop, and its task.
     running: Option<(oneshot::Sender<()>, Served)>,
-    /// What the server last started knows of its calls.
-    calls: Option<tokio::sync::watch::Receiver<crate::heard::Calls>>,
     _root: tempfile::TempDir,
 }
 
@@ -325,24 +322,17 @@ impl std::fmt::Debug for HeardOverSocket {
 }
 
 impl HeardOverSocket {
-    /// A server of `table` that shows the scheduler's state in `shown`, with `timing`; not
-    /// started.
-    pub fn new(
-        table: Arc<dyn crate::heard::Table>,
-        shown: crate::SchedulerStatusHandle,
-        timing: crate::heard::Timing,
-    ) -> Self {
+    /// A server of `table` with `timing`; not started.
+    pub fn new(table: Arc<dyn crate::heard::Table>, timing: crate::heard::Timing) -> Self {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("heard");
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
         Self {
             table,
-            shown,
             timing,
             dir,
             running: None,
-            calls: None,
             _root: root,
         }
     }
@@ -368,19 +358,12 @@ impl HeardOverSocket {
         let uid = rustix::process::geteuid().as_raw();
         let gid = rustix::process::getegid().as_raw();
         let socket = Socket::bind_named(&self.dir, crate::heard::SOCKET_NAME, gid, uid).unwrap();
-        let server = crate::heard::Server::new(self.table.clone(), self.shown.clone())
-            .with_timing(self.timing);
-        self.calls = Some(server.calls());
+        let server = crate::heard::Server::new(self.table.clone()).with_timing(self.timing);
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.serve(socket, async {
             let _ = stopped.await;
         }));
         self.running = Some((stop, task));
-    }
-
-    /// What the server last started knows of its calls.
-    pub fn calls(&self) -> tokio::sync::watch::Receiver<crate::heard::Calls> {
-        self.calls.clone().unwrap()
     }
 
     /// Stops it and waits until it ended: its call ends.
@@ -389,6 +372,23 @@ impl HeardOverSocket {
             let _ = stop.send(());
             let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
         }
+    }
+}
+
+/// What a scheduling program says of its scheduler, without its socket: the word of one call on
+/// [`crate::SchedulerSays`], which ends when this is dropped.
+#[derive(Debug)]
+pub struct SaidScheduler(crate::scheduler_state::Call);
+
+impl SaidScheduler {
+    /// A new call on `says`.
+    pub fn on(says: &crate::SchedulerSays) -> Self {
+        Self(says.came())
+    }
+
+    /// Says `state`; `None`: its scheduler does not lead.
+    pub fn set(&self, state: Option<torngat_api::node::SchedulerStatus>) {
+        self.0.said(crate::wire::Wire::to_wire(state));
     }
 }
 
