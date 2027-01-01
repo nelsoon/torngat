@@ -42,6 +42,9 @@ pub struct Serving {
     /// Whether this controller is current as the leader ([`leader::Current`]): recorded by its
     /// node index's confirmations.
     pub current: leader::Current,
+    /// What the node index of the control service serving it says of the instances on a node, once one
+    /// does: for the API of the same program.
+    pub on_nodes: torngat_seam::InstancesByNode,
     /// The store's cluster uid: with it, nodes are told of their membership of the store's Raft
     /// group in their `Sync` stream.
     pub(crate) cluster: Option<torngat_store::ClusterUid>,
@@ -95,6 +98,7 @@ impl Serving {
             project_uploads: None,
             leader: leader::Leader::unnamed(seam.clone()),
             current: leader::Current::new(seam.clone()),
+            on_nodes: torngat_seam::InstancesByNode::default(),
             cluster: None,
             control_protocol: Speaks::THIS_RELEASE,
             #[cfg(any(test, feature = "test-util"))]

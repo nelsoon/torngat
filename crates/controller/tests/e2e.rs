@@ -113,7 +113,7 @@ async fn env() -> Env {
         },
         torngat_controller::Stop::never(),
     ));
-    let links = ctl.links.clone();
+    let (links, on_nodes) = (ctl.links.clone(), ctl.on_nodes.clone());
     tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
     torngat_apiserver::testing::write_admin_key(&store).await;
     torngat_apiserver::testing::write_project(&store, "acme", "web").await;
@@ -132,6 +132,7 @@ async fn env() -> Env {
         loads: torngat_apiserver::load::Loads::default(),
         formulas: torngat_apiserver::Formulas::default(),
         scheduler: torngat_seam::SchedulerStatusHandle::default(),
+        on_nodes,
     });
     Env {
         api,

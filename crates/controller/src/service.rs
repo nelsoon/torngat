@@ -301,6 +301,11 @@ impl ControlService {
             index.tell_members(uid);
         }
         index.follow_leader(ctl.leader.clone());
+        let on = index.clone();
+        ctl.on_nodes.told_by(move |nodes| {
+            let on = on.clone();
+            async move { on.instances_on(&nodes).await }
+        });
         #[cfg(any(test, feature = "test-util"))]
         ctl.note_index(&index);
         // The product's budget follows the setting through the index (#158); a test may fix

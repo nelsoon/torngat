@@ -388,6 +388,7 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
         current: torngat_members::leader::Current::new(store.clone()),
         runs: crate::Runs::Services,
         scheduler: torngat_seam::SchedulerStatusHandle::default(),
+        on_nodes: torngat_seam::InstancesByNode::default(),
         places: crate::places::Places::default(),
         loads: crate::load::Loads::default(),
         formulas: crate::Formulas::default(),

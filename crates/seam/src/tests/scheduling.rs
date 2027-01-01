@@ -842,6 +842,41 @@ async fn a_watch_over_the_socket_does_not_claim_its_progress_yet() {
     store.shutdown().await.unwrap();
 }
 
+/// `toward` gives each change that comes before the index is reached, in order, and never says
+/// `Reached` for an index the replica has not applied: `Late` at its time, the watch going on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_takes_the_changes_that_come_while_it_waits_for_an_index() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (_here, over) = two_forms(&store).await;
+    let prefixes = vec![prefix("compute/orgs")];
+    let mut watch = over.seam.watch_any(prefixes).await.unwrap();
+    let mut wrote = 0;
+    for i in 0..5 {
+        let key = Key::new("compute", ["orgs", &format!("t{i}")]).unwrap();
+        let put = store.put(key, b"1".to_vec(), Precondition::None);
+        wrote = put.await.unwrap();
+    }
+    let mut seen = Vec::new();
+    let by = tokio::time::Instant::now() + Duration::from_millis(500);
+    let last = loop {
+        match watch.toward(wrote + 1000, by).await {
+            crate::Toward::Change(change) => seen.push(change.unwrap().revision),
+            last => break last,
+        }
+    };
+    assert!(matches!(last, crate::Toward::Late), "{last:?}");
+    assert_eq!((seen.len(), seen.last()), (5, Some(&wrote)));
+    assert!(seen.is_sorted());
+    // The ask is still unanswered: the watch goes on all the same.
+    let key = Key::new("compute", ["orgs", "after"]).unwrap();
+    let put = store.put(key, b"1".to_vec(), Precondition::None);
+    let wrote = put.await.unwrap();
+    assert_eq!(watch.next().await.unwrap().revision, wrote);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
 /// Spec test 10 (fails first): the scheduling caller asks whether a volume's key was destroyed and
 /// gets one bit back, the controller program's answer; without the answers given, and on a
 /// serving handle in either form, the question is refused and nobody is asked.

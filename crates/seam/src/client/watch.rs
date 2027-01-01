@@ -8,11 +8,13 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::AbortHandle;
+use tokio::time::timeout_at;
 use tonic::Streaming;
 use torngat_proto::seam::v1::{self, watch_message::Message};
 use torngat_store::{Event, StoreError};
 
 use crate::bounds::{CLIENT_WATCH_QUEUE, WATCH_QUEUE};
+use crate::watch::Toward;
 use crate::wire::Wire;
 
 /// What a write waits for on a watch: the highest mark received, and whether the watch ended.
@@ -100,10 +102,49 @@ impl ClientWatch {
         index: u64,
         by: tokio::time::Instant,
     ) -> Result<(), StoreError> {
+        let Some(mut state) = self.ask(index)? else {
+            return Ok(());
+        };
+        let marked = state.wait_for(|&(at, ended)| ended || at >= index);
+        match timeout_at(by, marked).await {
+            Ok(Ok(s)) if s.0 >= index => Ok(()),
+            Ok(_) => Err(StoreError::WatchLagged),
+            Err(_) => Err(StoreError::Unavailable),
+        }
+    }
+
+    /// [`ClientWatch::reached`], but gives a change that comes before ([`Toward`]): called again
+    /// after each, for a reader that keeps the queue from running over while it waits.
+    pub async fn toward(&mut self, index: u64, by: tokio::time::Instant) -> Toward {
+        let mut state = match self.ask(index) {
+            Ok(None) => return Toward::Reached,
+            Ok(Some(state)) => state,
+            // What was queued before the end, then the end.
+            Err(StoreError::WatchLagged) => return Toward::Change(self.next().await),
+            Err(_) => return Toward::Late,
+        };
+        let marked = async {
+            let marked = state.wait_for(|&(at, ended)| ended || at >= index);
+            timeout_at(by, marked).await.map(|s| s.map(|s| s.0))
+        };
+        tokio::select! {
+            biased;
+            at = marked => match at {
+                Ok(Ok(at)) if at >= index => Toward::Reached,
+                Ok(_) => Toward::Change(self.next().await),
+                Err(_) => Toward::Late,
+            },
+            change = self.next() => Toward::Change(change),
+        }
+    }
+
+    /// Asks the server `progress(index)` as [`ClientWatch::reached`] says: the marks to wait for one
+    /// of at least `index` on, or `None` if it came already.
+    fn ask(&mut self, index: u64) -> Result<Option<watch::Receiver<(u64, bool)>>, StoreError> {
         let mut state = self.marks.state.subscribe();
         let (at, ended) = *state.borrow_and_update();
         if at >= index {
-            return Ok(());
+            return Ok(None);
         }
         if ended {
             return Err(StoreError::WatchLagged);
@@ -121,12 +162,7 @@ impl ClientWatch {
                 .map_err(|_| StoreError::Unavailable)?;
             self.asked.push_back(index);
         }
-        let marked = state.wait_for(|&(at, ended)| ended || at >= index);
-        match tokio::time::timeout_at(by, marked).await {
-            Ok(Ok(s)) if s.0 >= index => Ok(()),
-            Ok(_) => Err(StoreError::WatchLagged),
-            Err(_) => Err(StoreError::Unavailable),
-        }
+        Ok(Some(state))
     }
 
     /// As `torngat_store::Watch::next_group`.

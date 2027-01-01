@@ -490,7 +490,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   apart from their records (the removals of `compute`, the boot checks, the identities) together (#160,
   `crates/apiserver/src/platform/node_records.rs`), after the nodes: for each kind the first node's record, then one range up
   to as many rows as the page has nodes, and alone only those the range did not reach (records of other nodes were in
-  it); each record is linearizable, the kinds and the nodes are not one view. `compute` is `removing` while its removal
+  it); each record is linearizable, the kinds and the nodes are not one view. The instances that hold a removal of
+  `compute` come after them, from the controller's node index (`torngat_seam::InstancesByNode`: the serving program
+  fills it with its index and hands it to the API it serves), which first catches up with every write answered before; an
+  index that cannot tell, or an instance or a node that does not decode, has every instance read from the store
+  instead (`removals::all_holders`), which grows with the cluster. `compute` is `removing` while its removal
   is not over (the controller's record, so whatever the node reports), else from the node's compute report: `active`
   is `ready` (with `instances`), `active` with an `error` token is `error` (the agent sets `no_acceleration` while
   its kept roles hold `compute` and `/dev/kvm` is absent, the test of the trait `kvm`), absent, `off` or `held`
@@ -841,7 +845,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   store, read in full at start and again whenever the watch lagged or a snapshot was installed.
   A change recomputes only the nodes it touches, and queues on each open stream what changed for
   that node; a rebuild compares what was placed on each node with the new read and queues the
-  differences. The index answers only while its controller is confirmed as the Raft leader.
+  differences. The index answers only while its controller is confirmed as the Raft leader, and calls
+  itself current at a confirmation only once its watch holds every change up to it: over the seam's
+  socket the watch is another stream than the confirmation, so it asks a mark (`Watch::toward`, one
+  small message each way per batch of heartbeats and stream starts, none if nothing was written since
+  the last mark). A watch that is not there in time (500 ms after the answer at least) makes the
+  confirmation a late one: heartbeats read the store, streams wait, and nothing is rebuilt; what it
+  brought is applied all the same.
   Heartbeats are answered from the same index (no key read; one leadership confirmation serves
   the heartbeats queued together), only for a node that registered: one whose record is past
   `joining` and `provisioning` (owner's decision Q272 b; the index keeps each record's phase),
@@ -1477,7 +1487,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   customers' and 8444 for the operators' (#571),
   `torngat_members::leader::Leader`), before the request's body is read, or `503` with
   `Retry-After: 1` when it has not applied the keys yet; then it reads and
-  drops the body within bounds, so that a client still sending it gets the answer. The client
+  drops the body within bounds, so that a client still sending it gets the answer (far less of it
+  when the caller is not known yet and the answer is the server's own fault, a `5xx`, or the `429` of the
+  key checks in flight: `auth::drain_unknown`). The client
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing
   sent, a `503` with `Retry-After`, a `429`, a `503` to a read, 3 redirects, each a `307` before
@@ -2581,8 +2593,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   the client returns a write only once its watches have its mark: a write's own change is in
   each of its client's watches when it returns, as in one process. An operation sends no mark:
   what it wrote may reach a watch after its answer, and a caller that must see it reads (none of
-  the serving program's callers reads its watch after an operation; the node index waits for a
-  read index of the leader, not for a mark). A watch's server takes a
+  the serving program's callers reads its watch after an operation; the node index asks a mark for the
+  read index it takes itself as current at, a read index of the leader or its own confirmation's). A watch's server takes a
   group from the store's watch only once its client's queue has room, so a slow reader lags
   where a watch in one process lags. A lost connection, or a server that stops, ends a watch
   with `WatchLagged` (list again); without a connection the client's view knows no leader, and

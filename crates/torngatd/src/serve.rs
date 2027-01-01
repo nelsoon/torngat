@@ -279,6 +279,7 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         leader: serving.leader.clone(),
         current: serving.current.clone(),
         scheduler: shown.clone(),
+        on_nodes: serving.on_nodes.clone(),
         uploads: Some(uploads.clone()),
         seam: seam.clone(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
@@ -511,6 +512,7 @@ fn without_services(data: &Path, at: Addresses, client: Client) -> Res<Running> 
         formulas: Formulas::default(),
         // No scheduler runs on a standby: `status.scheduler` is never shown here.
         scheduler: SchedulerStatusHandle::default(),
+        on_nodes: torngat_seam::InstancesByNode::default(),
     };
     let members = Members::default();
     let (slot, held) = tokio::sync::watch::channel(None);
