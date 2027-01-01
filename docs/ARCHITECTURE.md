@@ -3211,7 +3211,8 @@ the scheduler's state, which are the operators'.
 - *Its life* is one run of the controller program, as the scheduling program's: it opens nothing before the first
   `Describe`, ends with a failure on a fault of its client, or once a listener or its uploads' socket is not served, and its unit starts it again. Only the controller
   program's unit starts it, and nothing waits for it.
-- *A host image without its user* (from before this release) keeps nothing else from running: the root step that makes its
+- *Without the user `torngat-tenant` alone* everything else runs (an older host image also lacks `torngat-platform`, and the
+  controller is down): the root step that makes its
   socket directory may fail (`ExecStartPre=-+`), the controller program then binds no such socket and logs what to do,
   and the customers' unit alone is not started: its condition is that directory (`ConditionPathExists=`), so a missing
   user is no failure and no loop, and every failure is started again. That controller has no customers' API then. A look-up

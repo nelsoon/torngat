@@ -4856,8 +4856,8 @@ mod tests {
                 child(seam_sockets::SERVE, "torngat-serving"),
                 child(seam_sockets::SCHEDULE, "torngat-scheduling"),
                 child(seam_sockets::PLATFORM, "torngat-platform"),
-                // `-`: on a base image from before that user this step fails, and the controller
-                // program starts without that socket.
+                // `-`: without that user alone this step fails, and the controller program starts
+                // without that socket.
                 format!("-{}", child(seam_sockets::TENANT, "torngat-tenant")),
                 // The operators' and the customers' program's own (#571): their units have no root step.
                 format!(

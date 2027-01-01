@@ -28,8 +28,8 @@ StateDirectoryMode=0700
 # the directory (its own user, the client's group, 2750, not a link) before it does.
 ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-scheduling /run/torngat-controller/heard
 # The consoles' socket directories (#571), likewise, one for each program of the API: for the operators'
-# program's group, then for the customers'. "-": on a host
-# image from before the user torngat-tenant this step fails and the program serves without it.
+# program's group, then for the customers'. "-": without the user torngat-tenant alone this step fails
+# and the program serves without it.
 ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-platform /run/torngat-controller/console-platform
 ExecStartPre=-+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-tenant /run/torngat-controller/console
 ExecStart=/usr/bin/torngatd serve
