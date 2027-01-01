@@ -212,7 +212,7 @@ impl Caller {
             Caller::Tenant => true,
             // Volumes of instances and images that were let in, and what becomes of them.
             Caller::Scheduling => false,
-            // The nodes' reports, and the operators' API until it has a program.
+            // The nodes' reports.
             Caller::Serving => false,
             // Of the organizations it writes in the platform's own alone, which has no limit.
             Caller::Platform => false,
@@ -230,8 +230,8 @@ impl Caller {
     }
 
     /// The server certificates it may ask for ([`Seam::server_certificate`]): those of the
-    /// listeners its program has. The serving program has the node-facing endpoints and, until the
-    /// operators' API has a program, its listeners (#571).
+    /// listeners its program has. The serving program has the node-facing endpoints; the operators'
+    /// API's, which it no longer serves, goes with the rest of that API from its lists (#571).
     pub fn server_roles(self) -> &'static [ServerRole] {
         match self {
             Caller::Serving => &[ServerRole::Controller, ServerRole::Platform],

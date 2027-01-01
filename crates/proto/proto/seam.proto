@@ -53,12 +53,11 @@
 //
 // Callers. Each call says which caller may make it: the serving program, the scheduling program,
 // or both (no word: both). Since protocol 10 (#571) two more, the customers' API and the operators'
-// API, each a part of the serving program until it has a program of its own: they may make the
-// calls with no word, `LocalGet`, `ApplyReadIndex`, `ReadBehindLeader`, `ReadSet` and
-// `Server.Certificate` (each for its own name only), the customers' also `Project.End`, the
-// operators' also the administrator's operations; no other call of the serving program's. Since
-// protocol 15 the customers' also `Uid.New`. Below,
-// "the serving caller only" is said against the scheduling caller.
+// API, each a program of its own: they may make the calls with no word, `LocalGet`,
+// `ApplyReadIndex`, `ReadBehindLeader`, `ReadSet` and `Server.Certificate` (each for its own
+// name only), the customers' also `Project.End`, the operators' also the administrator's
+// operations; no other call of the serving program's. Since protocol 15 the customers' also
+// `Uid.New`. Below, "the serving caller only" is said against the scheduling caller.
 // The server holds an allow-list of calls per socket and refuses a call
 // of another caller's with `PERMISSION_DENIED`, before its body is decoded (after the protocol
 // number's check). Since protocol 5 (#144 S2-5d-3) the scheduling caller's four calls of its own

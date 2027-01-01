@@ -1,6 +1,6 @@
 //! `torngatd serve-wipe` (#144 S2-6f): empties the serving program's directory once a membership
-//! ended: `tls/` (the API's key and the control and join endpoints', with their certificates) and
-//! `uploads/` (image uploads: owner's decision Q523 a). Run by
+//! ended: `tls/` (the control and join endpoints' key and certificate) and, where a version before #571
+//! left it, `uploads/` (image uploads: owner's decision Q523 a). Run by
 //! `torngat-controller-serve-wipe.service` as the serving program's user.
 //!
 //! It decides nothing: whether the membership ended is the controller's wipe's to say

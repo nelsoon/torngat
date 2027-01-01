@@ -52,9 +52,8 @@ pub const KEY_RESERVE: u32 = 16;
 pub const MAX_PER_PRINCIPAL: u32 = 128;
 /// The operators' side's own (#571): its requests at once, both its listeners together, those of
 /// them for its loopback listener alone, and those of one principal from the network. No customer
-/// takes one. A place is not a fast answer: in one program both sides share its handle on the
-/// store, with its 1,024 calls in flight and 4 full readings at once, so a customers' request that
-/// reads much can hold up an operator's, on loopback too. Every one of its callers runs the
+/// takes one, nor any of what its program has for itself: its handle on the store, with its calls in
+/// flight and its full readings at once. Every one of its callers runs the
 /// platform, so of the reserve for such callers it has only the administrator keys' part
 /// ([`KEY_RESERVE`]). A starting judgement, as the others.
 pub const OPERATORS_MAX_REQUESTS: u32 = 128;
@@ -158,7 +157,7 @@ enum Part {
     Platform,
 }
 
-/// The places of one side of the API in a serving program, shared by its clones: the customers'
+/// The places of one side of the API in its program, shared by its clones: the customers'
 /// ([`Places::default`]) or the operators' ([`Places::operators`]).
 #[derive(Debug, Clone)]
 pub struct Places(Arc<Inner>);

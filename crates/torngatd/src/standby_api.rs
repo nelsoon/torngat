@@ -1,16 +1,16 @@
 //! The operators' API's two listeners, kept up ([`serve`], #571), on every member; and their
 //! certificate on a member that does not run the controller's services (#144 8c): a standby, or a
-//! controller member before it holds the keys a leader needs. Such a member's serving program
-//! ([`crate::serve`] in mode no services, #144 S2-6e) serves the operators' API alone, on the same
-//! two listeners as a voter (loopback and network) and never the customers', with a certificate for
+//! controller member before it holds the keys a leader needs. Such a member's operators'
+//! program ([`crate::platform`] in mode no services) serves it on the same two listeners as a voter
+//! (loopback and network), and no program of it the customers', with a certificate for
 //! `platform.torngat` that the leader issued it, for a key it made and keeps: asked of its
 //! controller program (`Server.Certificate`), which asks the leader on the member's peer connection
 //! (`Cluster.IssueApiCertificate`, [`torngat_peer::api_cert`]). It answers only its version and
 //! sends the administrator to the leader (or answers that none is known), whatever its replica
 //! takes itself for ([`torngat_apiserver::Runs::NoServices`]); it never reports that it runs the
-//! services, and runs no control and no join endpoint.
+//! services.
 //!
-//! - The key: `tls/platform-api.key` in the serving program's directory (PKCS#8 PEM, 0600), made
+//! - The key: `tls/platform-api.key` in the operators' program's directory (PKCS#8 PEM, 0600), made
 //!   once (P-256, as the controller certificate's, [`crate::promotion::key`]) and written before
 //!   its request leaves the node. The chain: `tls/platform-api.pem`. A pair of another cluster is
 //!   removed at start ([`crate::certs::drop_other_clusters`]).
@@ -93,7 +93,7 @@ pub(crate) type Ask = Arc<
 /// Whether this member's own record learns (`learner` or `ready`), as the member records say.
 pub(crate) type Learns = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// The certificate's files and what checks a chain: the serving program's `tls/` directory and the
+/// The certificate's files and what checks a chain: the operators' program's `tls/` directory and the
 /// cluster CA's certificate (DER).
 pub(crate) struct Files {
     pub dir: PathBuf,

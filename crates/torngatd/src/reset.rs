@@ -8,7 +8,8 @@
 //! there ([`member::old_uploads`]), as a node does when it is told to leave
 //! ([`member::write_section`], then [`member::wipe`]), without the controller program's evidence that
 //! the membership ended: the operator's word is the evidence. Then the serving program's directory
-//! is emptied (its server keys and image uploads, `crate::serve_wipe`, #144 S2-6f). Nothing
+//! is emptied (its server key, `crate::serve_wipe`, #144 S2-6f), and those of the two programs of the
+//! API (#571). Nothing
 //! else is touched: not the node's identity or key files, not its
 //! volumes, pools or instances. Nothing remote triggers it: it is a command an operator runs as
 //! root on the node.

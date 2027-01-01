@@ -2971,7 +2971,7 @@ fn a_console_crosses_the_two_programs() {
     let mut agent = n.agent();
     n.wait_socket(&mut agent);
     let mut controller = n.controller();
-    let mut serving = n.serve();
+    let serving = n.serve();
     let _scheduling = n.schedule();
     let trusted = n.open_to_browsers();
     let (mut tenant, mut operators) = (n.customers(), n.operators());

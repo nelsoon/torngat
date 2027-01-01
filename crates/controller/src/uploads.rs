@@ -1,5 +1,5 @@
 //! The clean-up of image uploads (#443): on every controller that runs the controller's services,
-//! the serving program ([`run`]) and since #571 the customers' program ([`run_for_projects`])
+//! the operators' program ([`run`]) and the customers' program ([`run_for_projects`])
 //! each remove, from their own upload directory, the uploads that no image takes any more, whether it
 //! leads or not. Nothing about uploads is written to the store, and no controller asks another to
 //! remove anything.

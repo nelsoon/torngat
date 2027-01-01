@@ -137,7 +137,7 @@ pub const STOP_FIRST_REQUEST: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct AppState {
-    /// The serving program's handle on the store (#144 S2-2): every call checked against its
+    /// Its program's handle on the store (#144 S2-2): every call checked against its
     /// lists; the named operations of the controller program through it. It also names the node
     /// this controller runs on (`Seam::node`), which cannot be removed through the API nor be
     /// given a renewal token. Nodes have no `controller` role yet (#74): once they do, refuse

@@ -497,9 +497,8 @@ enum Cmd {
         #[arg(long, value_name = "DIR", hide = true)]
         seam_dir: Option<PathBuf>,
     },
-    /// The serving program (#144 S2-6e): the operators' API, the control and join endpoints of a
-    /// controller, or the operators' API of a member of the store that does not run the controller's
-    /// services. Run by `torngat-controller-serve.service` as the user torngat-serving, never as
+    /// The serving program (#144 S2-6e): the control and join endpoints of a controller; on a member of
+    /// the store that does not run the controller's services it waits. Run by `torngat-controller-serve.service` as the user torngat-serving, never as
     /// root; it asks the controller program over its sockets, and opens nothing until that one
     /// answers.
     Serve {
@@ -6044,7 +6043,7 @@ mod tests {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let text = std::fs::read_to_string(src.join("api_program.rs")).unwrap();
         let code = code_of(&text);
-        let made = item(&code, "\npub(crate) async fn uploads(");
+        let made = item(code, "\npub(crate) async fn uploads(");
         let at = |s: &str| made.find(s).expect(s);
         assert!(at("torngat_uploads::Uploads::new(dir);") < at("uploads.remove_temporary().await"));
         // Both programs' uploads leave the store room (#571).
