@@ -908,7 +908,10 @@ pub(crate) mod race_tests {
     async fn a_write_lands_only_in_the_object_the_request_saw() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        // An organization is made by the operators' program, all else here by the customers'.
+        let of = |side| crate::testing::state_of(side, &store, dir.path());
+        let st = of(crate::routes::Side::Tenant);
+        let operators = of(crate::routes::Side::Platform);
         let by = crate::testing::principal();
         let n = |s: String| Name::new(s).unwrap();
         let new = async |org: &Name| {
@@ -917,8 +920,8 @@ pub(crate) mod race_tests {
                 request_id: None,
             });
             let b: Input<OrganizationSpec> = serde_json::from_value(json!({"spec": {}})).unwrap();
-            let by = Extension(let_in(&st, &Scope::Platform).await.unwrap());
-            let made = create_organization(State(st.clone()), by, Ok(q), Ok(Json(b))).await;
+            let by = Extension(let_in(&operators, &Scope::Platform).await.unwrap());
+            let made = create_organization(State(operators.clone()), by, Ok(q), Ok(Json(b))).await;
             made.unwrap().0.metadata.uid
         };
         for (i, change) in [

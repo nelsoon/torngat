@@ -571,11 +571,19 @@ fn is_console(path: &str) -> bool {
 /// `a_customers_route_that_reads_outside_its_list_is_refused` shows them refused on their own
 /// caller's. Consoles on the local channel ([`Consoles::by_channel`]) are served on it.
 pub fn both_sides(state: AppState) -> axum::Router {
+    both_sides_by(state, routes_of)
+}
+
+/// [`both_sides`], the router of a side with a handle being `routes_of` them.
+pub(crate) fn both_sides_by(
+    state: AppState,
+    routes_of: impl Fn(Side, AppState) -> axum::Router,
+) -> axum::Router {
     use tower::ServiceExt;
     let by_channel = state.consoles.are_by_channel();
     let consoles = routes_of(Side::Tenant, given_to(Side::Platform, state.clone()));
-    let tenant = router_of(Side::Tenant, state.clone());
-    let platform = router_of(Side::Platform, state);
+    let tenant = routes_of(Side::Tenant, given_to(Side::Tenant, state.clone()));
+    let platform = routes_of(Side::Platform, given_to(Side::Platform, state));
     let by_side = move |req: axum::extract::Request, _: axum::middleware::Next| {
         let path = req.uri().path();
         let org = path.strip_prefix("/v1/orgs/").unwrap_or_default();

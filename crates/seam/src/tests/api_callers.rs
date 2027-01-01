@@ -796,11 +796,13 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
 /// What went from the serving program's lists when each side of the API became a program of its own
 /// (#571) is refused to its caller in both forms of the handle, call by call and write by write: every
 /// operation that no node's request asks, the two reads of the API alone, and every read and write of a
-/// key that the API alone needs. No operation is asked, and nothing is written.
+/// key that the API alone needs. No operation is asked, and nothing is written. Two such keys, a
+/// node's registration and the setting of new nodes, may not be named under `src/`: that they are off
+/// the lists is in `the_serving_caller_s_lists_known_answer` (`crates/seam/tests/callers.rs`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_the_api_took_with_it_is_refused_to_the_serving_caller() {
     // A key under each place, and whether the serving program still reads it.
-    const WRITTEN: [(&str, bool); 30] = [
+    const WRITTEN: [(&str, bool); 28] = [
         ("holds/ended/orgs/acme/f1", false),
         ("holds/orgs/acme/f1", true),
         ("iam/emergency/orgs/acme", false),
@@ -819,12 +821,10 @@ async fn what_the_api_took_with_it_is_refused_to_the_serving_caller() {
         ("platform/holdnotes/f1", false),
         ("platform/hostnetworks/h1", true),
         ("platform/jointokens/t1", false),
-        ("platform/noderegistrations/n1", false),
         ("platform/providernetworks/p1", true),
         ("platform/roleremovals/n1", true),
         ("platform/settings/boot", false),
         ("platform/settings/images", true),
-        ("platform/settings/newnodes", false),
         ("platform/settings/nodestreams", true),
         ("platform/settings/tpm", false),
         ("platform/volumetypes/fast", true),

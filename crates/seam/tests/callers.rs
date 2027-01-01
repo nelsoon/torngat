@@ -294,6 +294,14 @@ fn the_serving_caller_s_lists_known_answer() {
     for w in c.writes().allowed {
         assert!(c.reads().holds_key(w), "{w}");
     }
+    // Two that `what_the_api_took_with_it_is_refused_to_the_serving_caller` may not name.
+    for k in [
+        "platform/noderegistrations/n1",
+        "platform/settings/newnodes",
+    ] {
+        assert!(!c.reads().holds_key(k) && !c.writes().holds_key(k), "{k}");
+        assert!(Caller::Platform.writes().holds_key(k), "{k}");
+    }
     assert_eq!(c.server_roles(), [torngat_pki::ServerRole::Controller]);
     let bounds = Bounds {
         calls_in_flight: 1024,

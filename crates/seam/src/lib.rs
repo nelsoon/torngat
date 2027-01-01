@@ -508,8 +508,8 @@ pub const PLATFORM_READS: List = List {
 
 /// What the operators' API may write (#571): the platform's records but those the controller
 /// program's operations write, the platform's identity providers with its state key (not its role
-/// bindings: one there makes an operator, and no route writes one yet, #556), its images with their operations, organizations' own records, states and
-/// creates' request ids, and the suspensions with their notes (#552). No customer's resource, and of a
+/// bindings: one there makes an operator, and no route writes one yet, #556), its images with their
+/// operations, organizations' own records, states and creates' request ids, and the suspensions with their notes (#552). No customer's resource, and of a
 /// project its state key alone, for a suspension: the rest it reads only. Of who may do what in an
 /// organization, the codes of the super admin accounts (#557), not the accounts, and what support asks for
 /// (#552), which gives nothing: no identity provider, no role binding, no deny rule.

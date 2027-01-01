@@ -2119,9 +2119,10 @@ fn the_controller_program_serves_its_two_sockets_once_its_keys_side_started() {
         let operators = Client::connect(at(&operators, Caller::Platform))
             .await
             .unwrap();
+        // By the server's gate, as the scheduling program's below.
         let removed = serving.remove_node(&own).await;
         assert!(
-            matches!(removed, Err(OpError::Store(StoreError::Refused(_)))),
+            matches!(removed, Err(OpError::Store(StoreError::Unavailable))),
             "{removed:?}"
         );
         let removed = operators.remove_node(&own).await;

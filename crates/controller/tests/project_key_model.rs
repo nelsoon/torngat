@@ -1,10 +1,10 @@
 //! The keys of projects and of their volumes under random orders of what touches them (#555 R3-3c):
 //! `Volume.Key`, `Volume.DestroyKey`, the leader's pass, a project's mark, put back and
-//! `Project.End`, its name made again, and a taken-over serving program that writes what it can
-//! (state keys that name another project's uid, a project's own state changed and written back,
-//! volumes hidden from the end), and the operator's suspension and its resume. One operation is held at a random place while others run whole. The
-//! rules checked after every step are [`Model::check`]'s; at the end, without the hostile writer,
-//! every project can be ended ([`Model::end_all`]). Each step is printed after its seed, for a run
+//! `Project.End`, its name made again, and taken-over programs that write what they can: the
+//! customers' (state keys that name another project's uid, a project's own state changed and written
+//! back, #571) and the serving one (volumes hidden from the end), and the operator's suspension and
+//! its resume. One operation is held at a random place while others run whole. The rules checked after
+//! every step are [`Model::check`]'s; at the end, without the hostile writer, every project can be ended ([`Model::end_all`]). Each step is printed after its seed, for a run
 //! that fails.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -115,6 +115,8 @@ enum Done {
 struct World {
     store: Store,
     seam: Seam,
+    /// Of the customers' program, which writes the states of projects.
+    customers: Seam,
     node: Uuid,
     pool: Uuid,
 }
@@ -128,6 +130,7 @@ impl World {
         let (node, pool) = (Uuid::now_v7(), Uuid::now_v7());
         let w = Self {
             store,
+            customers: seam.clone().for_customers(),
             seam,
             node,
             pool,
@@ -164,7 +167,7 @@ impl World {
         };
         let value = StateKey { uid, state }.encode().unwrap();
         let at = tenancy_state_key(&path(p)).unwrap();
-        let put = self.seam.put(at, value, Precondition::None);
+        let put = self.customers.put(at, value, Precondition::None);
         put.await.unwrap();
     }
 
@@ -236,7 +239,11 @@ impl World {
                     .unwrap();
             }
             Op::Forge { p, uid, deleting } => self.set_state(p, uid, deleting).await,
-            Op::DropState(p) => self.drop(tenancy_state_key(&path(p)).unwrap()).await,
+            Op::DropState(p) => {
+                let at = tenancy_state_key(&path(p)).unwrap();
+                let drop = self.customers.delete(at, Precondition::None);
+                drop.await.unwrap();
+            }
             Op::Hide(p) => {
                 for v in 0..VOLUMES {
                     self.drop_volume(p, v).await;
@@ -604,7 +611,7 @@ async fn run(seed: u64) -> Tally {
     model.tally
 }
 
-/// Whatever the order, and whatever a taken-over serving program writes: no volume key that is
+/// Whatever the order, and whatever a taken-over program writes: no volume key that is
 /// alive is under a destroyed project key, no project ends while one of its path is alive or while
 /// it is suspended, and a destroyed key stays so. And whatever it left, every project can then be
 /// ended.

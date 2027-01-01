@@ -1012,7 +1012,7 @@ mod tests {
     async fn an_attempt_made_again_compares_again() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
         let scope = project_scope("acme", "web").unwrap();
         let vm = Name::new("vm").unwrap();
         let key = instance_key(&scope, &vm).unwrap();

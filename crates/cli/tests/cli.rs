@@ -1759,7 +1759,8 @@ async fn the_cli_takes_the_secret_on_stdin_alone() {
     let mut state = testing::state(&e.store, e.dir.path());
     let secrets = std::sync::Arc::new(secrets);
     state.seam = state.seam.with_provider_secret_operations(secrets);
-    let seam = state.seam.clone();
+    // Only the customers' program may open a secret.
+    let seam = state.seam.clone().for_customers();
     let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
     let api = serve_api(state, Listener::Loopback, chain, key).await;
     e.org_with_account("acme").await;

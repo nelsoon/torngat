@@ -126,6 +126,15 @@ struct Open {
     guest: mpsc::Sender<Vec<u8>>,
 }
 
+/// The customers' API of `s`, with its sign-in. Without the channel a console finds the node itself, which
+/// the customers' own handle does not read, so that route has the operators' there (#571).
+fn with_consoles(s: &SignedIn) -> axum::Router {
+    testing::both_sides_by(s.e.st.clone(), |side, st| match side {
+        Side::Tenant => crate::customers_router(st, s.keys.clone()),
+        Side::Platform => crate::router_for(Some(side), st, Arc::new(Roles::default())),
+    })
+}
+
 /// Where `app` is served from now on, to connections from `from`.
 pub(super) async fn serve(app: axum::Router, from: &Limited) -> std::net::SocketAddr {
     let app = app
@@ -220,17 +229,12 @@ impl Served {
             asked: AtomicUsize::new(0),
         });
         s.e.st.seam = s.e.st.seam.clone().with_read_index(cut.clone());
-        // Without the channel not on the customers' own handle, which reads no node: a console does
-        // there (#571).
-        s.app = match &channel {
-            None => crate::customers_router(s.e.st.clone(), s.keys.clone()),
-            Some(_) => customers(&s.e.st, &s.keys),
-        };
+        s.app = with_consoles(&s);
         let from = an_address();
         let mut at = Vec::new();
         // The key's console is of the platform's own instances, on the operators' side, which has no
         // sign-in: here the same routes without it.
-        let of_keys = crate::router(s.e.st.clone());
+        let of_keys = testing::both_sides(s.e.st.clone());
         for (app, key) in [
             (s.app.clone(), testing::proved(None)),
             (of_keys, testing::admin()),
@@ -340,7 +344,7 @@ impl Open {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_console_that_never_began_is_told_as_ended() {
     let s = Served::new(LONG, LONG).await;
-    let app = crate::router(s.s.e.st.clone());
+    let app = testing::both_sides(s.s.e.st.clone());
     let conns = crate::Connections::new(app, 1, Listener::Network);
     // Too small for the answer.
     let (mut client, served) = tokio::io::duplex(64);
@@ -1010,7 +1014,7 @@ async fn an_open_console_ends_with_the_condition_that_let_it_in() {
             let says = says.clone();
             a.s.e.judged_by(move |r| says.of(r))
         };
-        let app = crate::customers_router(a.s.e.st.clone(), a.s.keys.clone());
+        let app = with_consoles(&a.s);
         let nobody = axum::Extension(testing::proved(None));
         a.at[0] = serve(app.layer(nobody), &a.from).await;
         a.s.e.grant_under(&web(), "editor", "ann", cond("x")).await;

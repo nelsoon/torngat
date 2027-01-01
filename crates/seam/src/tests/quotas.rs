@@ -44,11 +44,7 @@ fn every_caller_is_classified_for_the_quotas() {
             false,
             "the platform's own writes, for what was let in already",
         ),
-        (
-            Caller::Serving,
-            false,
-            "the nodes' reports, and the operators' API",
-        ),
+        (Caller::Serving, false, "the nodes' reports"),
         (
             Caller::Platform,
             false,
