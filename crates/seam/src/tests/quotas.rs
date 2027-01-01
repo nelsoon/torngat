@@ -44,11 +44,7 @@ fn every_caller_is_classified_for_the_quotas() {
             false,
             "the platform's own writes, for what was let in already",
         ),
-        (
-            Caller::Serving,
-            false,
-            "the nodes' reports, and the operators' API",
-        ),
+        (Caller::Serving, false, "the nodes' reports"),
         (
             Caller::Platform,
             false,
@@ -73,7 +69,9 @@ async fn a_customer_s_create_is_checked_and_the_platform_s_is_not() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
     let (here, over) = forms(&store, Caller::Tenant, &Default::default()).await;
-    let operators = here.clone().of_caller(Caller::Serving);
+    let operators = here.clone().for_operators();
+    // The platform's own write of a customer's network is the scheduling program's.
+    let scheduling = Seam::scheduling(store.clone());
     let limit = |networks| {
         let own = key("quotas/orgs/acme");
         operators.put(own, at_most(networks), Precondition::None)
@@ -109,7 +107,7 @@ async fn a_customer_s_create_is_checked_and_the_platform_s_is_not() {
         network.make(seam, &name, uid).await.unwrap();
         // The platform goes on.
         let name = format!("c-{form}");
-        let made = network.make(&operators, &name, Uuid::now_v7()).await;
+        let made = network.make(&scheduling, &name, Uuid::now_v7()).await;
         made.unwrap();
         held += 3;
         let used = |of: &Seam| {

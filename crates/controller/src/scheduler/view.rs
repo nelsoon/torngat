@@ -405,9 +405,9 @@ pub(crate) enum HoldLine {
 pub(crate) struct Lead {
     token: LeadToken,
     pub(crate) hold: Hold,
-    /// Whether the source could not tell at the last look: the hold's warning is logged once per
-    /// change, not at every pass.
-    pub(crate) blind: bool,
+    /// While the source cannot tell, since when the scheduler waits for it: from the look that found
+    /// it so, or the hold's start if the hold held then. The warning is logged once, at that look.
+    pub(crate) blind: Option<Instant>,
 }
 
 /// The hold after a new lead: since when the lead is, on the leader's clock (its first
@@ -546,7 +546,7 @@ impl Memory {
             self.lead = Some(Lead {
                 token: *token,
                 hold: Hold::new(now),
-                blind: false,
+                blind: None,
             });
         }
         new
@@ -595,14 +595,6 @@ impl Views {
         self.drop_view();
         lock(&self.0.state).take();
         self.0.shown.set(None);
-    }
-
-    /// None yet, telling its state in `shown`.
-    pub(crate) fn telling(shown: torngat_seam::SchedulerStatusHandle) -> Self {
-        Self(Arc::new(Shared {
-            shown,
-            ..Shared::default()
-        }))
     }
 
     /// The handle the API reads the state from (`status.scheduler`).

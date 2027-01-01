@@ -169,6 +169,37 @@ async fn the_scheduling_caller_reads_and_writes_only_its_lists_in(form: Form) {
     let seam = form.scheduling(&store).await;
     assert_eq!(seam.caller(), Caller::Scheduling);
     for k in under(SCHEDULING_WRITES.allowed) {
+        // A node's record is on the list, and under a rule of its own (#571, `node_record.rs`): written
+        // again as it is, on its revision, and neither made nor removed.
+        if k.as_str().starts_with("platform/nodes/") {
+            let record = serde_json::json!({
+                "metadata": {"name": "x", "scope": Scope::Platform, "uid": Uuid::from_u128(1)},
+                "spec": {"roles": []},
+                "status": {"phase": "active"},
+            });
+            let record: torngat_api::node::Node = serde_json::from_value(record).unwrap();
+            let record = serde_json::to_vec(&record).unwrap();
+            let made = seam.put(k.clone(), record.clone(), Precondition::None);
+            assert!(refused(made.await), "make {k}");
+            let on = store.put(k.clone(), record.clone(), Precondition::None);
+            let on = on.await.unwrap();
+            let on = seam.put(k.clone(), record.clone(), Precondition::Revision(on));
+            let revision = on.await.unwrap_or_else(|e| panic!("put {k}: {e}"));
+            let on = Condition::Revision {
+                key: k.clone(),
+                revision,
+            };
+            let put = Operation::Put {
+                key: k.clone(),
+                value: record,
+            };
+            seam.transact(Transaction::new(vec![on], vec![put]))
+                .await
+                .unwrap_or_else(|e| panic!("transact {k}: {e}"));
+            assert!(refused(seam.delete(k.clone(), Precondition::None).await));
+            store.delete(k.clone(), Precondition::None).await.unwrap();
+            continue;
+        }
         let rev = seam
             .put(k.clone(), b"1".to_vec(), Precondition::None)
             .await
@@ -288,6 +319,71 @@ async fn the_serving_caller_has_no_lead_no_barrier_and_no_pinned_write() {
     assert_eq!(store.get(&placed("s")).await.unwrap(), None);
     drop(over);
     store.shutdown().await.unwrap();
+}
+
+/// A write pinned to the lead is under the rule of a node's record too (#571; `node_record.rs`): of a
+/// node it writes whether the leader hears it, on the record's revision, and no role; it makes and
+/// removes none. Nothing of a refused one is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pinned_write_of_a_node_is_only_of_its_reachability() {
+    let at = || key("platform/nodes/n1");
+    let node = |roles: &[&str], reachability: serde_json::Value| {
+        let node = serde_json::json!({
+            "metadata": {"name": "n1", "scope": Scope::Platform, "uid": Uuid::from_u128(1)},
+            "spec": {"roles": roles},
+            "status": {"phase": "active", "reachability": reachability},
+        });
+        let node: torngat_api::node::Node = serde_json::from_value(node).unwrap();
+        serde_json::to_vec(&node).unwrap()
+    };
+    let none = serde_json::Value::Null;
+    let heard = serde_json::json!({"state": "online", "since": "2026-01-01T00:00:00Z"});
+    for form in [Form::Here, Form::There] {
+        let dir = TempDir::new().unwrap();
+        let store = open(dir.path()).await;
+        let seam = form.scheduling(&store).await;
+        let fence = Fence {
+            run: Run::new(),
+            view: 1,
+        };
+        seam.barrier(fence).await.unwrap();
+        let lead = lead(&seam).await;
+        let was = node(&["compute"], none.clone());
+        let was = store.put(at(), was, Precondition::None).await.unwrap();
+        let on = |revision| Condition::Revision {
+            key: at(),
+            revision,
+        };
+        let put = |value| Operation::Put { key: at(), value };
+        let other = || Operation::Put {
+            key: placed("a"),
+            value: b"1".to_vec(),
+        };
+        let writes = store.op_counts().1;
+        let reached = || put(node(&["compute"], heard.clone()));
+        for (conditions, write) in [
+            (vec![on(was)], put(node(&[], none.clone()))),
+            (
+                vec![on(was)],
+                put(node(&["compute", "controller"], heard.clone())),
+            ),
+            (vec![on(was)], Operation::Delete { key: at() }),
+            (vec![], reached()),
+        ] {
+            let txn = Transaction::new(conditions, vec![other(), write.clone()]);
+            let wrote = seam.transact_in(&lead, fence, txn).await;
+            assert!(refused(wrote), "{form:?}: {write:?}");
+        }
+        assert_eq!(store.op_counts().1, writes, "nothing sent");
+        let txn = Transaction::new(vec![on(was)], vec![other(), reached()]);
+        seam.transact_in(&lead, fence, txn).await.unwrap();
+        // A node that is only a condition, as of a placement, is no write of it.
+        let now = store.get(&at()).await.unwrap().unwrap().revision;
+        let txn = Transaction::new(vec![on(now)], vec![other()]);
+        seam.transact_in(&lead, fence, txn).await.unwrap();
+        drop(seam);
+        store.shutdown().await.unwrap();
+    }
 }
 
 /// Spec test 3 (fails first): a pinned write of view 1, its apply stalled, is in flight when the
@@ -842,6 +938,41 @@ async fn a_watch_over_the_socket_does_not_claim_its_progress_yet() {
     store.shutdown().await.unwrap();
 }
 
+/// `toward` gives each change that comes before the index is reached, in order, and never says
+/// `Reached` for an index the replica has not applied: `Late` at its time, the watch going on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_takes_the_changes_that_come_while_it_waits_for_an_index() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (_here, over) = two_forms(&store).await;
+    let prefixes = vec![prefix("compute/orgs")];
+    let mut watch = over.seam.watch_any(prefixes).await.unwrap();
+    let mut wrote = 0;
+    for i in 0..5 {
+        let key = Key::new("compute", ["orgs", &format!("t{i}")]).unwrap();
+        let put = store.put(key, b"1".to_vec(), Precondition::None);
+        wrote = put.await.unwrap();
+    }
+    let mut seen = Vec::new();
+    let by = tokio::time::Instant::now() + Duration::from_millis(500);
+    let last = loop {
+        match watch.toward(wrote + 1000, by).await {
+            crate::Toward::Change(change) => seen.push(change.unwrap().revision),
+            last => break last,
+        }
+    };
+    assert!(matches!(last, crate::Toward::Late), "{last:?}");
+    assert_eq!((seen.len(), seen.last()), (5, Some(&wrote)));
+    assert!(seen.is_sorted());
+    // The ask is still unanswered: the watch goes on all the same.
+    let key = Key::new("compute", ["orgs", "after"]).unwrap();
+    let put = store.put(key, b"1".to_vec(), Precondition::None);
+    let wrote = put.await.unwrap();
+    assert_eq!(watch.next().await.unwrap().revision, wrote);
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
 /// Spec test 10 (fails first): the scheduling caller asks whether a volume's key was destroyed and
 /// gets one bit back, the controller program's answer; without the answers given, and on a
 /// serving handle in either form, the question is refused and nobody is asked.
@@ -1210,11 +1341,15 @@ pub(super) async fn every_operation(
 /// leader: what reaches a trait object when the handle lets every call through.
 const REACHING_A_TRAIT: usize = 14;
 
+/// Those that more than one caller makes, each time but the first: a server certificate and a read
+/// behind the leader by three callers, a set by two.
+const ASKED_BY_MORE: usize = 5;
+
 /// Senior review M1 (fails first): a scheduling handle given every operation's trait object is
 /// refused each named operation and its read behind the leader, by the same list of calls its
 /// socket serves (`server::SCHEDULING_CALLS`): nothing is read or written, no trait object is
-/// called. A serving handle given the same is refused none by that list, and each trait's call
-/// reaches it.
+/// called. Handles of the three other callers given the same are between them refused none by
+/// those lists (#571), and each trait's call reaches it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scheduling_handle_is_refused_every_operation() {
     let dir = TempDir::new().unwrap();
@@ -1239,12 +1374,23 @@ async fn a_scheduling_handle_is_refused_every_operation() {
     }
     assert_eq!(store.op_counts(), counts, "nothing read or written");
     assert_eq!(given.calls(), 0, "no trait object called");
-    // The same list rules the serving handle: none of these is refused by it.
-    let serving = give(Seam::serving(store.clone(), None));
-    for (call, answer) in every_operation(&serving, &given, role).await {
-        assert!(!answer.contains("may not call"), "{call}: {answer}");
+    // The same lists rule the other handles: none of these is refused by all of them.
+    let mut refused: std::collections::BTreeSet<_> =
+        answers.iter().map(|(call, _)| *call).collect();
+    for (caller, role) in [
+        (Caller::Serving, role),
+        (Caller::Tenant, torngat_pki::ServerRole::Api),
+        (Caller::Platform, torngat_pki::ServerRole::Platform),
+    ] {
+        let seam = give(Seam::serving(store.clone(), None).of_caller(caller));
+        for (call, answer) in every_operation(&seam, &given, role).await {
+            if !answer.contains("may not call") {
+                refused.remove(call);
+            }
+        }
     }
-    assert_eq!(given.calls(), REACHING_A_TRAIT);
+    assert!(refused.is_empty(), "no caller may make: {refused:?}");
+    assert_eq!(given.calls(), REACHING_A_TRAIT + ASKED_BY_MORE);
     store.shutdown().await.unwrap();
 }
 

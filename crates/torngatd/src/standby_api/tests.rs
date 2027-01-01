@@ -28,7 +28,7 @@ fn leader(
     (ask, asked)
 }
 
-/// The certificate's files in the serving program's directory `data`, of the cluster CA `ca`.
+/// The certificate's files in the operators' program's directory `data`, of the cluster CA `ca`.
 fn files_in(data: &Path, ca: &Ca) -> Files {
     Files {
         dir: data.join("tls"),
@@ -306,14 +306,14 @@ async fn an_older_leader_means_no_api_said_once_a_minute() {
     assert!(rx.borrow().is_some(), "the one held was dropped");
 }
 
-/// Case 20: a member's API goes before its peer listener and its store. Since #144 S2-6e the API
-/// is its serving program's, whose unit systemd stops before the controller program's (it starts
+/// Case 20: a member's API goes before its peer listener and its store. Since #571 the API
+/// is its operators' program's, whose unit systemd stops before the controller program's (it starts
 /// after it), and the controller program stops that program's socket, then the peer listener,
 /// then the store (`Standby::stop`, in that order).
 #[test]
 fn the_api_stops_before_the_store() {
     let unit = include_str!(
-        "../../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-serve.service"
+        "../../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-platform.service"
     );
     let has = |line: &str, unit_name: &str| {
         unit.lines()
@@ -337,8 +337,8 @@ fn the_api_stops_before_the_store() {
 }
 
 /// A member that leaves removes its API key and certificate of a release before #144 S2-6e with
-/// its member directory. (Since then they are the serving program's, in a directory the
-/// controller program cannot open: the serving wipe removes them, S2-6f.)
+/// its member directory. (Since #571 they are the operators' program's, in a directory the
+/// controller program cannot open: that program's wipe removes them.)
 #[test]
 fn a_member_that_leaves_removes_its_api_key() {
     let data = tempfile::tempdir().unwrap();
@@ -418,7 +418,7 @@ async fn a_listener_that_cannot_open_is_tried_again() {
     .await
     .unwrap();
     let state = torngat_apiserver::AppState {
-        seam: torngat_seam::Seam::serving(store.clone(), None),
+        seam: torngat_seam::Seam::serving(store.clone(), None).for_operators(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
         ca_hash: torngat_pki::CaHash([0; 32]),
         cluster: torngat_store::ClusterUid::from_bytes([7; 16]),
@@ -434,7 +434,7 @@ async fn a_listener_that_cannot_open_is_tried_again() {
         places: torngat_apiserver::places::Places::default(),
         loads: torngat_apiserver::load::Loads::default(),
         formulas: torngat_apiserver::Formulas::default(),
-        scheduler: torngat_seam::SchedulerStatusHandle::default(),
+        on_nodes: torngat_seam::InstancesByNode::default(),
     };
     let ca = Ca::generate().unwrap();
     let client = {
@@ -514,12 +514,12 @@ async fn a_listener_that_cannot_open_is_tried_again() {
 }
 /// #144 8c, Q69 b: no request leaves while this member's own record does not learn (`adding`, as
 /// right after its join), and one goes out once it does. The member records say so (read through
-/// the handle since #144 S2-6e: `crate::serve::Members`): its own id, `learner` or `ready`, not
+/// the handle since #144 S2-6e: `crate::known_members`): its own id, `learner` or `ready`, not
 /// removed; another member's record counts for nothing, and records not read yet for no.
 #[tokio::test]
 async fn no_request_leaves_until_the_own_record_learns() {
     use torngat_api::node::MemberState::{Adding, Learner, Ready, Removed};
-    let roster = crate::serve::Members::default();
+    let roster = crate::known_members::Members::default();
     let own = |state| {
         let record = |id, state| {
             let r = torngat_members::Record {

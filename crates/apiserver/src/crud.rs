@@ -942,7 +942,7 @@ mod tests {
         use crate::storage::VOLUMES;
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Tenant, &store, dir.path());
         let scope = crate::handlers::project_scope("acme", "web").unwrap();
         let v1 = n("v1");
         let key = VOLUMES.key(&scope, &v1).unwrap();

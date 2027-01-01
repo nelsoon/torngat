@@ -1,90 +1,30 @@
 //! The liveness stream's server: the serving program's side (`Heard.Listen`).
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Request, Response, Status};
 use torngat_proto::heard::{MAX_NODES, REPLACED, v1};
 use uuid::Uuid;
 
-use super::{MAX_STATES_A_SECOND, TIMING, Table, Timing, checked, stamp};
-use crate::SchedulerStatusHandle;
+use super::{TIMING, Table, Timing, stamp};
 use crate::local::{self, warns};
 use crate::server::{RELEASE, Socket};
 
-/// What a server knows of its calls ([`Server::calls`], #144 S2-8c): whether a scheduling program
-/// is there, apart from whether it is given the table.
-#[derive(Debug, Clone, Default)]
-pub struct Calls {
-    /// The number of the last call: a newer one replaces the older.
-    number: u64,
-    /// A call is open, also one before its `opened`.
-    pub open: bool,
-    /// When the last call came: its beginning.
-    began: Option<Instant>,
-    /// When a scheduling program was last seen to stay: the end of the last call that lived for
-    /// [`Timing::away_after`], or that ended for a gap of the table (the server's doing, however
-    /// soon). A shorter call does not move it, so a program that ends again and again after it
-    /// called is away.
-    pub last: Option<Instant>,
-    /// Since when no call was given the table, because it may have missed a heartbeat
-    /// ([`Table::since`]): from the first call ended for it until a call's `opened`.
-    pub withheld: Option<Instant>,
-}
-
-impl Calls {
-    /// A call came at `now`, in place of the one open, if any, which ends: its number.
-    pub fn came(&mut self, now: Instant, away_after: std::time::Duration) -> u64 {
-        if self.open {
-            self.ended(self.number, now, false, away_after);
-        }
-        self.number += 1;
-        (self.open, self.began) = (true, Some(now));
-        self.number
-    }
-
-    /// Call `call` ended at `now`, for a gap of the table if `gap`; whether it was the one open (a
-    /// newer one in its place stays).
-    pub fn ended(
-        &mut self,
-        call: u64,
-        now: Instant,
-        gap: bool,
-        away_after: std::time::Duration,
-    ) -> bool {
-        if self.number != call {
-            return false;
-        }
-        self.open = false;
-        let lived = self.began.map(|b| now.saturating_duration_since(b));
-        if gap || lived.is_some_and(|l| l >= away_after) {
-            self.last = Some(now);
-        }
-        if gap {
-            self.withheld.get_or_insert(now);
-        }
-        true
-    }
-}
-
-/// The serving program's side of the liveness stream: its table, and where the scheduler's state
-/// is shown.
+/// The serving program's side of the liveness stream: its table.
 pub struct Server {
     table: Arc<dyn Table>,
-    shown: SchedulerStatusHandle,
     timing: Timing,
     /// The release the call must name: [`RELEASE`].
     release: &'static str,
-    calls: tokio::sync::watch::Sender<Calls>,
+    /// The number of the last call: a newer one replaces the older.
+    calls: tokio::sync::watch::Sender<u64>,
     /// When a call last read the whole table ([`Timing::open_every`]).
     read: Mutex<Option<Instant>>,
     stopping: tokio::sync::watch::Sender<bool>,
-    /// When states that failed their checks were last warned of.
-    warned: Mutex<Option<Instant>>,
     /// When a call ended at a gap was last warned of.
     warned_gap: Mutex<Option<Instant>>,
 }
@@ -96,17 +36,15 @@ impl std::fmt::Debug for Server {
 }
 
 impl Server {
-    /// A server of `table`, showing the scheduler's state its call says in `shown`.
-    pub fn new(table: Arc<dyn Table>, shown: SchedulerStatusHandle) -> Self {
+    /// A server of `table`.
+    pub fn new(table: Arc<dyn Table>) -> Self {
         Self {
             table,
-            shown,
             timing: TIMING,
             release: RELEASE,
             calls: tokio::sync::watch::Sender::default(),
             read: Mutex::new(None),
             stopping: tokio::sync::watch::Sender::new(false),
-            warned: Mutex::new(None),
             warned_gap: Mutex::new(None),
         }
     }
@@ -123,11 +61,6 @@ impl Server {
     pub(super) fn with_release(mut self, release: &'static str) -> Self {
         self.release = release;
         self
-    }
-
-    /// What it knows of its calls, now and at each change.
-    pub fn calls(&self) -> tokio::sync::watch::Receiver<Calls> {
-        self.calls.subscribe()
     }
 
     /// Serves `socket` (bound with [`Socket::bind_named`] and [`super::SOCKET_NAME`] for the
@@ -149,36 +82,6 @@ impl Server {
         local::serve(socket, router, stopping, stop).await
     }
 
-    /// A new call, in place of the one open: its number. Nothing is shown until it says a state:
-    /// the state shown was the replaced call's.
-    fn attach(&self) -> u64 {
-        let mut call = 0;
-        self.calls.send_modify(|c| {
-            call = c.came(Instant::now(), self.timing.away_after);
-            // Under the calls' lock, as `show` reads it.
-            self.shown.set(None);
-        });
-        call
-    }
-
-    /// Call `call` ended, for a gap of the table if `gap`: nothing is shown, unless a newer call
-    /// is open in its place.
-    fn detach(&self, call: u64, gap: bool) {
-        self.calls.send_if_modified(|c| {
-            let mine = c.ended(call, Instant::now(), gap, self.timing.away_after);
-            if mine {
-                self.shown.set(None);
-            }
-            mine
-        });
-    }
-
-    /// Call `call` was given the whole table.
-    fn gave(&self, call: u64) {
-        self.calls
-            .send_if_modified(|c| c.number == call && c.withheld.take().is_some());
-    }
-
     /// Waits until the whole table may be read again: one reading each [`Timing::open_every`], for
     /// however many calls. A call replaced while it waits reads nothing and holds up no other.
     async fn may_read(&self) {
@@ -195,22 +98,6 @@ impl Server {
                 wait
             };
             tokio::time::sleep(wait).await;
-        }
-    }
-
-    /// Shows `status` if `call` is still the call open.
-    fn show(&self, call: u64, status: Option<torngat_api::node::SchedulerStatus>) {
-        // Read under the calls' lock: a newer call cannot attach meanwhile.
-        let calls = self.calls.borrow();
-        if calls.number == call {
-            self.shown.set(status);
-        }
-    }
-
-    /// Warns of a state that failed its checks, at most once a minute.
-    fn warn(&self, why: super::Unchecked) {
-        if warns(&self.warned) {
-            tracing::warn!(error = %why, "the scheduling program said a state that fails its checks: not shown");
         }
     }
 }
@@ -234,7 +121,7 @@ fn batch(nodes: &[(Uuid, Instant)]) -> v1::Hears {
     }
 }
 
-/// Why the table's side of a call ended.
+/// Why a call's answers ended.
 enum Down {
     /// The transport did not take a message in time.
     NotTaken,
@@ -280,12 +167,12 @@ async fn send_nodes(
 }
 
 impl Server {
-    /// The table's side of call `call`: `opening`, the whole table (no sooner than
+    /// What a call answers on `tx`: `opening`, the whole table (no sooner than
     /// [`Server::may_read`] lets it), `opened`, then a batch every [`Timing::batch_every`], each
     /// built once the last one was taken. The table is asked since when it listens before it is
     /// read for the opening, and again after each reading and before `opened`: a gap ends the
     /// call before anything read after it is sent as heard without one.
-    async fn down(&self, call: u64, tx: mpsc::Sender<Result<v1::Hears, Status>>) -> Down {
+    async fn down(&self, tx: mpsc::Sender<Result<v1::Hears, Status>>) -> Down {
         let marker = |m| v1::Hears { message: Some(m) };
         let (table, within) = (&*self.table, self.timing.take_within);
         let sent = async {
@@ -297,7 +184,6 @@ impl Server {
             send_nodes(&tx, &all, within).await?;
             unbroken(table, since)?;
             send(&tx, marker(Message::Opened(v1::Unit {})), within).await?;
-            self.gave(call);
             let mut every = tokio::time::interval(self.timing.batch_every);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             every.tick().await;
@@ -314,43 +200,6 @@ impl Server {
             Err(d) => d,
         }
     }
-
-    /// The scheduling program's side of call `call`: each state, checked and shown; it ends the
-    /// call when it ends or fails, or with `RESOURCE_EXHAUSTED` past [`MAX_STATES_A_SECOND`].
-    async fn up(&self, call: u64, mut says: Streaming<v1::Says>) -> Option<Status> {
-        let mut last: VecDeque<Instant> = VecDeque::with_capacity(MAX_STATES_A_SECOND);
-        loop {
-            let said = match says.message().await {
-                Ok(Some(s)) => s,
-                Ok(None) => return None,
-                Err(s) => return Some(s),
-            };
-            let now = Instant::now();
-            if last.len() == MAX_STATES_A_SECOND {
-                if last
-                    .front()
-                    .is_some_and(|t| now.duration_since(*t) < std::time::Duration::from_secs(1))
-                {
-                    tracing::warn!(
-                        "the scheduling program said more than {MAX_STATES_A_SECOND} states a \
-                         second: its liveness stream is ended"
-                    );
-                    return Some(Status::resource_exhausted(format!(
-                        "more than {MAX_STATES_A_SECOND} states a second"
-                    )));
-                }
-                last.pop_front();
-            }
-            last.push_back(now);
-            let Some(v1::says::Message::State(state)) = said.message else {
-                return Some(Status::invalid_argument("a message left unset"));
-            };
-            match checked(state, time::OffsetDateTime::now_utc()) {
-                Ok(status) => self.show(call, status),
-                Err(why) => self.warn(why),
-            }
-        }
-    }
 }
 
 #[tonic::async_trait]
@@ -358,24 +207,25 @@ impl v1::heard_server::Heard for Listens {
     type ListenStream = ReceiverStream<Result<v1::Hears, Status>>;
 
     /// One call, in place of the one open: its head is answered at once and a task holds it until
-    /// it ends (the table's side or the scheduling program's ends it, a newer call replaces it,
-    /// `ABORTED`, or the server stops). Nothing is shown once it ended, unless a newer call
-    /// replaced it.
+    /// it ends (the table's side ends it, the scheduling program goes away, a newer call replaces
+    /// it, `ABORTED`, or the server stops).
     async fn listen(
         &self,
-        r: Request<Streaming<v1::Says>>,
+        _: Request<v1::ListenRequest>,
     ) -> Result<Response<Self::ListenStream>, Status> {
         let server = self.0.clone();
-        let call = server.attach();
-        let says = r.into_inner();
+        let mut call = 0;
+        server.calls.send_modify(|c| {
+            *c += 1;
+            call = *c;
+        });
         let (tx, rx) = mpsc::channel(1);
         let mut calls = server.calls.subscribe();
         let mut stopping = server.stopping.subscribe();
         tokio::spawn(async move {
             let ended = tx.clone();
-            let mut gap = false;
             let status = tokio::select! {
-                d = server.down(call, tx) => match d {
+                d = server.down(tx) => match d {
                     Down::NotTaken => {
                         tracing::warn!("the scheduling program took no message of its liveness \
                             stream in time: the stream is ended");
@@ -383,7 +233,6 @@ impl v1::heard_server::Heard for Listens {
                     }
                     Down::Gone => None,
                     Down::Gap => {
-                        gap = true;
                         if warns(&server.warned_gap) {
                             tracing::warn!("heartbeats may be missed: the scheduling program gets \
                                 no liveness stream until none is (said at most once a minute)");
@@ -391,11 +240,10 @@ impl v1::heard_server::Heard for Listens {
                         Some(Status::unavailable("heartbeats may be missed: call again"))
                     }
                 },
-                s = server.up(call, says) => s,
-                _ = calls.wait_for(|c| c.number != call) => Some(Status::aborted(REPLACED)),
+                () = ended.closed() => None,
+                _ = calls.wait_for(|c| *c != call) => Some(Status::aborted(REPLACED)),
                 _ = stopping.wait_for(|s| *s) => None,
             };
-            server.detach(call, gap);
             // Sent, so that a replaced client knows it was (and does not call again), if its
             // reader takes it in time.
             if let Some(s) = status {

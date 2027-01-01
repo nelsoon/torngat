@@ -60,6 +60,8 @@ struct Serves {
     /// The run of the controller program it is: the same at each start, unless a test starts
     /// another ([`OverSocket::start_another_run`]).
     program: Program,
+    /// Whether the watches hold their changes back ([`OverSocket::hold_groups`]).
+    hold_groups: tokio::sync::watch::Sender<bool>,
 }
 
 /// A server running, stopped when its sender is dropped.
@@ -83,7 +85,8 @@ impl Serves {
             self.ca_pem.clone(),
             self.program,
         )
-        .unwrap();
+        .unwrap()
+        .with_hold_groups(self.hold_groups.subscribe());
         let (relay, serving) = (server.relay(), server.serving());
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.serve(socket, async {
@@ -190,6 +193,7 @@ pub async fn over_socket(
         ca_pem,
         dir,
         program: Program::new(Mode::Services),
+        hold_groups: tokio::sync::watch::Sender::new(false),
     };
     let server = serves.start();
     serves.lead_to(&serves.dir);
@@ -204,6 +208,13 @@ pub async fn over_socket(
 }
 
 impl OverSocket {
+    /// Has the watches opened from now on bring no change of their own accord (`hold`), as when they
+    /// are behind the answers of the calls beside them, or as they come again. Held, a change comes only
+    /// before a mark that covers it: one the reader asked for, or that of a write of its connection.
+    pub fn hold_groups(&self, hold: bool) {
+        self.serves.hold_groups.send_replace(hold);
+    }
+
     /// Stops the server and waits until it ended: the client's connection is lost. The controller
     /// program is still there, as one that stalls: a connection made meanwhile is closed.
     pub async fn stop_server(&mut self) {
@@ -295,13 +306,10 @@ type Served = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
 /// admitting the test's own user, started and stopped by the test (#144 S2-8a).
 pub struct HeardOverSocket {
     table: Arc<dyn crate::heard::Table>,
-    shown: crate::SchedulerStatusHandle,
     timing: crate::heard::Timing,
     dir: PathBuf,
     /// Its stop, and its task.
     running: Option<(oneshot::Sender<()>, Served)>,
-    /// What the server last started knows of its calls.
-    calls: Option<tokio::sync::watch::Receiver<crate::heard::Calls>>,
     _root: tempfile::TempDir,
 }
 
@@ -314,24 +322,17 @@ impl std::fmt::Debug for HeardOverSocket {
 }
 
 impl HeardOverSocket {
-    /// A server of `table` that shows the scheduler's state in `shown`, with `timing`; not
-    /// started.
-    pub fn new(
-        table: Arc<dyn crate::heard::Table>,
-        shown: crate::SchedulerStatusHandle,
-        timing: crate::heard::Timing,
-    ) -> Self {
+    /// A server of `table` with `timing`; not started.
+    pub fn new(table: Arc<dyn crate::heard::Table>, timing: crate::heard::Timing) -> Self {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("heard");
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
         Self {
             table,
-            shown,
             timing,
             dir,
             running: None,
-            calls: None,
             _root: root,
         }
     }
@@ -357,19 +358,12 @@ impl HeardOverSocket {
         let uid = rustix::process::geteuid().as_raw();
         let gid = rustix::process::getegid().as_raw();
         let socket = Socket::bind_named(&self.dir, crate::heard::SOCKET_NAME, gid, uid).unwrap();
-        let server = crate::heard::Server::new(self.table.clone(), self.shown.clone())
-            .with_timing(self.timing);
-        self.calls = Some(server.calls());
+        let server = crate::heard::Server::new(self.table.clone()).with_timing(self.timing);
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.serve(socket, async {
             let _ = stopped.await;
         }));
         self.running = Some((stop, task));
-    }
-
-    /// What the server last started knows of its calls.
-    pub fn calls(&self) -> tokio::sync::watch::Receiver<crate::heard::Calls> {
-        self.calls.clone().unwrap()
     }
 
     /// Stops it and waits until it ended: its call ends.
@@ -378,6 +372,23 @@ impl HeardOverSocket {
             let _ = stop.send(());
             let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
         }
+    }
+}
+
+/// What a scheduling program says of its scheduler, without its socket: the word of one call on
+/// [`crate::SchedulerSays`], which ends when this is dropped.
+#[derive(Debug)]
+pub struct SaidScheduler(crate::scheduler_state::Call);
+
+impl SaidScheduler {
+    /// A new call on `says`.
+    pub fn on(says: &crate::SchedulerSays) -> Self {
+        Self(says.came())
+    }
+
+    /// Says `state`; `None`: its scheduler does not lead.
+    pub fn set(&self, state: Option<torngat_api::node::SchedulerStatus>) {
+        self.0.said(crate::wire::Wire::to_wire(state));
     }
 }
 

@@ -12,7 +12,7 @@
 //! its place until then; a read stops.
 //!
 //! A server serves one caller, the one of the handle it is given: the serving program's, a side's
-//! of the API (#571: [`TENANT_CALLS`], [`PLATFORM_CALLS`]; the second has no socket yet) or, since
+//! of the API (#571: [`TENANT_CALLS`], [`PLATFORM_CALLS`]) or, since
 //! S2-5d-3, the scheduling program's, with its own list of calls ([`SCHEDULING_CALLS`]: the store's
 //! shared calls and its four of its own) and its own bounds ([`crate::bounds::Bounds::of`]). The
 //! fence of its barriers and pinned writes is the handle's, as every rule.
@@ -86,16 +86,15 @@ const SHARED_CALLS: &[&str] = store_calls![
     "View",
 ];
 
-/// The calls the serving program may make (`seam.proto`): every call of `Store`, every
-/// operation, and since protocol 6 the two services asked the other way, the boot attestation's relay
-/// and its state.
+/// The calls the serving program may make (`seam.proto`): the shared calls of `Store` with the two
+/// reads behind the leader of a member that does not lead, the operations that a node's request asks
+/// (#571: the API's went with it), and the two services asked the other way, the boot attestation's
+/// relay and its state.
 pub const SERVING_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
-    API_CALLS,
+    store_calls!["ApplyReadIndex", "ReadBehindLeader"],
     operations![
         "VolumeDestroyKey",
-        "NodeRenewalToken",
-        "NodeRemove",
         "NodeRenewCertificate",
         "MemberFirstCertificates",
         "JoinFileKey",
@@ -105,21 +104,6 @@ pub const SERVING_CALLS: &[&[&str]] = &[
         "JoinRenewWithToken",
         "ServerCertificate",
         "VolumeKey",
-        "BackupMake",
-        "MembersCreate",
-        "MembersMarkRemoving",
-        "MembersRenew",
-        "MembersSetAddress",
-        "MembersMakeController",
-        "MembersEndWait",
-        "AdminKeysReplace",
-        "LevelHold",
-        "ProjectEnd",
-        "UidNew",
-        "SchedulerState",
-        "QuotaUse",
-        "ProviderSealSecret",
-        "ProviderOpenSecret",
     ],
     &[
         "/torngat.seam.v1.Relay/ProveBoot",
@@ -463,7 +447,7 @@ pub struct Server {
     pause_watch: Option<Arc<tests::Pause>>,
     /// Tests: while it holds `true`, each watch's task sends no group of its own accord, only
     /// those a mark drains.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     hold_groups: Option<tokio::sync::watch::Receiver<bool>>,
     /// Tests: the queue of the last backup's answer, to see it dropped.
     #[cfg(test)]
@@ -520,7 +504,7 @@ impl Server {
             call_within: CALL_WITHIN,
             #[cfg(test)]
             pause_watch: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             hold_groups: None,
             #[cfg(test)]
             last_backup: Arc::default(),
@@ -593,8 +577,8 @@ impl Server {
 
     /// The same, each watch's task sending no group of its own accord while `hold` is `true`
     /// (tests).
-    #[cfg(test)]
-    fn with_hold_groups(mut self, hold: tokio::sync::watch::Receiver<bool>) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn with_hold_groups(mut self, hold: tokio::sync::watch::Receiver<bool>) -> Self {
         self.hold_groups = Some(hold);
         self
     }
@@ -642,6 +626,17 @@ impl Server {
         let shared = Arc::new(self);
         let stopping = shared.clone();
         let conns = shared.conns.clone();
+        // The scheduling socket's server follows the lead for what is shown without a scheduling
+        // program ([`crate::SchedulerSays`]).
+        let seam = shared.seam.clone();
+        let follows = async move {
+            match seam.scheduler_says() {
+                Some(says) if seam.caller() == Caller::Scheduling => {
+                    says.follow(|| seam.view().believes_leader()).await
+                }
+                _ => std::future::pending().await,
+            }
+        };
         let operations =
             v1::operations_server::OperationsServer::new(operations::Ops(shared.clone()))
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
@@ -688,6 +683,7 @@ impl Server {
         let ended = tokio::select! {
             r = &mut serve => Some(r),
             _ = stopped.wait_for(|s| *s) => None,
+            never = follows => match never {},
         };
         let until = tokio::time::Instant::now() + grace;
         let served = match ended {
@@ -1144,7 +1140,7 @@ impl v1::store_server::Store for Handler {
                         view: self.view(),
                         stopping: self.0.stopping.subscribe(),
                         _place: place,
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-util"))]
                         hold_groups: self.0.hold_groups.clone(),
                     }
                     .run(),

@@ -301,6 +301,11 @@ impl ControlService {
             index.tell_members(uid);
         }
         index.follow_leader(ctl.leader.clone());
+        let on = index.clone();
+        ctl.on_nodes.told_by(move |nodes| {
+            let on = on.clone();
+            async move { on.instances_on(&nodes).await }
+        });
         #[cfg(any(test, feature = "test-util"))]
         ctl.note_index(&index);
         // The product's budget follows the setting through the index (#158); a test may fix
@@ -684,6 +689,10 @@ type UploadStream = Pin<Box<dyn Stream<Item = Result<UploadChunk, Status>> + Sen
 type SyncDownStream = Pin<Box<dyn Stream<Item = Result<SyncDown, Status>> + Send>>;
 type ConsoleStream = Pin<Box<dyn Stream<Item = Result<ConsoleDown, Status>> + Send>>;
 type RequestStream = Pin<Box<dyn Stream<Item = Result<NodeRequest, Status>> + Send>>;
+
+/// How long after a node ended a console's stream its link is looked at. An agent that ends all its
+/// streams does so in one moment and on one connection, but this one may be seen before the link's.
+const LINK_SETTLE: Duration = Duration::from_millis(200);
 
 /// How often an open `Requests` stream re-checks that its node is still enrolled.
 const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
@@ -1127,53 +1136,17 @@ impl Control for ControlService {
         let image = image
             .filter(may)
             .ok_or_else(|| Status::permission_denied("the image is not imported by this node"))?;
-        let elsewhere = self.ctl.project_uploads.as_ref();
-        if let Some(from) = elsewhere.filter(|from| from.keeps(&scope)) {
-            let limits = images::settings(&self.ctl.seam).await.map_err(internal)?;
-            let most = limits.max_image_gib.saturating_mul(1 << 30);
-            // Answered at once: the wait for a turn is the stream's, which no limit of the call
-            // cuts.
-            let reading = from.read(me.uid, &scope, &image, r.offset, most);
-            return Ok(Response::new(Box::pin(
-                reading.map_err(upload_unread)?.map(|part| {
-                    let chunk = part.map(|data| UploadChunk { data });
-                    chunk.map_err(upload_unread)
-                }),
-            )));
-        }
-        let uploads = self
-            .ctl
-            .uploads
-            .clone()
+        let uploads = (self.ctl.uploads.as_ref())
             .ok_or_else(|| Status::unavailable("this controller keeps no uploads"))?;
-        let mut file = uploads.open(uid, r.offset).await.map_err(|e| {
-            tracing::warn!(image = %uid, error = %e, "cannot open an upload");
-            Status::failed_precondition("the upload is not there")
-        })?;
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                match file.read(&mut buf).await {
-                    Ok(0) => return,
-                    Ok(n) => {
-                        let chunk = UploadChunk {
-                            data: buf[..n].to_vec(),
-                        };
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(internal(e))).await;
-                        return;
-                    }
-                }
-            }
-        });
+        let limits = images::settings(&self.ctl.seam).await.map_err(internal)?;
+        let most = limits.max_image_gib.saturating_mul(1 << 30);
+        // Answered at once: the wait for a turn is the stream's, which no limit of the call cuts.
+        let reading = uploads.read(me.uid, &scope, &image, r.offset, most);
         Ok(Response::new(Box::pin(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
+            reading.map_err(upload_unread)?.map(|part| {
+                let chunk = part.map(|data| UploadChunk { data });
+                chunk.map_err(upload_unread)
+            }),
         )))
     }
 
@@ -1185,6 +1158,7 @@ impl Control for ControlService {
         req: Request<tonic::Streaming<ConsoleUp>>,
     ) -> Result<Response<Self::ConsoleStream>, Status> {
         use crate::links::{CONSOLE_CHUNK, ConsoleSession};
+        use torngat_seam::channel::consoles::Cut;
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let cert = client_cert(&req)?;
         let mut up = req.into_inner();
@@ -1200,20 +1174,30 @@ impl Control for ControlService {
             .ok_or_else(|| Status::not_found("no such console session"))?;
         let (input, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let (output_tx, output) = tokio::sync::mpsc::channel(64);
+        let cut = Cut::unless_the_node_ends_it();
+        let links = self.ctl.links.clone();
+        let link = links.stream_of(me.uid);
         waiting
-            .send(ConsoleSession { input, output })
+            .send(ConsoleSession {
+                input,
+                output,
+                cut: cut.clone(),
+            })
             .map_err(|_| Status::aborted("the console session was given up"))?;
         let seam = self.ctl.seam.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         // Each direction on its own: a slow end never stops the other one, nor the checks.
         tokio::spawn(async move {
+            // Whether the node ended the stream.
             let output = async {
                 // Waits while the client is slow: then the node closes the session.
-                while let Ok(Some(m)) = up.message().await {
+                while let Ok(m) = up.message().await {
+                    let Some(m) = m else { return true };
                     if m.data.len() > CONSOLE_CHUNK || output_tx.send(m.data).await.is_err() {
-                        return;
+                        break;
                     }
                 }
+                false
             };
             let typed = async {
                 while let Some(data) = input_rx.recv().await {
@@ -1222,10 +1206,22 @@ impl Control for ControlService {
                     }
                 }
             };
-            tokio::select! {
-                () = output => {}
-                () = typed => {}
-                e = revoked(&seam, &me, &cert) => { send_bounded(&tx, Err(e)).await; }
+            let ended = tokio::select! {
+                ended = output => ended,
+                () = typed => false,
+                e = revoked(&seam, &me, &cert) => {
+                    send_bounded(&tx, Err(e)).await;
+                    false
+                }
+            };
+            // The end of the stream is no proof that the node ended the session: tonic reads one that
+            // was only dropped (reset with CANCEL) as ended too, and an agent that stops or leaves this
+            // controller ends all its streams. Only its link, gone too then, tells them apart.
+            if ended {
+                tokio::time::sleep(LINK_SETTLE).await;
+                if link.is_some() && links.stream_of(me.uid) == link {
+                    cut.ended_by_the_node();
+                }
             }
         });
         Ok(Response::new(Box::pin(

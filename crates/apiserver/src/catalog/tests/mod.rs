@@ -91,7 +91,7 @@ async fn the_catalog_says_nothing_of_what_is_no_item() {
         let st = testing::state(&store, dir.path());
         fill(&st, all).await;
         testing::write_project(&store, "acme", "web").await;
-        apps.push(crate::router(st));
+        apps.push(testing::both_sides(st));
         open.push((store, dir));
     }
     let items: Vec<_> = (0..THERE).filter(|i| is_item(*i)).map(name_of).collect();

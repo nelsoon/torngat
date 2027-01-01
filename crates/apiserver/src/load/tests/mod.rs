@@ -196,7 +196,7 @@ impl Env {
         let dir = tempfile::tempdir().unwrap();
         let store = testing::open_store(dir.path()).await;
         testing::write_project(&store, "acme", "web").await;
-        let st = testing::state(&store, dir.path());
+        let st = testing::state_of(Side::Tenant, &store, dir.path());
         let acme = uid(&store, &org()).await;
         let e = Self {
             st,
@@ -212,6 +212,19 @@ impl Env {
         )
         .await;
         e
+    }
+
+    /// The state as the operators' program has it: `st` is the customers'.
+    fn operators(&self) -> crate::AppState {
+        testing::given_to(Side::Platform, self.st.clone())
+    }
+
+    /// The state as the program that serves `on` has it.
+    fn st_on(&self, on: &Scope) -> crate::AppState {
+        match on {
+            Scope::Platform => self.operators(),
+            _ => self.st.clone(),
+        }
     }
 
     async fn put(&self, key: &str, value: Value) {
@@ -251,6 +264,13 @@ impl Env {
         self.call_on(None, true, evaluator, method, uri, body).await
     }
 
+    /// Both sides of the API, each on its own handle, their requests decided by `evaluator`.
+    fn app(&self, evaluator: Arc<dyn Evaluator>) -> axum::Router {
+        testing::both_sides_by(self.st.clone(), |side, st| {
+            crate::router_for(Some(side), st, evaluator.clone())
+        })
+    }
+
     /// The answer of the side `only` to the request `method uri body` of the administrator, or of a
     /// caller without a `key`, decided by `evaluator`.
     async fn call_on(
@@ -262,7 +282,13 @@ impl Env {
         uri: &str,
         body: Value,
     ) -> (StatusCode, axum::http::HeaderMap, String) {
-        let app = crate::router_for(only, self.st.clone(), Arc::new(evaluator));
+        let app = match only {
+            Some(side) => {
+                let st = testing::given_to(side, self.st.clone());
+                crate::router_for(only, st, Arc::new(evaluator))
+            }
+            None => self.app(Arc::new(evaluator)),
+        };
         let caller = if key {
             testing::admin()
         } else {
@@ -833,10 +859,8 @@ async fn a_role_binding_of_a_custom_role_gives_nothing_and_stops_no_other() {
 
     let told = async |who: &As, on: &Scope| {
         let user = Who::User(who.0.clone());
-        let read =
-            e.st.loads
-                .read(&e.st.seam, &user, on, None, false, None)
-                .await;
+        let st = e.st_on(on);
+        let read = st.loads.read(&st.seam, &user, on, None, false, None).await;
         let read = read.unwrap();
         let damaged = who.damaged(&read.facts).into_iter();
         damaged

@@ -261,20 +261,48 @@ async fn shown(
             .and_then(|node| node.status.compute.and_then(|c| c.removal)),
         None => None,
     };
-    let holders = holders(st).await?.remove(n).unwrap_or_default();
+    let held = holders(st, vec![n.clone()]).await?.remove(n);
+    let holders = held.unwrap_or_default();
     let mut e = removal::compute_shown(r, reported, holders, now)
         .ok_or_else(|| ApiError::Internal(format!("node {n}: a removal of compute not shown")))?;
     e.node = Some(n.clone());
     Ok(Json(e))
 }
 
-/// The instances assigned to each node, as holders of a removal of `compute`: by the node's id
-/// (#181), so an instance that only names the node (on no node) holds none. The instances are
+/// The instances assigned to each node, as holders of a removal of `compute`.
+pub(crate) type Holders = BTreeMap<Name, Vec<RemovalHolder>>;
+
+/// The instances assigned to each of `nodes`, as holders of a removal of `compute`: by the node's id
+/// (#181), so an instance that only names the node (on no node) holds none. From the index that this
+/// controller keeps for its nodes, so that what it costs does not grow with the cluster; where there is
+/// none that can tell, from the store ([`all_holders`]).
+pub(crate) async fn holders(st: &AppState, nodes: Vec<Name>) -> Result<Holders, ApiError> {
+    if nodes.is_empty() {
+        return Ok(Holders::new());
+    }
+    let Some(on) = st.on_nodes.on(nodes).await else {
+        return all_holders(st).await;
+    };
+    let of = |p: &torngat_seam::Placed| holder(&p.key, p.has_disks);
+    let on = on.into_iter();
+    Ok(on.map(|(n, p)| (n, p.iter().map(of).collect())).collect())
+}
+
+/// The instance stored at `key`, as its key says (#571): an operator stops what is named here.
+fn holder(key: &torngat_store::Key, disks: bool) -> RemovalHolder {
+    let instance = match record::place::<Instance>(key) {
+        Some((Scope::Project { org, project }, name)) => format!("{org}/{project}/{name}"),
+        _ => key.as_str().to_owned(),
+    };
+    RemovalHolder { instance, disks }
+}
+
+/// [`holders`] of every node, by a read of every instance of the cluster. The instances are
 /// read first, then the nodes: an instance placed on a node removed and joined again after a node
 /// read made first would hold nothing on its new record. A node record that does not decode
 /// fails the whole listing on purpose ([`super::nodes::node_uids`]): no holder is shown, or
 /// missed, from a partial reading.
-pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalHolder>>, ApiError> {
+async fn all_holders(st: &AppState) -> Result<Holders, ApiError> {
     let instances = torngat_store::Prefix::new("compute", ["orgs"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     let found = std::sync::Mutex::new(Vec::new());
@@ -282,22 +310,14 @@ pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalH
         if let (Some(node), Some(uid), Ok(mut f)) =
             (i.status.node.as_ref(), i.status.node_uid, found.lock())
         {
-            // As its key says (#571): an operator stops what is named here.
-            let path = match record::place::<Instance>(k) {
-                Some((Scope::Project { org, project }, name)) => format!("{org}/{project}/{name}"),
-                _ => k.as_str().to_owned(),
-            };
-            let holder = RemovalHolder {
-                instance: path,
-                disks: i.spec.boot_disk.is_some() || !i.spec.disks.is_empty(),
-            };
-            f.push((node.clone(), uid, holder));
+            let disks = i.spec.boot_disk.is_some() || !i.spec.disks.is_empty();
+            f.push((node.clone(), uid, holder(k, disks)));
         }
         false
     })
     .await?;
     let uids = super::nodes::node_uids(st).await?;
-    let mut by_node = BTreeMap::<Name, Vec<RemovalHolder>>::new();
+    let mut by_node = Holders::new();
     let found = found
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -309,17 +329,33 @@ pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalH
     Ok(by_node)
 }
 
+/// The holders ([`holders`]) of those of `nodes` whose removal of `compute` is not over, by its record
+/// among `records`: read once for a whole page, after its records.
+pub(crate) async fn holders_among(
+    st: &AppState,
+    records: &NodeRecords,
+    nodes: impl IntoIterator<Item = &Name>,
+) -> Result<Holders, ApiError> {
+    let mut held = Vec::new();
+    for n in nodes {
+        let key = removal::removal_key(n, Role::Compute).map_err(member_err)?;
+        let removal = records.get(&key).map(removal::decode_removal);
+        if removal.is_some_and(|r| r.is_ok_and(|r| !r.is_over())) {
+            held.push(n.clone());
+        }
+    }
+    holders(st, held).await
+}
+
 /// The removal of `compute` of `node` that is not over, as its `status.role_removals` shows it
 /// (without the node named), from its removal record (of `records`), its report and the instances
-/// on it; one whose record cannot be read is shown with why (`error`), and decides nothing. `read`
-/// holds the instances by node once read (by the first entry that needs them, for a whole list of
-/// nodes).
-pub(crate) async fn compute_entry(
-    st: &AppState,
+/// on it, taken from `holders` ([`holders_among`]); one whose record cannot be read is shown with why
+/// (`error`), and decides nothing.
+pub(crate) fn compute_entry(
     node: &Node,
     now: OffsetDateTime,
     records: &NodeRecords,
-    read: &mut Option<BTreeMap<Name, Vec<RemovalHolder>>>,
+    holders: &mut Holders,
 ) -> Result<Option<RoleRemoval>, ApiError> {
     let n = &node.metadata.name;
     let key = removal::removal_key(n, Role::Compute).map_err(member_err)?;
@@ -332,10 +368,7 @@ pub(crate) async fn compute_entry(
         Err(_) => return Ok(Some(unreadable(&key))),
     };
     let reported = node.status.compute.as_ref().and_then(|c| c.removal);
-    if read.is_none() {
-        *read = Some(holders(st).await?);
-    }
-    let held = read.as_mut().and_then(|h| h.remove(n)).unwrap_or_default();
+    let held = holders.remove(n).unwrap_or_default();
     Ok(removal::compute_shown(&r, reported, held, now))
 }
 
@@ -515,15 +548,12 @@ pub(crate) async fn list(
         .iter()
         .map(|(k, v)| (k, removal::decode_removal(&v.value)))
         .collect();
-    let holders = if !ended
-        && decoded
-            .iter()
-            .any(|(_, r)| r.as_ref().is_ok_and(|r| !r.is_over()))
-    {
-        holders(&st).await?
-    } else {
-        BTreeMap::new()
-    };
+    let open = decoded.iter().filter(|(_, r)| {
+        let is_open = r.as_ref().is_ok_and(|r| !r.is_over());
+        is_open && !ended
+    });
+    let open = open.filter_map(|(key, _)| removal::compute_node_of(key));
+    let mut holders = holders(&st, open.collect()).await?;
     for (key, r) in decoded {
         let Some(node) = removal::compute_node_of(key) else {
             continue;
@@ -533,7 +563,7 @@ pub(crate) async fn list(
             Ok(r) if r.is_over() != ended => None,
             Ok(r) => {
                 let reported = compute_reports.get(&node).copied().flatten();
-                let held = holders.get(&node).cloned().unwrap_or_default();
+                let held = holders.remove(&node).unwrap_or_default();
                 removal::compute_shown(&r, reported, held, now).map(|mut e| {
                     e.node = Some(node);
                     e

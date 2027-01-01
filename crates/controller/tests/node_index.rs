@@ -61,6 +61,188 @@ fn report(name: &str, uid: Uuid, phase: &str, message: &str) -> InstanceReport {
     }
 }
 
+/// What the operators' API, in `state`, answers the administrator to `GET uri`.
+async fn read(state: &torngat_apiserver::AppState, uri: &str) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+    let req = axum::http::Request::get(uri).extension(torngat_apiserver::testing::admin());
+    let req = req.body(axum::body::Body::empty()).unwrap();
+    let app = torngat_apiserver::testing::both_sides(state.clone());
+    let answer = app.oneshot(req).await.unwrap();
+    let status = answer.status().as_u16();
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+    (status, serde_json::from_slice(&body.unwrap()).unwrap())
+}
+
+/// The instances that hold a node whose `compute` is taken away are shown from the node index: a page
+/// of nodes, one node and the list of the removals read as much from the store while a removal is open as
+/// without one, in the program that keeps the index and in one that asks it over its socket (#571), and
+/// answer what a read of every instance answers: by the node's id, an instance with disks told apart, one
+/// placed just before among them, and the same refusal while the record of an instance does not decode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_holds_a_removal_is_shown_without_reading_every_instance() {
+    const NODES: &str = "/v1/platform/nodes";
+    let uris = [
+        NODES,
+        "/v1/platform/nodes/a",
+        "/v1/platform/roleRemovals",
+        "/v1/platform/nodes/c",
+    ];
+    let e = env_with(Vec::new(), false, false).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let from_the_store =
+        torngat_apiserver::testing::state_that_keeps_the_keys(&e.store, dir.path());
+    let state = torngat_apiserver::AppState {
+        on_nodes: e.ctl.on_nodes.clone(),
+        ..from_the_store.clone()
+    };
+    // As the operators' program, which has no node index: it asks for the serving program's on their socket.
+    use torngat_seam::channel::{CONSOLE_SOCKET, consoles, on_nodes};
+    let socket = torngat_seam::testing::ChannelDir::default();
+    let (seam, links) = (
+        torngat_seam::Seam::serving(e.store.clone(), None),
+        &e.ctl.links,
+    );
+    let side = torngat_controller::local_channel::Side::Operators;
+    let served = torngat_controller::local_channel::Consoles::new(side, seam, links.clone());
+    let served = consoles::Server::new(served).with_on_nodes(e.ctl.on_nodes.clone());
+    let served = served.serve(socket.bind(CONSOLE_SOCKET, None), std::future::pending());
+    tokio::spawn(served);
+    let asks = consoles::Client::new(&socket.config(CONSOLE_SOCKET));
+    let over = torngat_apiserver::AppState {
+        on_nodes: on_nodes::Client::beside(&asks).tells(),
+        ..from_the_store.clone()
+    };
+    let put = async |key: torngat_store::Key, value: serde_json::Value| {
+        let value = serde_json::to_vec(&value).unwrap();
+        e.store.put(key, value, Precondition::None).await.unwrap();
+    };
+    for name in ["a", "b", "c"] {
+        let node = json!({
+            "metadata": {"name": name, "scope": {"kind": "platform"},
+                "uid": common::node_uid(name)},
+            "spec": {"roles": []},
+            "status": {"phase": "active"},
+        });
+        put(keys::node(&n(name)).unwrap(), node).await;
+    }
+    for (name, node) in [("i1", "a"), ("i2", "a"), ("i3", "b"), ("i4", "c")] {
+        instance(&e, name, Uuid::now_v7(), Some(node)).await;
+    }
+    let of = |name: &str, uid, disks| {
+        json!({
+            "metadata": {"name": name, "scope": scope(), "uid": Uuid::now_v7(), "generation": 2},
+            "spec": {"vcpus": 1, "memory_mib": 64, "disks": disks},
+            "status": {"node": "a", "node_uid": uid, "phase": "scheduled"},
+        })
+    };
+    let at = |name| keys::instance(&scope(), &n(name)).unwrap();
+    let disks = json!([{"volume": "v"}]);
+    put(at("i5"), of("i5", common::node_uid("a"), disks)).await;
+    // On an earlier node of the name.
+    put(at("i6"), of("i6", Uuid::now_v7(), json!([]))).await;
+
+    // The list of the administrator keys is read by the first request, and kept: a count that began
+    // after its second was over had one read more.
+    read(&from_the_store, NODES).await;
+    let reads = async |state: &torngat_apiserver::AppState, uri| {
+        let before = e.store.op_counts().0;
+        assert_eq!(read(state, uri).await.0, 200, "{uri}");
+        e.store.op_counts().0 - before
+    };
+    let mut without = Vec::new();
+    for uri in uris {
+        without.push(reads(&state, uri).await);
+    }
+    let removal = json!({"version": 2, "number": 1, "requested": "2026-03-01T00:00:00Z"});
+    for name in ["a", "b"] {
+        let role = torngat_api::node::Role::Compute;
+        let key = torngat_members::removal::removal_key(&n(name), role);
+        put(key.unwrap(), removal.clone()).await;
+    }
+    for (uri, without) in uris.into_iter().zip(without) {
+        for state in [&state, &over] {
+            assert_eq!(reads(state, uri).await, without, "{uri}");
+            assert_eq!(read(state, uri).await, read(&from_the_store, uri).await);
+        }
+    }
+    let holders = async || {
+        let (_, a) = read(&state, "/v1/platform/nodes/a").await;
+        assert_eq!(read(&over, "/v1/platform/nodes/a").await.1, a);
+        a["status"]["role_removals"][0]["compute"]["holders"].clone()
+    };
+    let holder =
+        |name: &str, disks| json!({"instance": format!("acme/web/{name}"), "disks": disks});
+    let (i1, i2, i5) = (holder("i1", false), holder("i2", false), holder("i5", true));
+    assert_eq!(holders().await, json!([i1, i2, i5]));
+    instance(&e, "i7", Uuid::now_v7(), Some("a")).await;
+    assert_eq!(holders().await, json!([i1, i2, i5, holder("i7", false)]));
+
+    let broken = json!({"spec": "none"});
+    put(at("i8"), broken).await;
+    for uri in &uris[..3] {
+        let (status, said) = read(&state, uri).await;
+        assert!(status >= 500, "{uri}: {said}");
+        let said = (status, said);
+        assert_eq!(said, read(&over, uri).await, "{uri}");
+        assert_eq!(said, read(&from_the_store, uri).await, "{uri}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The same as `torngatd` runs it, the index in another program than the store: an instance placed by
+/// another program just before is among the holders also while the index's watch is behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_holds_a_removal_is_never_behind_the_writes_of_another_program() {
+    let e = env_with(Vec::new(), false, false).await;
+    let node = json!({
+        "metadata": {"name": "a", "scope": {"kind": "platform"}, "uid": common::node_uid("a")},
+        "spec": {"roles": []},
+        "status": {"phase": "active"},
+    });
+    let removal = json!({"version": 2, "number": 1, "requested": "2026-03-01T00:00:00Z"});
+    let role = torngat_api::node::Role::Compute;
+    let removed = torngat_members::removal::removal_key(&n("a"), role).unwrap();
+    for (key, value) in [(keys::node(&n("a")).unwrap(), node), (removed, removal)] {
+        let put = (e.store).put(key, value.to_string().into_bytes(), Precondition::None);
+        put.await.unwrap();
+    }
+    let over = torngat_seam::testing::over_socket(
+        torngat_seam::Seam::serving(e.store.clone(), None),
+        std::sync::Arc::new(torngat_seam::testing::LeaderReads(e.store.clone())),
+        std::sync::Arc::new(|_| None),
+        torngat_store::ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .await;
+    over.hold_groups(true);
+    let serving = torngat_controller::Serving::new(over.seam.clone());
+    let dir = tempfile::TempDir::new().unwrap();
+    let state = torngat_apiserver::AppState {
+        on_nodes: serving.on_nodes.clone(),
+        ..torngat_apiserver::testing::state(&e.store, dir.path())
+    };
+    let _service = torngat_controller::ControlService::new(serving);
+    let from_the_index = async || state.on_nodes.on(vec![n("a")]).await.is_some();
+    assert!(from_the_index().await);
+    for i in 1..=5 {
+        let name = format!("i{i}");
+        instance(&e, &name, Uuid::now_v7(), Some("a")).await;
+        for uri in ["/v1/platform/nodes", "/v1/platform/nodes/a"] {
+            let (_, said) = read(&state, uri).await;
+            let node = said.get("items").map_or(&said, |items| &items[0]);
+            let holders = &node["status"]["role_removals"][0]["compute"]["holders"];
+            assert_eq!(holders.as_array().unwrap().len(), i, "{uri}: {holders}");
+            // The next is placed with nothing asked since.
+            if uri == "/v1/platform/nodes" {
+                let last = holders.as_array().unwrap().last().unwrap();
+                assert_eq!(last["instance"], format!("acme/web/{name}"));
+            }
+        }
+    }
+    assert!(from_the_index().await);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Store writes made by `f`.
 async fn writes<F: Future>(e: &common::Env, f: F) -> u64 {
     let (_, before) = e.store.op_counts();

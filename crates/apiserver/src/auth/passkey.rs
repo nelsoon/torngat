@@ -112,6 +112,7 @@ pub(super) async fn let_in(
         return Err(ApiError::OtherOrigin);
     }
     if admitted.place != Place::Here || admitted.check != KeyCheck::Current {
+        drain_unknown(req.into_body());
         return Err(ApiError::SignInUnchecked);
     }
     let source = req.extensions().get::<Limited>().map(|l| l.source);

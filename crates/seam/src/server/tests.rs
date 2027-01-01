@@ -194,6 +194,30 @@ struct With {
     relay: Option<crate::relay::RelayOverSeam>,
 }
 
+/// Options of [`serve`]: a server of the operators' caller, whose calls an administrator's are (#571).
+fn operators() -> With {
+    With {
+        api: Some(Caller::Platform),
+        ..Default::default()
+    }
+}
+
+/// The bounds of [`operators`]'s server: a backup is its caller's alone.
+mod of_operators {
+    use crate::bounds::PLATFORM;
+    pub(super) const CALLS_IN_FLIGHT: usize = PLATFORM.calls_in_flight;
+    pub(super) const FULL_READINGS: usize = PLATFORM.full_readings;
+    pub(super) const RUNNING: usize = PLATFORM.running();
+}
+
+/// Options of [`serve`]: a server of the customers' caller.
+fn customers() -> With {
+    With {
+        api: Some(Caller::Tenant),
+        ..Default::default()
+    }
+}
+
 async fn serve(with: With) -> Served {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("store")).unwrap();
@@ -524,12 +548,22 @@ async fn the_store_s_calls_cross_the_socket() {
         !c.applied_up_to(index + 1000, tokio::time::Instant::now())
             .await
     );
-    let local = c
+    // The read of this replica's copy is the API's alone (#571).
+    let api = serve(operators()).await;
+    let a = api.client().await;
+    // This store is a new one: until it has applied its first entry, its copy has no index.
+    let first = a.confirm_leader_index().await.unwrap();
+    assert!(
+        a.applied_up_to(first, tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+    );
+    let local = a
         .local_get(&key("platform/settings/adminkeys"))
         .await
         .unwrap();
     assert!(local.applied_index().is_some());
     assert_eq!(local.into_stale_value(), None);
+    api.stop().await;
     assert!(
         ReadIndexed::apply_read_index(&c, tokio::time::Instant::now() + Duration::from_secs(5))
             .await
@@ -758,7 +792,7 @@ async fn another_protocol_number_is_refused_before_the_body() {
 
 /// The calls a socket's caller may not make are refused `PERMISSION_DENIED` before their body is
 /// decoded: on a socket of the scheduling program's calls, the serving-only calls of `Store` and
-/// every operation. On the serving program's, an operation passes the check (S2-5c serves it).
+/// every operation. On the operators' program's, an operation passes the check (S2-5c serves it).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_the_caller_may_not_make_is_refused_before_its_body() {
     let s = serve(With {
@@ -800,7 +834,7 @@ async fn a_call_the_caller_may_not_make_is_refused_before_its_body() {
     assert_eq!(s.entered(), 0);
     s.stop().await;
 
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     let mut ops = v1::operations_client::OperationsClient::with_interceptor(
         channel(&s.path),
         Number(Some(number())),
@@ -829,7 +863,7 @@ fn the_server_holds_no_list_and_no_rule() {
         &[
             "SERVING_READS",
             "SERVING_WRITES",
-            "SERVING_LOCAL_GETS",
+            "API_LOCAL_GETS",
             "holds_key",
             "holds_prefix",
             "may_read",
@@ -876,7 +910,8 @@ async fn a_write_outside_the_list_is_refused_across_the_socket() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_of_a_key_record_is_refused_across_the_socket() {
-    let s = serve(With::default()).await;
+    // The operators' caller: the local read is among its calls, so that the key alone refuses it.
+    let s = serve(operators()).await;
     s.store
         .put(key("keys/platform"), b"secret".to_vec(), Precondition::None)
         .await
@@ -2030,9 +2065,11 @@ impl crate::BackupOperations for Fake {
     }
 }
 
-/// A handle with `f`'s operations on `s`'s store: what the same call gives in one process.
+/// A handle of `s`'s caller with `f`'s operations on `s`'s store: what the same call gives in one
+/// process.
 fn handle(s: &Served, f: &Arc<Fake>) -> Seam {
     Seam::serving(s.store.clone(), Some(n("n1")))
+        .of_caller(s.here.caller())
         .with_operations(f.clone())
         .with_platform_key_operations(f.clone())
         .with_provider_secret_operations(f.clone())
@@ -2041,9 +2078,14 @@ fn handle(s: &Served, f: &Arc<Fake>) -> Seam {
 
 /// A server of `f`'s operations and a client of it.
 async fn served_with(f: &Arc<Fake>) -> (Served, Client) {
+    served_as(With::default(), f).await
+}
+
+/// [`served_with`] of the caller that `with` names.
+async fn served_as(with: With, f: &Arc<Fake>) -> (Served, Client) {
     let s = serve(With {
         ops: Some(f.clone()),
-        ..Default::default()
+        ..with
     })
     .await;
     let c = s.client().await;
@@ -2083,7 +2125,7 @@ fn file_join() -> crate::FileKeyJoin {
 
 /// Every operation of the signing and joining, the key and the backup, across the socket, asked
 /// with what it was given and answering what the handle answers (spec test 18), done and
-/// refused: each answer's type carries its failure.
+/// refused: each answer's type carries its failure. Each through a caller that may ask it (#571).
 #[tokio::test(flavor = "multi_thread")]
 async fn every_operation_crosses_the_socket_with_its_arguments_and_answer() {
     use crate::{BackupOperations as _, Operations as _, PlatformKeyOperations as _};
@@ -2094,6 +2136,10 @@ async fn every_operation_crosses_the_socket_with_its_arguments_and_answer() {
     });
     let (s, c) = served_with(&f).await;
     let h = handle(&s, &f);
+    let (operators, oc) = served_as(operators(), &f).await;
+    let oh = handle(&operators, &f);
+    let (customers, tc) = served_as(customers(), &f).await;
+    let th = handle(&customers, &f);
     let uid = uuid::Uuid::from_u128(5);
     let project = torngat_api::Scope::Project {
         org: n("o"),
@@ -2173,9 +2219,10 @@ async fn every_operation_crosses_the_socket_with_its_arguments_and_answer() {
             h.join_renew_with_token(crate::Secret::new(b"tok".to_vec()), vec![1], None),
         )
         .await;
-        for role in [
-            torngat_pki::ServerRole::Controller,
-            torngat_pki::ServerRole::Platform,
+        for (c, h, role) in [
+            (&c, &h, torngat_pki::ServerRole::Controller),
+            (&oc, &oh, torngat_pki::ServerRole::Platform),
+            (&tc, &th, torngat_pki::ServerRole::Api),
         ] {
             alike(
                 Some(&f),
@@ -2214,21 +2261,25 @@ async fn every_operation_crosses_the_socket_with_its_arguments_and_answer() {
         };
         let shown = alike(
             Some(&f),
-            c.seal_provider_secret(at(), secret.clone(), "b".into(), proof()),
-            h.seal_provider_secret(&at(), &secret, "b", proof()),
+            tc.seal_provider_secret(at(), secret.clone(), "b".into(), proof()),
+            th.seal_provider_secret(&at(), &secret, "b", proof()),
         )
         .await;
         assert_eq!(shown == "Ok(())", refused.is_none(), "{shown}");
-        let opened = c.open_provider_secret(at()).await;
+        let opened = tc.open_provider_secret(at()).await;
         if let Ok(opened) = &opened {
             assert_eq!(opened.expose(), CLIENT_SECRET);
         }
-        let shown = alike(Some(&f), async { opened }, h.open_provider_secret(at())).await;
+        let shown = alike(Some(&f), async { opened }, th.open_provider_secret(at())).await;
         assert!(!shown.contains("secret/"), "{shown}");
-        alike(Some(&f), c.make_backup(), h.make_backup()).await;
-        assert_eq!(c.fault(), None);
+        alike(Some(&f), oc.make_backup(), oh.make_backup()).await;
+        for c in [&c, &oc, &tc] {
+            assert_eq!(c.fault(), None);
+        }
     }
-    s.stop().await;
+    for s in [s, operators, customers] {
+        s.stop().await;
+    }
 }
 
 /// Every error an operation gives crosses the socket as itself, as the handle gives it (spec
@@ -2287,9 +2338,9 @@ async fn every_refusal_of_an_operation_crosses_the_socket_as_itself() {
 /// a controller's own node refused, a node not there, a volume not there (spec test 18).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_operations_of_s2_2_cross_the_socket_as_the_handle_gives_them() {
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     let c = s.client().await;
-    let h = Seam::serving(s.store.clone(), Some(n("n1")));
+    let h = Seam::serving(s.store.clone(), Some(n("n1"))).for_operators();
     let record = || torngat_pki::RenewalTokenRecord {
         secret_sha256: "ab".repeat(32),
         create_time: time::OffsetDateTime::from_unix_timestamp(1).unwrap(),
@@ -2314,6 +2365,12 @@ async fn the_operations_of_s2_2_cross_the_socket_as_the_handle_gives_them() {
         project: n("p"),
     };
     let uid = uuid::Uuid::now_v7();
+    assert_eq!(c.fault(), None);
+    s.stop().await;
+    // The third is the serving caller's.
+    let s = serve(With::default()).await;
+    let c = s.client().await;
+    let h = Seam::serving(s.store.clone(), Some(n("n1")));
     alike(
         None,
         c.destroy_volume_key(&project, &n("v"), uid),
@@ -2330,9 +2387,9 @@ async fn the_operations_of_s2_2_cross_the_socket_as_the_handle_gives_them() {
 /// room for beside the operation's own. With as many as there is room for, all holding, it is made.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_proof_crosses_the_socket_as_the_handle_takes_it() {
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     let c = s.client().await;
-    let h = Seam::serving(s.store.clone(), None);
+    let h = Seam::serving(s.store.clone(), None).for_operators();
     let level = torngat_members::level::Level::new(2026, 1).unwrap();
     torngat_members::level::write_first(&s.store, level)
         .await
@@ -2381,9 +2438,9 @@ async fn a_proof_crosses_the_socket_as_the_handle_takes_it() {
 /// wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_operation_s_proof_crosses_the_socket_as_the_handle_takes_it() {
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     let c = s.client().await;
-    let h = Seam::serving(s.store.clone(), None);
+    let h = Seam::serving(s.store.clone(), None).for_operators();
     m::prepare(&s.store).await;
     m::standby(&s.store, "n1", "file").await;
     let ready = m::record(&s.store, "n1", MemberKind::NonVoting, MemberState::Ready).await;
@@ -2432,9 +2489,9 @@ async fn a_member_operation_s_proof_crosses_the_socket_as_the_handle_takes_it() 
 /// The same for the four operations that make a member record follow its node's roles (#556).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_following_operation_s_proof_crosses_the_socket_as_the_handle_takes_it() {
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     let c = s.client().await;
-    let h = Seam::serving(s.store.clone(), None);
+    let h = Seam::serving(s.store.clone(), None).for_operators();
     m::prepare(&s.store).await;
     m::standby(&s.store, "n1", "file").await;
     m::standby(&s.store, "n2", "file").await;
@@ -2507,9 +2564,9 @@ async fn a_following_operation_s_proof_crosses_the_socket_as_the_handle_takes_it
 #[tokio::test(flavor = "multi_thread")]
 async fn one_project_ends_at_a_time_and_to_its_end() {
     use torngat_api::tenancy::{State, StateKey};
-    let s = serve(With::default()).await;
+    let s = serve(customers()).await;
     let c = s.client().await;
-    let h = Seam::serving(s.store.clone(), Some(n("n1")));
+    let h = Seam::serving(s.store.clone(), Some(n("n1"))).for_customers();
     let project = |project: &str| torngat_api::Scope::Project {
         org: n("o"),
         project: n(project),
@@ -2649,7 +2706,7 @@ async fn a_backup_crosses_whole_or_not_at_all() {
         backup: std::sync::Mutex::new(Some(sealed.clone())),
         ..Default::default()
     });
-    let (s, c) = served_with(&f).await;
+    let (s, c) = served_as(operators(), &f).await;
     let h = handle(&s, &f);
     assert_eq!(
         c.make_backup().await.unwrap(),
@@ -2663,9 +2720,9 @@ async fn a_backup_crosses_whole_or_not_at_all() {
     alike(Some(&f), c.make_backup(), h.make_backup()).await;
     s.stop().await;
 
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     let c = s.client().await;
-    let h = Seam::serving(s.store.clone(), None);
+    let h = Seam::serving(s.store.clone(), None).for_operators();
     let shown = alike(None, c.make_backup(), h.make_backup()).await;
     assert!(shown.contains("Unimplemented"), "{shown}");
     s.stop().await;
@@ -2683,7 +2740,7 @@ async fn a_second_backup_at_once_is_refused() {
         backup: std::sync::Mutex::new(Some(vec![1; 10])),
         ..Default::default()
     });
-    let (s, c) = served_with(&f).await;
+    let (s, c) = served_as(operators(), &f).await;
     let first = tokio::spawn({
         let c = c.clone();
         async move { c.make_backup().await }
@@ -2960,6 +3017,7 @@ async fn an_operation_keeps_its_places_after_its_caller_went_away() {
 /// back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_is_sent_as_it_is_made_and_holds_a_full_reading_until_its_last_part() {
+    use of_operators::{FULL_READINGS, RUNNING};
     let chunk = torngat_proto::seam::MAX_BACKUP_CHUNK;
     let sealed: Vec<u8> = (0..chunk * (crate::bounds::BACKUP_PARTS_QUEUED + 4) + 3)
         .map(|i| (i % 251) as u8)
@@ -2973,7 +3031,7 @@ async fn a_backup_is_sent_as_it_is_made_and_holds_a_full_reading_until_its_last_
     let s = serve(With {
         ops: Some(f.clone()),
         call_within: Some(Duration::from_secs(2)),
-        ..Default::default()
+        ..operators()
     })
     .await;
     let mut ops = raw_ops(&s.path);
@@ -3018,6 +3076,7 @@ async fn a_backup_is_sent_as_it_is_made_and_holds_a_full_reading_until_its_last_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_whose_caller_went_away_runs_to_its_end() {
     use crate::BackupOperations as _;
+    use of_operators::{FULL_READINGS, RUNNING};
     let pause = Arc::new(Pause::default());
     let f = Arc::new(Fake {
         hold: Some(pause.clone()),
@@ -3026,7 +3085,7 @@ async fn a_backup_whose_caller_went_away_runs_to_its_end() {
     });
     let s = serve(With {
         ops: Some(f.clone()),
-        ..Default::default()
+        ..operators()
     })
     .await;
     let mut ops = raw_ops(&s.path);
@@ -3060,6 +3119,7 @@ async fn a_backup_whose_caller_went_away_runs_to_its_end() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_not_read_gives_its_places_back_within_the_call_s_bound() {
     use crate::BackupOperations as _;
+    use of_operators::{CALLS_IN_FLIGHT, FULL_READINGS, RUNNING};
     let chunk = torngat_proto::seam::MAX_BACKUP_CHUNK;
     let sealed: Vec<u8> = (0..chunk * (crate::bounds::BACKUP_PARTS_QUEUED + 8))
         .map(|i| (i % 251) as u8)
@@ -3071,7 +3131,7 @@ async fn a_backup_not_read_gives_its_places_back_within_the_call_s_bound() {
     let s = serve(With {
         ops: Some(f.clone()),
         call_within: Some(Duration::from_millis(300)),
-        ..Default::default()
+        ..operators()
     })
     .await;
     let mut ops = raw_ops(&s.path);
@@ -3130,7 +3190,9 @@ async fn unserved(f: &Arc<Fake>) -> (TempDir, Arc<Server>) {
         entered: AtomicUsize::new(0),
         hold: None,
     });
-    let seam = Seam::serving(store, Some(n("n1"))).with_backup_operations(f.clone());
+    let seam = Seam::serving(store, Some(n("n1")))
+        .for_operators()
+        .with_backup_operations(f.clone());
     let server = Server::new(
         seam,
         source,
@@ -3149,7 +3211,7 @@ fn backup_request() -> tonic::Request<v1::BackupRequest> {
     let mut r = tonic::Request::new(v1::BackupRequest {});
     let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
     r.extensions_mut()
-        .insert(Arc::new(Conn::new(socket, crate::bounds::SERVING)));
+        .insert(Arc::new(Conn::new(socket, crate::bounds::PLATFORM)));
     r
 }
 
@@ -3160,6 +3222,7 @@ fn backup_request() -> tonic::Request<v1::BackupRequest> {
 /// back once its parts are taken, or the bound passed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_small_or_failed_backup_not_read_gives_its_places_back() {
+    use of_operators::{FULL_READINGS, RUNNING};
     use tokio_stream::StreamExt as _;
     use v1::operations_server::Operations as _;
     for panics in [false, true] {
@@ -3231,10 +3294,10 @@ use torngat_pki::admin::AdminFingerprint;
 /// member, TPMs not required, a boot setting with a signer), its client, and a handle on the same
 /// store.
 async fn served_members() -> (Served, Client, Seam) {
-    let s = serve(With::default()).await;
+    let s = serve(operators()).await;
     m::prepare(&s.store).await;
     let c = s.client().await;
-    let h = Seam::serving(s.store.clone(), Some(n("n1")));
+    let h = Seam::serving(s.store.clone(), Some(n("n1"))).for_operators();
     (s, c, h)
 }
 
@@ -4028,19 +4091,18 @@ async fn the_scheduling_socket_answers_its_four_calls_and_the_serving_socket_ref
     s.stop().await;
 }
 
-/// Spec test 2 (fails first): the scheduling socket refuses every call of the serving caller's
+/// Spec test 2 (fails first): the scheduling socket refuses every call of the other callers'
 /// that is not its own, before its body: every named operation, `LocalGet`, `ApplyReadIndex` and
 /// `ReadBehindLeader`. Nothing reaches the read index source or the question's answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_scheduling_socket_has_no_operation_and_no_local_get() {
     let s = serve_scheduling(Questions::default()).await;
-    let theirs: Vec<&'static str> = SERVING_CALLS
-        .iter()
-        .flat_map(|l| l.iter().copied())
+    let theirs: std::collections::BTreeSet<&'static str> = every_call()
         .filter(|c| !SCHEDULING_CALLS.iter().any(|l| l.contains(c)))
         .collect();
-    let operations = SERVING_CALLS[2].len();
-    // The serving-only calls of `Store` (`ReadSet` among them since protocol 7), and since
+    let operations = theirs.iter().filter(|c| c.starts_with(OPERATIONS)).count();
+    assert!(operations > 25, "{operations}");
+    // The calls of `Store` that it has not (`ReadSet` among them since protocol 7), and since
     // protocol 6 the relay and the state too.
     assert_eq!(theirs.len(), operations + 4 + 2, "{theirs:?}");
     assert!(theirs.contains(&"/torngat.seam.v1.Store/LocalGet"));
@@ -4503,12 +4565,29 @@ async fn a_client_for_one_caller_stops_on_the_other_s_socket() {
     }
 }
 
-/// The socket of a side of the API (#571) serves its caller's calls and refuses every other of the
-/// serving program's and the scheduling program's by name (`PERMISSION_DENIED`), before its body;
-/// a client of another caller does not connect to it.
+/// Every call of the four callers' lists, one that is on two of them twice.
+fn every_call() -> impl Iterator<Item = &'static str> {
+    [
+        SERVING_CALLS,
+        SCHEDULING_CALLS,
+        TENANT_CALLS,
+        PLATFORM_CALLS,
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|l| l.iter().copied())
+}
+
+/// The socket of a side of the API (#571), and since those are programs of their own the serving
+/// program's too, serves its caller's calls and refuses every other program's by name
+/// (`PERMISSION_DENIED`), before its body; a client of another caller does not connect to it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_socket_of_a_side_of_the_api_serves_its_calls_alone() {
-    for caller in [Caller::Tenant, Caller::Platform] {
+    for (caller, readable) in [
+        (Caller::Serving, "compute/orgs/a"),
+        (Caller::Tenant, "tenancy/orgs/a"),
+        (Caller::Platform, "tenancy/a"),
+    ] {
         let s = serve(With {
             api: Some(caller),
             ..Default::default()
@@ -4516,12 +4595,8 @@ async fn the_socket_of_a_side_of_the_api_serves_its_calls_alone() {
         .await;
         let one = channel(&s.path);
         let own = calls(caller);
-        for call in SERVING_CALLS
-            .iter()
-            .chain(SCHEDULING_CALLS)
-            .flat_map(|l| l.iter())
-        {
-            if own.iter().any(|l| l.contains(call)) {
+        for call in every_call() {
+            if own.iter().any(|l| l.contains(&call)) {
                 continue;
             }
             let status = call_by_path(&one, call).await.unwrap_err();
@@ -4532,7 +4607,7 @@ async fn the_socket_of_a_side_of_the_api_serves_its_calls_alone() {
             );
         }
         numbered(one, Some(number()))
-            .get(get("tenancy/a"))
+            .get(get(readable))
             .await
             .unwrap();
         assert_eq!(s.client().await.caller(), caller);

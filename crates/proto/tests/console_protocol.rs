@@ -59,9 +59,9 @@ fn console_proto_change_has_a_protocol_number() {
     );
 }
 
-/// The two services and their three calls: nothing else is served on the sockets.
+/// The three services and their four calls: nothing else is served on the sockets.
 #[test]
-fn the_channel_is_three_calls() {
+fn the_channel_is_four_calls() {
     let text = proto();
     let lines = |of: &str| -> Vec<String> {
         text.lines()
@@ -69,12 +69,13 @@ fn the_channel_is_three_calls() {
             .map(str::to_owned)
             .collect()
     };
-    assert_eq!(lines("service "), ["Consoles {", "Uploads {"]);
+    assert_eq!(lines("service "), ["Consoles {", "Nodes {", "Uploads {"]);
     assert_eq!(
         lines("rpc "),
         [
             "Output(OutputRequest) returns (stream OutputPart);",
             "Session(stream Typed) returns (stream Shown);",
+            "InstancesOn(InstancesOnRequest) returns (stream InstancesOnPart);",
             "Finished(FinishedRequest) returns (stream FinishedPart);",
         ]
     );
@@ -158,6 +159,25 @@ fn channel_messages_encode_as_known_answers() {
     );
     assert_eq!(file(File::Data(vec![7])), [0x12, 1, 7]);
 
+    // Protocol 2.
+    let nodes = v1::InstancesOnRequest {
+        nodes: vec!["a".into(), "b".into()],
+    };
+    assert_eq!(nodes.encode_to_vec(), [0x0a, 1, b'a', 0x0a, 1, b'b']);
+    use v1::instances_on_part::Part as On;
+    let on = |p| v1::InstancesOnPart { part: Some(p) }.encode_to_vec();
+    assert_eq!(on(On::Total(300)), [0x08, 0xac, 0x02]);
+    assert_eq!(on(On::Unknown(v1::Unit {})), [0x12, 0]);
+    let placed = v1::Placed {
+        node: "a".into(),
+        instances: vec![v1::PlacedInstance {
+            key: "k".into(),
+            has_disks: true,
+        }],
+    };
+    let want = [0x1a, 10, 0x0a, 1, b'a', 0x12, 5, 0x0a, 1, b'k', 0x10, 1];
+    assert_eq!(on(On::Placed(placed)), want);
+
     use v1::Refusal as R;
     let refusals = [
         R::Unspecified,
@@ -177,14 +197,16 @@ fn channel_messages_encode_as_known_answers() {
 }
 
 /// No field of the channel is a secret of the platform's: its only bytes are ids and content,
-/// its only text the names of an instance. (A console's content may hold what a person
-/// typed: it is never shown, `channel_messages_never_show_content_or_names`.)
+/// its only text the names of an instance or a node and the store key of an instance's record. (A
+/// console's content may hold what a person typed: it is never shown,
+/// `channel_messages_never_show_content_or_names`.)
 #[test]
 fn no_channel_field_is_a_secret() {
     let text = proto();
     let fields = |of: &str| -> BTreeSet<String> {
         text.lines()
             .map(|l| l.trim().trim_start_matches("optional "))
+            .map(|l| l.trim_start_matches("repeated "))
             .filter_map(|l| l.strip_prefix(of))
             .filter_map(|l| l.split_whitespace().next())
             .map(str::to_owned)
@@ -192,5 +214,6 @@ fn no_channel_field_is_a_secret() {
     };
     let named = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>();
     assert_eq!(fields("bytes "), named(&["data", "image", "uid"]));
-    assert_eq!(fields("string "), named(&["name", "org", "project"]));
+    let text = ["key", "name", "node", "nodes", "org", "project"];
+    assert_eq!(fields("string "), named(&text));
 }

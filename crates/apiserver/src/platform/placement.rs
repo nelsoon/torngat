@@ -312,7 +312,7 @@ mod tests {
             let key = ["orgs", "acme", "projects", &project, "volumes", name];
             let key = Key::new("storage", key).unwrap();
             let value = serde_json::to_vec(&volume).unwrap();
-            st.seam.put(key, value, Precondition::None).await.unwrap();
+            store.put(key, value, Precondition::None).await.unwrap();
             there.push((name, uid));
         }
         for name in ["rare", "often", "none"] {
@@ -366,7 +366,7 @@ mod tests {
             let value = serde_json::to_vec(&volume).unwrap();
             // All of one size.
             row = key.as_str().len() + value.len();
-            st.seam.put(key, value, Precondition::None).await.unwrap();
+            store.put(key, value, Precondition::None).await.unwrap();
         }
         // The read that reaches the bound is the last.
         for (bytes, want) in [

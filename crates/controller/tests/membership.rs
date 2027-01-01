@@ -1604,6 +1604,134 @@ async fn the_records_follow_the_roles() {
     leader.stop().await;
 }
 
+/// A taken-over serving program (S2-N7), which may ask for no operation on a member (#571), and whose
+/// writes of a node's record change no role and no address: it neither ends a standby's membership,
+/// nor has a node that was a standby made one again, with an address and a peer key of its own. The
+/// records follow the roles that an administrator gave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serving_program_neither_ends_nor_takes_a_standby_s_membership() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store();
+    let node = c.creds[&2].node.clone();
+    torngat_members::pin(s, 2, &c.creds[&2].spki).await.unwrap();
+    let serving = torngat_seam::Seam::serving(s.clone(), None);
+    let writes = async |change: &dyn Fn(&mut torngat_api::node::Node)| {
+        let k = torngat_controller::keys::node(&node).unwrap();
+        let v = serving.get(&k).await.unwrap().unwrap();
+        let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+        change(&mut n);
+        let value = serde_json::to_vec(&n).unwrap();
+        serving
+            .put(k, value, Precondition::Revision(v.revision))
+            .await
+    };
+    let refused = |wrote: Result<u64, StoreError>| {
+        matches!(wrote, Err(torngat_store::StoreError::Refused(_)))
+    };
+    let at = OffsetDateTime::now_utc();
+    let wrote = writes(&|n| n.spec.roles.clear()).await;
+    let steps = membership::reconcile_once(s, at).await.unwrap();
+    assert!(!steps.contains(&Step::Unwanted(2)), "{steps:?}");
+    assert!(refused(wrote));
+
+    // An administrator takes the role away, and the serving program says that the node is cleared.
+    edit_node(s, &node, |n| n.spec.roles.clear()).await;
+    reconcile_until(s, 2, MemberState::Removed).await;
+    let cleared = |n: &mut torngat_api::node::Node| {
+        n.status.membership = Some(MembershipReport {
+            cleared: Some(ClearedMembership {
+                cluster_uid: c.uid.to_string(),
+                id: 2,
+            }),
+            ..Default::default()
+        });
+    };
+    writes(&cleared).await.unwrap();
+    let wrote = writes(&|n| {
+        n.spec.roles = standby_role();
+        n.spec.peer_address = Some("192.0.2.66:9999".parse().unwrap());
+    });
+    let wrote = wrote.await;
+    torngat_controller::removals::members_once(s, Some(&c.uid), at)
+        .await
+        .unwrap();
+    assert_eq!(makes_a_member(s).await, None);
+    assert!(refused(wrote));
+    let own = torngat_pki::ca::node_key().unwrap();
+    let csr = torngat_pki::ca::node_csr(&own).unwrap();
+    let cert = c.creds[&2].chain[0].as_ref();
+    let issued = torngat_controller::member_certs::issue(s, &c.ca, &node, cert, &csr, &[], at);
+    assert!(issued.await.is_err(), "no member to pin a key for");
+
+    // The administrator gives it back: the member is made, where the record said before.
+    edit_node(s, &node, |n| n.spec.roles = standby_role()).await;
+    assert_eq!(makes_a_member(s).await, Some(3));
+    let members = torngat_members::read(s).await.unwrap();
+    let (_, _, member) = members.current(&node).unwrap().unwrap();
+    assert_eq!(member.address, Some(c.addresses[&2]));
+    leader.stop().await;
+}
+
+/// A taken-over scheduling program, whose writes of a node's record say only whether the leader hears
+/// it (#571): it neither ends a standby's membership, nor says the node cleared, nor has it made a
+/// member again with an address of its own. The records follow the roles that an administrator gave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduling_program_neither_ends_nor_renews_a_standby_s_membership() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store();
+    let node = c.creds[&2].node.clone();
+    torngat_members::pin(s, 2, &c.creds[&2].spki).await.unwrap();
+    let scheduling = torngat_seam::Seam::scheduling(s.clone());
+    let writes = async |change: &dyn Fn(&mut torngat_api::node::Node)| {
+        let k = torngat_controller::keys::node(&node).unwrap();
+        let v = scheduling.get(&k).await.unwrap().unwrap();
+        let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+        change(&mut n);
+        let value = serde_json::to_vec(&n).unwrap();
+        scheduling
+            .put(k, value, Precondition::Revision(v.revision))
+            .await
+    };
+    let refused = |wrote: Result<u64, StoreError>| {
+        matches!(wrote, Err(torngat_store::StoreError::Refused(_)))
+    };
+    let at = OffsetDateTime::now_utc();
+    let wrote = writes(&|n| n.spec.roles.clear()).await;
+    let steps = membership::reconcile_once(s, at).await.unwrap();
+    assert!(!steps.contains(&Step::Unwanted(2)), "{steps:?}");
+    assert!(refused(wrote));
+
+    // An administrator takes the role away: that the node is cleared is not this program's to say, and
+    // the role not its to give back.
+    edit_node(s, &node, |n| n.spec.roles.clear()).await;
+    reconcile_until(s, 2, MemberState::Removed).await;
+    let clear = |n: &mut torngat_api::node::Node| {
+        n.status.membership = Some(MembershipReport {
+            cleared: Some(ClearedMembership {
+                cluster_uid: c.uid.to_string(),
+                id: 2,
+            }),
+            ..Default::default()
+        });
+    };
+    let cleared = writes(&clear).await;
+    let give = |n: &mut torngat_api::node::Node| {
+        n.spec.roles = standby_role();
+        n.spec.peer_address = Some("192.0.2.66:9999".parse().unwrap());
+    };
+    let wrote = writes(&give).await;
+    torngat_controller::removals::members_once(s, Some(&c.uid), at)
+        .await
+        .unwrap();
+    assert_eq!(makes_a_member(s).await, None);
+    assert!(refused(cleared) && refused(wrote));
+    leader.stop().await;
+}
+
 /// `m<id>`'s node reports `membership` (as `Register` stores it).
 async fn reports(c: &Cluster, s: &Store, id: NodeId, membership: Option<MembershipReport>) {
     edit_node(s, &c.creds[&id].node, |n| n.status.membership = membership).await;

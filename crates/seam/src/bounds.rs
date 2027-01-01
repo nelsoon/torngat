@@ -150,21 +150,24 @@ pub const SERVING: Bounds = Bounds {
     watches: WATCHES,
     views: VIEWS,
     full_readings: FULL_READINGS,
-    backups: BACKUPS,
-    project_ends: PROJECT_ENDS,
+    backups: 0,
+    project_ends: 0,
 };
 
 /// The customers' API's (#571): the serving caller's, on a socket of its own, so that its requests
-/// take no place of another side's; no backup.
+/// take no place of another side's; and [`PROJECT_ENDS`].
 pub const TENANT: Bounds = Bounds {
-    backups: 0,
+    project_ends: PROJECT_ENDS,
     ..SERVING
 };
 
-/// The operators' API's (#571): [`PLATFORM_CALLS_IN_FLIGHT`], [`PLATFORM_FULL_READINGS`].
+/// The operators' API's (#571): [`PLATFORM_CALLS_IN_FLIGHT`], [`PLATFORM_FULL_READINGS`],
+/// [`BACKUPS`], [`PROJECT_ENDS`].
 pub const PLATFORM: Bounds = Bounds {
     calls_in_flight: PLATFORM_CALLS_IN_FLIGHT,
     full_readings: PLATFORM_FULL_READINGS,
+    backups: BACKUPS,
+    project_ends: PROJECT_ENDS,
     ..SERVING
 };
 

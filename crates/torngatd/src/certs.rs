@@ -1,9 +1,8 @@
 //! The controller's own server certificates, their serving half (#144 Q364 c): the control and
-//! join endpoints' (`controller.pem`, for `controller.key`) and the operators' API's, for its two
-//! listeners (`platform-api.pem`, for `platform-api.key`, #571), in the `tls/` of the serving
-//! program's directory ([`crate::serve`], #144 S2-6e); and the customers' API's, for its two
-//! (`api.pem`, for `api.key`), in the customers' program's ([`crate::tenant`], #571)
-//! ([`ServerCert`]). A controller that stood down makes
+//! join endpoints' (`controller.pem`, for `controller.key`), the operators' API's, for its two
+//! listeners (`platform-api.pem`, for `platform-api.key`, #571), and the customers' API's, for its two
+//! (`api.pem`, for `api.key`): each in the `tls/` of the directory of the program that serves with it
+//! ([`crate::serve`], [`crate::platform`], [`crate::tenant`]; [`ServerCert`]). A controller that stood down makes
 //! the first pair in its own directory, for its pointing endpoint (`crate::run_void`).
 //!
 //! This half makes and keeps their keys and names no CA: it asks the controller program for each
@@ -94,9 +93,13 @@ pub(crate) fn drop_other_clusters(dir: &Path, cluster_der: &[u8]) -> Res<()> {
 /// goes first: a removal cut between the two is finished at the next start.
 pub(crate) fn remove(dir: &Path, role: ServerRole) -> Res<()> {
     let (chain, key) = files(role);
-    let key = crate::remove_if_any(&dir.join(key))?;
-    let chain = crate::remove_if_any(&dir.join(chain))?;
-    if key || chain {
+    let mut any = false;
+    for f in [key, chain] {
+        any |= crate::remove_if_any(&dir.join(f))?;
+        // A write cut in the middle.
+        any |= crate::remove_if_any(&dir.join(format!("{f}.tmp")))?;
+    }
+    if any {
         std::fs::File::open(dir)?.sync_all()?;
         tracing::info!(dir = %dir.display(),
             "the {} certificate and its key are removed: another program has its own", label(role));

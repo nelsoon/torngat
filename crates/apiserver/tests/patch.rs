@@ -9,7 +9,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_apiserver::{router, testing};
+use torngat_apiserver::testing;
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
 
@@ -41,7 +41,7 @@ async fn env() -> Env {
     let put = store.put(node_key(), node, Precondition::Absent);
     put.await.unwrap();
     let e = Env {
-        app: router(testing::state(&store, dir.path())),
+        app: testing::both_sides(testing::state(&store, dir.path())),
         store,
         _dir: dir,
     };

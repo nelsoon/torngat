@@ -1790,7 +1790,7 @@ async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
 /// key: one for programs, one for browsers, with one router. Its file is the one that makes what checks a
 /// token, in one place, and from public
 /// addresses alone but where a test says where providers are, in no release build. The listeners' own
-/// file (`serve.rs`) passes it on, and no program mounts the router itself.
+/// file (`api_program.rs`) passes it on, and no program mounts the router itself.
 #[test]
 fn only_the_api_server_checks_tokens() {
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
@@ -1816,7 +1816,7 @@ fn only_the_api_server_checks_tokens() {
     let [(first, serve), (third, of_tests), (second, tenant)] = &named[..] else {
         unreachable!("{named:?}")
     };
-    assert!(first.ends_with("torngatd/src/serve.rs"), "{first:?}");
+    assert!(first.ends_with("torngatd/src/api_program.rs"), "{first:?}");
     assert!(second.ends_with("torngatd/src/tenant.rs"), "{second:?}");
     // The test of the listener for browsers, which checks no token.
     let tests = "torngatd/src/tenant/browsers/tests.rs";

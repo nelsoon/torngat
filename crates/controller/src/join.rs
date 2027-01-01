@@ -1884,9 +1884,9 @@ mod tests {
     /// keys, the join, which reads and uses it up; the API's registrations, which write, list and
     /// delete it for an administrator; the type in `api/`, which names it in its documentation;
     /// the restore (`crates/torngatd/src/backup.rs`), which leaves out the registration of the
-    /// name it enrolls; the serving program's handle (`crates/seam/src/lib.rs`, #144 S2-2), whose
-    /// read and write lists name the prefix so that the API's registrations pass through it (it
-    /// reads and writes nothing of it itself). Nothing a node sends (`Register`, its reports, its
+    /// name it enrolls; the programs' handles (`crates/seam/src/lib.rs`, #144 S2-2), where the
+    /// operators' program's read and write lists alone name the prefix, for the API's registrations
+    /// (#571). Nothing a node sends (`Register`, its reports, its
     /// streams) reads or changes it. A source check: a signal, not a proof (a key built from parts
     /// would pass it; the backup, a prefix reader, copies every key, this one included, without
     /// naming it).

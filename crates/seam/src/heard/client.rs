@@ -7,15 +7,12 @@ use std::time::{Duration, Instant};
 
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
-use tokio::sync::{Notify, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tonic::transport::Endpoint;
 use torngat_proto::heard::{REPLACED, v1};
 use uuid::Uuid;
 
-use super::{Ended, Fault, MAX_TABLE, STATE_EVERY, TIMING, Timing, instant, to_wire};
-use crate::SchedulerStatusHandle;
+use super::{Ended, Fault, MAX_TABLE, TIMING, Timing, instant};
 use crate::wire::Wire;
 
 /// The flow-control window the client gives the server, per call and per connection: what the
@@ -128,8 +125,7 @@ fn merge(table: &mut HashMap<Uuid, Instant>, nodes: Vec<(Uuid, Instant)>) -> boo
     held
 }
 
-/// Aborts a task when dropped: the client's, when the last [`Listener`] is dropped; a call's
-/// sending of states, when the call ends.
+/// Aborts the client's task when the last [`Listener`] is dropped.
 #[derive(Debug)]
 struct Task(tokio::task::AbortHandle);
 
@@ -151,10 +147,10 @@ pub struct Listener {
 impl Listener {
     /// Starts the client of the socket `config.path`, whose server must run as
     /// `config.server_uid`: it calls, and calls again after each break, until a fault or a newer
-    /// call ends it ([`Listener::ended`]), or its task panics (`Fault::Panicked`). It sends the
-    /// state of `state` after each `opened` and at each change. Must be called within a tokio runtime.
-    pub fn start(config: Config, state: SchedulerStatusHandle) -> Self {
-        Self::start_with(config, state, TIMING, Arc::new(Instant::now))
+    /// call ends it ([`Listener::ended`]), or its task panics (`Fault::Panicked`). Must be called
+    /// within a tokio runtime.
+    pub fn start(config: Config) -> Self {
+        Self::start_with(config, TIMING, Arc::new(Instant::now))
     }
 
     /// The same, with `timing` in place of [`TIMING`] and `clock` for its openings (tests: a
@@ -162,16 +158,14 @@ impl Listener {
     #[cfg(any(test, feature = "test-util"))]
     pub fn start_with_clock(
         config: Config,
-        state: SchedulerStatusHandle,
         timing: Timing,
         clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     ) -> Self {
-        Self::start_with(config, state, timing, clock)
+        Self::start_with(config, timing, clock)
     }
 
     fn start_with(
         config: Config,
-        state: SchedulerStatusHandle,
         timing: Timing,
         clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     ) -> Self {
@@ -180,7 +174,7 @@ impl Listener {
             ended: tokio::sync::watch::Sender::new(None),
             stale_after: timing.stale_after,
         });
-        let task = tokio::spawn(run(shared.clone(), config, state, timing, clock));
+        let task = tokio::spawn(run(shared.clone(), config, timing, clock));
         let abort = task.abort_handle();
         let watched = shared.clone();
         // A panic ends it for good, as a fault; an abort (the last listener dropped) ends nothing
@@ -237,14 +231,13 @@ enum Done {
 async fn run(
     shared: Arc<Shared>,
     config: Config,
-    state: SchedulerStatusHandle,
     timing: Timing,
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
 ) {
     let (least, most) = timing.backoff;
     let mut backoff = least;
     loop {
-        let done = call(&shared, &config, &state, timing, &*clock).await;
+        let done = call(&shared, &config, timing, &*clock).await;
         shared.blind();
         match done {
             Done::Ended(e) => {
@@ -274,35 +267,11 @@ fn ended_by(status: &Status, opened: bool) -> Done {
     }
 }
 
-/// Sends the scheduler's state of `state` at each `opened` (`resend`) and at each change, at most
-/// one each [`STATE_EVERY`], the changes between coalesced; nothing before the first `opened`.
-async fn states(state: SchedulerStatusHandle, up: mpsc::Sender<v1::Says>, resend: Arc<Notify>) {
-    let mut changes = state.changes();
-    resend.notified().await;
-    loop {
-        let now = changes.borrow_and_update().clone();
-        if let Some(state) = to_wire(now.as_ref()) {
-            let said = v1::Says {
-                message: Some(v1::says::Message::State(state)),
-            };
-            if up.send(said).await.is_err() {
-                return;
-            }
-        }
-        tokio::time::sleep(STATE_EVERY).await;
-        tokio::select! {
-            changed = changes.changed() => if changed.is_err() { return },
-            () = resend.notified() => {}
-        }
-    }
-}
-
 /// One call: connects (the server checked to be `config.server_uid`), opens the call, takes the
 /// opening whole, then each batch, until the call breaks or ends.
 async fn call(
     shared: &Shared,
     config: &Config,
-    state: &SchedulerStatusHandle,
     timing: Timing,
     clock: &(dyn Fn() -> Instant + Send + Sync),
 ) -> Done {
@@ -339,10 +308,7 @@ async fn call(
         Err(_) => return broken,
     };
     let mut client = v1::heard_client::HeardClient::with_interceptor(channel, super::NAMES);
-    let (up, rx) = mpsc::channel(1);
-    let resend = Arc::new(Notify::new());
-    let _sending = Task(tokio::spawn(states(state.clone(), up, resend.clone())).abort_handle());
-    let mut down = match client.listen(ReceiverStream::new(rx)).await {
+    let mut down = match client.listen(v1::ListenRequest {}).await {
         Ok(r) => r.into_inner(),
         Err(s) => return ended_by(&s, false),
     };
@@ -378,7 +344,6 @@ async fn call(
             (Some(Message::Opened(_)), false, false) => {
                 shared.open(std::mem::take(&mut table), clock());
                 opened = true;
-                resend.notify_one();
             }
             _ => {
                 tracing::warn!(

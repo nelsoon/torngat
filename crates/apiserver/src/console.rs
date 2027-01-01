@@ -6,7 +6,6 @@
 //! binary messages.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,7 +18,8 @@ use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use torngat_api::{Name, Scope};
-use torngat_seam::channel::consoles::{Client, Cut, Held, InstancePath, Refused};
+pub use torngat_seam::channel::consoles::Session;
+use torngat_seam::channel::consoles::{Client, InstancePath, MAX_OUTPUTS, MAX_SESSIONS, Refused};
 use uuid::Uuid;
 
 use crate::answer::{Stream, Upgrade};
@@ -51,15 +51,11 @@ pub enum ConsoleError {
     Failed(String),
 }
 
-/// An open session: typed input goes in, what the guest writes comes out. Dropping it closes it.
-#[derive(Debug)]
-pub struct Session {
-    pub input: tokio::sync::mpsc::Sender<Vec<u8>>,
-    pub output: tokio::sync::mpsc::Receiver<Vec<u8>>,
-}
-
-type Boxed<T> = Pin<Box<dyn Future<Output = Result<T, ConsoleError>> + Send>>;
+#[cfg(any(test, feature = "test-util"))]
+type Boxed<T> = std::pin::Pin<Box<dyn Future<Output = Result<T, ConsoleError>> + Send>>;
+#[cfg(any(test, feature = "test-util"))]
 type Read = dyn Fn(ConsoleNode, Uuid, u32) -> Boxed<Vec<u8>> + Send + Sync;
+#[cfg(any(test, feature = "test-util"))]
 type Open = dyn Fn(ConsoleNode, Uuid, bool) -> Boxed<Session> + Send + Sync;
 
 /// The node a console is asked of: its id says which node's link is asked (#181: never another
@@ -70,9 +66,9 @@ pub struct ConsoleNode {
     pub uid: Uuid,
 }
 
-/// Reaches instances' consoles on their nodes, one of two ways: the program that holds the links to
-/// the nodes finds the node itself ([`Consoles::new`]); the customers' program asks that one, and
-/// reads nothing of a node ([`Consoles::by_channel`], #571).
+/// Reaches instances' consoles on their nodes: a program of the API asks the node-facing program,
+/// which finds the node, and reads nothing of a node ([`Consoles::by_channel`], #571). For tests, a
+/// node can be asked here ([`Consoles::new`]).
 #[derive(Clone)]
 pub struct Consoles {
     way: Way,
@@ -85,8 +81,9 @@ type Ended = dyn Fn(&'static str) + Send + Sync;
 
 #[derive(Clone)]
 enum Way {
-    /// Reads the end of a console log `(node, instance uid, max bytes)`, and opens a session
+    /// Tests only. Reads the end of a console log `(node, instance uid, max bytes)`, and opens a session
     /// `(node, instance uid, may type)`. The node is asked by its id ([`ConsoleNode`]).
+    #[cfg(any(test, feature = "test-util"))]
     Nodes { read: Arc<Read>, open: Arc<Open> },
     /// Names the instance to the node-facing program, which finds its node. All customers share what it
     /// serves at once, each organization its share of the sessions and of the outputs.
@@ -102,8 +99,6 @@ struct Opened {
     session: Session,
     /// Its node's name, where it was found here.
     node: Option<Name>,
-    /// Whether the node-facing program was lost under it: never, where there is none between.
-    cut: Cut,
     /// Its place in its organization's share, until it ended.
     share: Option<Share>,
 }
@@ -132,8 +127,9 @@ impl std::fmt::Debug for Consoles {
 }
 
 impl Consoles {
-    /// The consoles of the nodes this program reaches: the node is found in the records, on the
+    /// Tests only: consoles that these closures give. The node is found in the records, on the
     /// request's own handle.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn new<R, O>(
         read: impl Fn(ConsoleNode, Uuid, u32) -> R + Send + Sync + 'static,
         open: impl Fn(ConsoleNode, Uuid, bool) -> O + Send + Sync + 'static,
@@ -151,10 +147,20 @@ impl Consoles {
     /// The consoles that the node-facing program serves on the local channel. It is told the
     /// instance's names and id; no record of a node is read here.
     pub fn by_channel(client: Client) -> Self {
+        Self::channel(client, CONSOLES_OF_ONE, OUTPUTS_OF_ONE)
+    }
+
+    /// The same on the operators' socket, which no customer shares: the platform's own organization
+    /// may have all that it serves at once.
+    pub fn of_operators(client: Client) -> Self {
+        Self::channel(client, MAX_SESSIONS as u32, MAX_OUTPUTS as u32)
+    }
+
+    fn channel(client: Client, sessions_of_one: u32, outputs_of_one: u32) -> Self {
         Self::of(Way::Channel {
             client: Arc::new(client),
-            sessions: Shares::new(Place::Console, CONSOLES_OF_ONE),
-            outputs: Shares::new(Place::ConsoleOutput, OUTPUTS_OF_ONE),
+            sessions: Shares::new(Place::Console, sessions_of_one),
+            outputs: Shares::new(Place::ConsoleOutput, outputs_of_one),
         })
     }
 
@@ -182,6 +188,7 @@ impl Consoles {
     /// The end of the console log of the instance `at`, at most `bytes`.
     async fn output(&self, st: &AppState, at: &Names, bytes: u32) -> Result<Vec<u8>, ApiError> {
         match &self.way {
+            #[cfg(any(test, feature = "test-util"))]
             Way::Nodes { read, .. } => {
                 let (node, uid) = placed(st, at).await?;
                 read(node, uid, bytes).await.map_err(api_error)
@@ -200,6 +207,7 @@ impl Consoles {
     /// A session on the instance `at`.
     async fn open(&self, st: &AppState, at: &Names, may_type: bool) -> Result<Opened, ApiError> {
         match &self.way {
+            #[cfg(any(test, feature = "test-util"))]
             Way::Nodes { open, .. } => {
                 let (node, uid) = placed(st, at).await?;
                 let name = node.name.clone();
@@ -207,7 +215,6 @@ impl Consoles {
                 Ok(Opened {
                     session,
                     node: Some(name),
-                    cut: Cut::default(),
                     share: None,
                 })
             }
@@ -216,12 +223,10 @@ impl Consoles {
             } => {
                 let of = named(st, at).await?;
                 let share = sessions.take(&of.org)?;
-                let held = client.open(&of, may_type).await;
-                let Held { input, output, cut } = held.map_err(|r| channel_error(r, of))?;
+                let session = client.open(&of, may_type).await;
                 Ok(Opened {
-                    session: Session { input, output },
+                    session: session.map_err(|r| channel_error(r, of))?,
                     node: None,
-                    cut,
                     share: Some(share),
                 })
             }
@@ -352,6 +357,7 @@ async fn named(st: &AppState, at: &Names) -> Result<InstancePath, ApiError> {
 /// The node an instance is on (its name and id), and the instance's uid: only while the node
 /// record of that name holds the instance's `node_uid` (#181). The node's link is then asked by
 /// that id, so that a console is never asked of another node of the name.
+#[cfg(any(test, feature = "test-util"))]
 async fn placed(st: &AppState, at: &Names) -> Result<(ConsoleNode, Uuid), ApiError> {
     let (org, project, instance) = at;
     let inst = load_instance(st, org, project, instance).await?;
@@ -433,7 +439,6 @@ pub async fn console_session(
     let Opened {
         session,
         node,
-        cut,
         share,
     } = st.consoles.open(&st, &at, may_type).await?;
     let (org, project, instance) = at;
@@ -465,7 +470,7 @@ pub async fn console_session(
             let within = st.consoles.within;
             let refused = refused(&by, let_in, within);
             let leads = || leads(&st, since);
-            let end = relay(socket, session, cut, q.mode, within, leads, refused).await;
+            let end = relay(socket, session, q.mode, within, leads, refused).await;
             drop(share);
             closed(started, end);
         });
@@ -508,8 +513,9 @@ pub(crate) const NOT_CHECKED: &str =
 /// Why a session ends when the node closed its side.
 const BY_THE_NODE: &str = "closed by the node";
 
-/// Why a session ends when what is between the API and the node ended under it (the node-facing
-/// program: [`Cut`]), sent with close code 1012 (service restart): neither the node nor its guest did.
+/// Why a session ends when what is between the API and the node ended under it (the link to the node,
+/// the node-facing program), sent with close code 1012 (service restart): neither the node nor its
+/// guest did ([`Session::cut`]).
 pub(crate) const CUT_OFF: &str = "the console was cut off: open the session again";
 
 /// Why a session ends when the client closed it, or its connection is gone.
@@ -526,9 +532,9 @@ const NOT_READING: &str = "client not reading";
 /// restart).
 pub const NO_LONGER_LEADS: &str = "this controller no longer leads: open the session again";
 
-/// How long a session whose node closed it is given to see that this controller no longer leads
-/// (the node ends its sessions with its controller session, which can be before the check does),
-/// and so is closed with code 1012 and not 1000. Within the 2 s the tests allow after a change.
+/// How long a session that its node closed is given to see that this controller no longer leads,
+/// and so is closed with code 1012 and not 1000. One that was cut off ([`Session::cut`]) needs no
+/// such wait. Within the 2 s the tests allow after a change.
 const NODE_CLOSE_SETTLE: Duration = Duration::from_secs(1);
 
 /// How often a session closed by its node looks again whether this controller still leads.
@@ -646,14 +652,13 @@ async fn refused(by: &Authorized, let_in: tokio::time::Instant, within: Within) 
 /// every [`LEADS_EVERY`]), or `refused` ends ([`refused`]), then drops the session (the node's side
 /// closes) and closes the socket with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed
 /// and shown. A session that ends because this controller no longer leads, or whose node closed it
-/// and this controller no longer leads within [`NODE_CLOSE_SETTLE`] (the node ends its sessions with
-/// its controller session, as at a leader change), is closed with code 1012 and
-/// [`NO_LONGER_LEADS`]: the client opens it again, at the new leader. So is one that was `cut`, with
-/// [`CUT_OFF`]. A client that closed is answered with its own code, within [`CLOSE_WITHIN`] too.
+/// and this controller no longer leads within [`NODE_CLOSE_SETTLE`], is closed with code 1012 and
+/// [`NO_LONGER_LEADS`]: the client opens it again, at the new leader. So is one that was cut off
+/// ([`Session::cut`]) while it leads, with [`CUT_OFF`]. A client that closed is answered with its own
+/// code, within [`CLOSE_WITHIN`] too.
 async fn relay(
     socket: WebSocket,
     session: Session,
-    cut: Cut,
     mode: Mode,
     Within {
         idle,
@@ -665,7 +670,11 @@ async fn relay(
     refused: impl Future<Output = &'static str>,
 ) -> (&'static str, usize, usize) {
     let (mut sink, mut stream) = socket.split();
-    let Session { input, mut output } = session;
+    let Session {
+        input,
+        mut output,
+        cut,
+    } = session;
     let (mut typed, mut shown) = (0, 0);
     let from_client = async {
         let mut budget = Budget::new();
@@ -719,8 +728,10 @@ async fn relay(
         e = refused => e,
     };
     let (end, code) = match end {
-        BY_THE_NODE if cut.is_cut() => (CUT_OFF, close_code::RESTART),
-        BY_THE_NODE if !lost_within(&leads, NODE_CLOSE_SETTLE).await => (end, close_code::NORMAL),
+        BY_THE_NODE if cut.is_cut() && leads() => (CUT_OFF, close_code::RESTART),
+        BY_THE_NODE if !cut.is_cut() && !lost_within(&leads, NODE_CLOSE_SETTLE).await => {
+            (end, close_code::NORMAL)
+        }
         BY_THE_NODE | NO_LONGER_LEADS => (NO_LONGER_LEADS, close_code::RESTART),
         SIGNED_OUT | NOT_ALLOWED => (end, close_code::POLICY),
         NOT_CHECKED => (end, close_code::AGAIN),
