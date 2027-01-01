@@ -1934,6 +1934,7 @@ fn api_app(three: &Three, id: NodeId) -> axum::Router {
         places: torngat_apiserver::places::Places::default(),
         loads: torngat_apiserver::load::Loads::default(),
         formulas: torngat_apiserver::Formulas::default(),
+        on_nodes: m.ctl.on_nodes.clone(),
     };
     torngat_apiserver::testing::both_sides(state)
         .layer(axum::Extension(torngat_apiserver::testing::admin()))

@@ -266,6 +266,7 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         consoles: consoles(serving.links.clone()),
         leader: serving.leader.clone(),
         current: serving.current.clone(),
+        on_nodes: serving.on_nodes.clone(),
         uploads: Some(uploads.clone()),
         seam: seam.clone(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
@@ -488,6 +489,7 @@ fn without_services(data: &Path, at: Addresses, client: Client) -> Res<Running> 
         places: Places::operators(),
         loads: Loads::default(),
         formulas: Formulas::default(),
+        on_nodes: torngat_seam::InstancesByNode::default(),
     };
     let members = Members::default();
     let (slot, held) = tokio::sync::watch::channel(None);

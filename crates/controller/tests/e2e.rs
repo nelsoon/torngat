@@ -131,6 +131,7 @@ async fn env() -> Env {
         places: torngat_apiserver::places::Places::default(),
         loads: torngat_apiserver::load::Loads::default(),
         formulas: torngat_apiserver::Formulas::default(),
+        on_nodes,
     });
     Env {
         api,
