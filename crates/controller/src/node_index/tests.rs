@@ -3728,7 +3728,8 @@ async fn a_slow_confirmation_leaves_the_watch_its_time() {
     let watch = over.seam.watch_any(prefixes).await.unwrap();
     let mut feed = Feed::new(watch, Hooks::default());
     let wrote = write().await;
-    let ended = tokio::time::Instant::now();
+    // Well past: a timer rounds up, and the mark can come within a millisecond.
+    let ended = tokio::time::Instant::now() - Duration::from_millis(50);
     assert!(!feed.reached(wrote, ended).await);
     assert!(feed.reached_after(wrote, ended).await);
     drop(index);
