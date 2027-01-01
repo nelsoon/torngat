@@ -172,8 +172,9 @@ async fn what_cannot_be_uploaded_is_refused_before_anything_is_made() {
         o.stderr
     );
     let o = e.run(&upload("debian", good, &["--checksum", "abc"])).await;
+    // Refused by the command line, before the file is read.
     assert!(
-        o.code == 1 && o.stderr.contains("64 hex digits"),
+        o.code == 2 && o.stderr.contains("64 hex digits"),
         "{}",
         o.stderr
     );

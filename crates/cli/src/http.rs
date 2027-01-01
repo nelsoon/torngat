@@ -1193,27 +1193,10 @@ fn is_read(method: &Method) -> bool {
     *method == Method::GET || *method == Method::HEAD
 }
 
-/// Whether the request sends a part of an image's upload.
+/// Whether the request sends a part of an image's upload: `.../upload/parts/{n}`.
 fn is_upload_part(method: &Method, path: &str) -> bool {
-    let path: Vec<_> = path.split('/').collect();
-    *method == Method::PUT
-        && matches!(
-            path[..],
-            ["", "v1", "platform", "images", _, "upload", "parts", _]
-                | [
-                    "",
-                    "v1",
-                    "orgs",
-                    _,
-                    "projects",
-                    _,
-                    "images",
-                    _,
-                    "upload",
-                    "parts",
-                    _
-                ]
-        )
+    let of = path.rsplit_once('/').map(|(of, _)| of);
+    *method == Method::PUT && of.is_some_and(|of| of.ends_with("/upload/parts"))
 }
 
 /// Whether the request does no harm when it is made twice: any `503` to it is passed over to the

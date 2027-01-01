@@ -46,7 +46,7 @@ pub(crate) struct ImageUpload {
     #[arg(value_parser = path_arg())]
     file: PathBuf,
     /// The publisher's SHA-256 of the file: compared with the file before anything is sent
-    #[arg(long)]
+    #[arg(long, value_parser = publisher_checksum)]
     checksum: Option<String>,
     /// Volume type that keeps the image
     #[arg(long = "type", value_parser = parse_name)]
@@ -159,10 +159,10 @@ impl Progress {
 }
 
 /// `--checksum`, as the API writes one.
-fn publisher_checksum(given: &str) -> Result<String, String> {
+fn publisher_checksum(given: &str) -> Result<String, &'static str> {
     let hex = given.to_ascii_lowercase();
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("--checksum is a SHA-256: 64 hex digits".into());
+        return Err("--checksum is a SHA-256: 64 hex digits");
     }
     Ok(hex)
 }
@@ -399,14 +399,13 @@ pub(crate) async fn run(
 ) -> Result<ExitCode, String> {
     let project = kind.project_of(cli)?;
     let collection = kind.collection_path(project)?;
-    let expected = a.checksum.as_deref().map(publisher_checksum).transpose()?;
     // The API's checks of the name's spec, before the file is read.
     spec(a, "0".repeat(64))?;
     let platform = project.is_none();
     let mut from = Source::open(&a.file, largest(c, platform).await)?;
     let mut progress = Progress::new();
     let sha256 = from.sha256(&mut progress)?;
-    if let Some(expected) = expected.filter(|e| *e != sha256) {
+    if let Some(expected) = a.checksum.as_ref().filter(|e| **e != sha256) {
         return Err(format!(
             "the SHA-256 of {} is {sha256}, not the {expected} of --checksum: nothing was sent",
             from.shown
