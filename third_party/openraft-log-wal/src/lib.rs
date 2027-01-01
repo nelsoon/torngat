@@ -46,6 +46,10 @@ pub use codec::Payload;
 pub use raft_log::Config;
 pub use types::WalTypes;
 
+/// A read for replication stops at the entry that brings it to this many bytes, as encoded: it
+/// holds the log for as long as it reads, and a follower that lags asks again for what follows.
+const REPLICATION_READ_BYTES: u64 = 4 << 20;
+
 /// A [`raft_log`]-backed implementation of [`RaftLogStorage`].
 ///
 /// Every clone shares one [`RaftLog`] behind an async `RwLock`. openraft reads
@@ -152,6 +156,12 @@ where
         })
     }
 
+    /// How many entries the payload cache holds.
+    pub async fn cached_entries(&self) -> u64 {
+        let log = self.inner.log.read().await;
+        log.stat().payload_cache_item_count
+    }
+
     /// A receiver that completes (with an error, as its sender is dropped) once the last clone
     /// of this store is being dropped: nothing holds the log any more, and its close (pending
     /// records written and synced, the flush worker joined) is about to run. [`Self::released`]
@@ -201,6 +211,24 @@ where
             .map(|res| res.map(|(_log_id, payload)| payload.entry))
             .collect::<Result<Vec<_>, io::Error>>()?;
 
+        Ok(entries)
+    }
+
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<EntryOf<C>>, io::Error> {
+        let log = self.inner.log.read().await;
+        let (mut entries, mut bytes) = (Vec::new(), 0);
+        for res in log.read(start, end) {
+            let (_log_id, payload) = res?;
+            bytes += payload.encoded_len();
+            entries.push(payload.entry);
+            if bytes >= REPLICATION_READ_BYTES {
+                break;
+            }
+        }
         Ok(entries)
     }
 

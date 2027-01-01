@@ -683,11 +683,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   copy behind a read index) is `routes::read_mode`, decided by the caller, `consistency=leader`
   and the copy's follower half.
 - Raft's log (`log/` in the store's directory) is kept in files of at most 64 MiB or 16,384 records,
-  and its newest entries in memory as well: at most 64 MiB or 8,192 of those in closed files, and
-  all of the file being written (`open_log` in `crates/store/src/lib.rs`, which gives the reasons).
-  An entry that left memory is read from its file, as for a follower that is far behind. A file is
-  deleted once the purge after a snapshot passed every entry in it. A log written with other limits
-  opens as it is.
+  and its newest entries in memory as well: at most 64 MiB or 8,192 of them, those of the file being
+  written included, and only that file's own may go over (`open_log` in `crates/store/src/lib.rs`,
+  which gives the reasons). An entry that left memory is read from its file, as for a follower that
+  is far behind; one read for a follower stops at 4 MiB. A file is deleted once the purge after a
+  snapshot passed every entry in it. A log written with other limits opens as it is.
 - A stopped store can be read and forced offline, with no Raft core (`crates/store/src/recover.rs`),
   for the recovery of a controller whose cluster lost its majority (#234): `summary` shows its
   vote, its log's last, purged and committed entries, its applied entry and every membership it

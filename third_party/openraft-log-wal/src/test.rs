@@ -141,7 +141,10 @@ const LARGE: u64 = 100;
 
 /// Entry `index`: a small one, or from [`SMALL`] on a large one.
 fn entry(index: u64) -> EntryOf<CountedConfig> {
-    let len = if index < SMALL { 20 } else { 10_000 };
+    entry_of(index, if index < SMALL { 20 } else { 10_000 })
+}
+
+fn entry_of(index: u64, len: usize) -> EntryOf<CountedConfig> {
     EntryOf::<CountedConfig> {
         log_id: openraft::testing::log_id::<CountedConfig>(1, 1, index),
         payload: EntryPayload::Normal(Counted("x".repeat(len))),
@@ -158,10 +161,12 @@ fn small_cache(dir: &TempDir) -> Config {
 
 /// Appends `entries` and waits until they are on disk.
 async fn append(log: &mut WalLogStore<CountedConfig>, entries: std::ops::Range<u64>) {
+    append_all(log, entries.map(entry).collect()).await;
+}
+
+async fn append_all(log: &mut WalLogStore<CountedConfig>, entries: Vec<EntryOf<CountedConfig>>) {
     let (tx, rx) = CountedConfig::oneshot();
-    log.append(entries.map(entry), IOFlushed::signal(tx))
-        .await
-        .unwrap();
+    log.append(entries, IOFlushed::signal(tx)).await.unwrap();
     rx.await.unwrap().unwrap();
 }
 
@@ -180,7 +185,7 @@ async fn small_then_large(dir: &TempDir) -> WalLogStore<CountedConfig> {
 
 /// The cache let most entries go: it counts what they take, without encoding them.
 async fn assert_cache_is_bounded(log: &WalLogStore<CountedConfig>) {
-    let kept = log.inner.log.read().await.stat().payload_cache_item_count;
+    let kept = log.cached_entries().await;
     assert!(kept < SMALL / 2, "{kept} entries kept");
 }
 
@@ -213,5 +218,39 @@ fn opening_a_log_encodes_no_entry() {
         assert_cache_is_bounded(&log).await;
         let read = log.try_get_log_entries(..).await.unwrap();
         assert!(read.into_iter().eq((0..SMALL + LARGE).map(entry)));
+    });
+}
+
+/// A read for replication ends at the entry that reaches its bound in bytes, never before the
+/// first, from the cache and from a closed file.
+#[test]
+fn a_read_for_replication_is_bounded_in_bytes() {
+    CountedConfig::run(async {
+        const MIB: usize = 1 << 20;
+        let dir = TempDir::new().unwrap();
+        let mut log = WalLogStore::open_with_config(small_cache(&dir)).unwrap();
+        let mut entries: Vec<_> = (0..6).map(|i| entry_of(i, MIB)).collect();
+        entries.push(entry_of(6, 5 * MIB));
+        entries.extend((7..300).map(|i| entry_of(i, 20)));
+        append_all(&mut log, entries.clone()).await;
+        for from_file in [false, true] {
+            assert_eq!(log.cached_entries().await < 300, from_file);
+            for (start, end, read) in [
+                (0, 6, 4),
+                (0, 2, 2),
+                (4, 300, 3),
+                (6, 300, 1),
+                (7, 300, 293),
+            ] {
+                let got = log.limited_get_log_entries(start, end).await.unwrap();
+                let start = start as usize;
+                assert_eq!(got.len(), read, "{start}..{end}");
+                assert!(got == entries[start..start + read]);
+            }
+            // The first file is closed by now: with one more entry, those in it leave the cache.
+            if !from_file {
+                append_all(&mut log, vec![entry_of(300, 20)]).await;
+            }
+        }
     });
 }
