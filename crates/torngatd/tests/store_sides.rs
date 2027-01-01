@@ -71,19 +71,20 @@
 //! What it misses, said plainly: a write done behind any other method counts only where the store
 //! is called; a key made by a method of another crate is not seen; two methods of one name in a
 //! crate both count; a free function reached through a re-export
-//! (`torngat_controller::finish_deletes_once`, re-exported from `deletes`) or a glob import is not
-//! followed; functions of one name in one file are one site (their sides, their keys and the
-//! keyless check merged); a store under a type alias or behind an accessor (`ctl.store()`) is not
-//! a binding; a key put into a value (a transaction) by a function that does not write
-//! counts as read only (`platform/bootchecks`, deleted with a node by the API); a store reached
-//! under another name than those above; a key passed as a value from a function of one side to a
-//! function of another counts for the side that names it; a page's read through a function that is
-//! given the prefix is a keyed call of its caller only for those of [`PAGE_READS`]. Keys are told apart by keyspace, and by
-//! their first segment in `platform` and `keys` (their second in `platform/settings` and
-//! `platform/raft`); a prefix read whole shows as `platform/raft/`. A function that writes counts
-//! every key it names as written, also those it only reads or puts in a condition. A store named
-//! by a function that is not a site (it calls no method of the store or the handle and names no
-//! key, such as one that hands the store to another crate) is checked only where a site does it:
+//! (`torngat_controller::finish_deletes_once`, re-exported from `deletes`; those of the agent's
+//! root are followed) or a glob import is not followed; functions of one name in one file are one
+//! site (their sides, their keys and the keyless check merged); a store under a type alias or
+//! behind an accessor (`ctl.store()`) is not a binding; a key put into a value (a transaction) by
+//! a function that does not write counts as read only (`platform/bootchecks`, deleted with a node
+//! by the API); a store reached under another name than those above; a key passed as a value from
+//! a function of one side to a function of another counts for the side that names it; a page's read
+//! through a function that is given the prefix is a keyed call of its caller only for those of
+//! [`PAGE_READS`]. Keys are told apart by keyspace, and by their first segment
+//! in `platform` and `keys` (their second in `platform/settings` and `platform/raft`); a prefix
+//! read whole shows as `platform/raft/`. A function that writes counts every key it names as
+//! written, also those it only reads or puts in a condition. A store named by a function that is
+//! not a site (it calls no method of the store or the handle and names no key, such as one that
+//! hands the store to another crate) is checked only where a site does it:
 //! none is known since #144 S2-6e (a member's ask for its API certificate goes through
 //! `Server.Certificate` on the handle, as a voter's does since Q364 c).
 
@@ -1963,6 +1964,11 @@ fn read_files(root: &Path) -> Vec<File> {
 
 /// The functions a call of `path` from file `from` may be: by its module path and the file's
 /// `use` items. A call through a method or a type (`x.f()`, `T::f()`) is not followed.
+///
+/// A function that a crate's root only re-exports is followed for the agent's alone, whose
+/// functions are in modules that the root re-exports them from. For every crate, the scan finds
+/// more than [`the_key_prefixes_of_each_side_are_pinned`] pins: a change of the pins and of
+/// [`KEYLESS`], and one of its own.
 fn resolve(files: &[File], from: usize, path: &[String]) -> Vec<(usize, usize)> {
     let f = &files[from];
     let mut p: Vec<String> = path.to_vec();
@@ -2006,6 +2012,19 @@ fn resolve(files: &[File], from: usize, path: &[String]) -> Vec<(usize, usize)> 
         for (k, h) in g.funcs.iter().enumerate() {
             if &h.name == name {
                 out.push((i, k));
+            }
+        }
+    }
+    if out.is_empty() && krate == "torngat_agent" && module == "crate" {
+        // The root's `use` of the name, unless it is the very call that led here.
+        for (i, g) in files.iter().enumerate() {
+            if g.krate == krate
+                && g.module == "crate"
+                && let Some(full) = g.imports.get(name)
+                && full.len() > 1
+                && (i, full) != (from, &p)
+            {
+                return resolve(files, i, full);
             }
         }
     }
@@ -3032,8 +3051,6 @@ fn reached_from(files: &[File], path: &str) -> BTreeMap<(usize, usize), (usize, 
 /// words). The customers' API's listeners, its uploads' directory and the local socket on which it
 /// gives them to the serving program.
 const CUSTOMERS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
-    // Not run: a method `open`, found by its name for the opening of a file.
-    ("crates/agent/src/lib.rs", "dial", &["TcpStream"]),
     // The API's two listeners: opened with the controller's TLS, served by the API server's router.
     ("crates/apiserver/src/error.rs", "into_response", &["axum"]),
     ("crates/apiserver/src/lib.rs", "serve", &["axum", "hyper"]),
@@ -3176,13 +3193,32 @@ fn names_a_link_or_an_endpoint(t: &[Tok]) -> BTreeSet<&str> {
     out
 }
 
+/// A call through the agent's crate root, which only re-exports the function, is followed into the
+/// module that has it ([`resolve`]): the scans of the programs read what writes their private files.
+#[test]
+fn the_scan_follows_the_agent_s_re_exports() {
+    let files = read_files(&root());
+    let reached = reached_from(&files, "crates/torngatd/src/tenant.rs");
+    let found: BTreeSet<(&str, &str)> = reached
+        .keys()
+        .map(|&(i, k)| (files[i].path.as_str(), files[i].funcs[k].name.as_str()))
+        .collect();
+    for name in ["replace_private", "write_replacing"] {
+        assert!(
+            found.contains(&("crates/agent/src/certs.rs", name)),
+            "{name}: {found:?}"
+        );
+    }
+}
+
 /// #571: the customers' program names no link to a node, no control or join endpoint and no other
 /// caller of the controller program ([`names_a_link_or_an_endpoint`]) in its own file; in the functions
 /// it runs ([`reached_from`]) those that do are exactly [`NAMED_AND_NOT_GIVEN`]. Its own file
 /// names no listener and no upload of a kind of its own; in those functions the words are exactly
 /// [`CUSTOMERS_PROGRAM_NAMES`]: its two listeners, its uploads and the local socket it gives them on.
 /// Not seen: a method of a type the calling file never names, a call through a
-/// `pub use` (such as `torngat_controller::serve_join`; the word itself is), and tonic's own
+/// `pub use` of another crate than the agent's ([`resolve`]; such as
+/// `torngat_controller::serve_join`; the word itself is), and tonic's own
 /// `serve(addr)`, which names no listener. What a running one listens on is seen on a node
 /// (`image/test/hardening.sh`).
 #[test]
