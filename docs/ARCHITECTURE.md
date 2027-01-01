@@ -2397,7 +2397,10 @@ instance, a volume, an image or a network is checked too (`customers_write.rs`):
 exact state of its key, a record written again keeps its uid and, but for a short list, its status, one
 of which something may be on a node is not removed, and a new one has a uid that the
 controller program gave (`Seam::new_uid`, the call `Uid.New`; `issued.rs`: in memory, 4,096 at most,
-10 minutes each, 50 a second, forgotten with the lead). The customers'
+10 minutes each, 50 a second, forgotten with the lead). What the serving program writes of a node's
+record is checked there as well (`node_record.rs`): the record as stored, with the fields of its status
+that the node reports; and of what the scheduling program writes of it, whether the leader hears the
+node. The customers'
 program connects as the first ([below](#the-customers-program)); the operators' program
 connects as the second ([below](#the-operators-program)). The API's tests give each side's routes that
 side's handle, so a route that needs a key off its side's list fails there; two do and are refused,
@@ -2773,8 +2776,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   have a member made or marked by writing a node's roles first, have any reachable peer address set on
   a member still `adding` by writing the node's `spec.peer_address` first (its pinned peer key still
   decides who may answer there), replace the administrator keys, end a wait under any fingerprint
-  and set the hold. The serving program writes node records too: what that gives it is in
-  docs/SECURITY-NOTES.md, "What a taken-over serving program can still do".
+  and set the hold. The serving program writes node records too, but only what a node reports, no
+  role and no `spec.peer_address` (`crates/seam/src/node_record.rs`).
 - **The operations that sign** (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a; built, in
   one process): `Node.RenewCertificate` and `Member.FirstCertificates`. `crates/seam` defines
   them (`torngat_seam::Operations`); `torngat_controller::signing::Signing` implements them with

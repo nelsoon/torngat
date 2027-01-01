@@ -1121,8 +1121,9 @@ The address is the one given with `--peer-address` (`spec.peer_address` in the A
 connection to the controller comes from, as the controller sees that connection (`status.control_address`), at port
 7445: never what the node reports about itself. **Behind address translation or a proxy between the node and the
 controller, that is the translator's or the proxy's address, not the node's: give the address explicitly.** Give it too
-when the members use a network of their own. Without `--peer-address`, `set-roles` prints the address that was
-recorded.
+when the members use a network of their own, and where you want the address to rest on your word alone: without it, the
+program that the nodes connect to says what the address is. Without `--peer-address`, `set-roles` prints the address
+that was recorded.
 
 While the membership is `adding`, its address can be corrected with the same command:
 

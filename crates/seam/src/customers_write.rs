@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::issued::Spent;
 use crate::ledger::Adds;
 use crate::record::{self, Scoped};
-use crate::{Caller, Here, List, Seam};
+use crate::{Caller, Here, List, Seam, node_record};
 
 /// The keyspaces of the four kinds.
 const RECORDS: List = List {
@@ -44,13 +44,13 @@ const RECORDS: List = List {
 
 /// A put (or a delete, without a value) of a key.
 pub(crate) struct Written<'a> {
-    key: &'a Key,
-    value: Option<&'a [u8]>,
-    on: Option<On>,
+    pub(crate) key: &'a Key,
+    pub(crate) value: Option<&'a [u8]>,
+    pub(crate) on: Option<On>,
 }
 
 /// The state of its key that a write is on.
-enum On {
+pub(crate) enum On {
     Absent,
     /// This revision, by the transaction's condition of this position, or by the precondition of a
     /// write by itself.
@@ -314,7 +314,7 @@ fn keeps_metadata<So: Status>(old: &Object<So::Spec, So>, new: &Object<So::Spec,
 /// What `key` holds at `revision`. At another one, the store's answer to a write on the condition at
 /// `position` (`None`: to one with a precondition). This replica's copy says it without the leader, as
 /// one revision has one value.
-async fn held(
+pub(crate) async fn held(
     store: &Store,
     key: &Key,
     revision: u64,
@@ -336,13 +336,15 @@ async fn held(
 }
 
 impl Seam {
-    /// Checks `writes`, whose keys are on the caller's lists, against the rule. The uids of the records
-    /// they make are spent from here on: the write's answer goes to [`crate::issued::Issued::settle`].
+    /// Checks `writes`, whose keys are on the caller's lists, against the caller's rule: this one for the
+    /// customers' API, [`node_record`]'s for the serving and the scheduling programs. The uids of the records they make are
+    /// spent from here on: the write's answer goes to [`crate::issued::Issued::settle`].
     pub(crate) async fn may_write_records(
         &self,
         h: &Here,
         writes: Vec<Written<'_>>,
     ) -> Result<Spent, StoreError> {
+        node_record::check(self.caller, &h.store, &writes).await?;
         let is_record = |w: &Written<'_>| RECORDS.holds_key(w.key.as_str());
         if self.caller != Caller::Tenant || !writes.iter().any(is_record) {
             return Ok(Spent::default());

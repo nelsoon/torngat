@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 /// The items (files under the workspace root, and the `fn` or `struct` that holds the name) where
 /// the report's field may be named.
-const ALLOWED: [(&str, &str); 7] = [
+const ALLOWED: [(&str, &str); 8] = [
+    // The rule on what the serving program writes of a node (#571): it lets the field through.
+    ("crates/seam/src/node_record.rs", "reported"),
     ("crates/controller/src/controller_keys.rs", "ready_once"),
     ("crates/controller/src/service.rs", "Report"),
     ("crates/controller/src/service.rs", "split"),
@@ -240,7 +242,10 @@ fn the_scan_finds_fields_not_paths() {
 
 /// The items where the membership report's field (`NodeStatus.membership`, RR-2, #240) is named
 /// after a dot (role removal, RR-3, spec row 3).
-const MEMBERSHIP_READERS: [(&str, &str); 9] = [
+const MEMBERSHIP_READERS: [(&str, &str); 10] = [
+    // The rule on what the serving program writes of a node (#571): it lets the field through, and
+    // decides nothing from it.
+    ("crates/seam/src/node_record.rs", "reported"),
     // The member gate's second half.
     ("crates/members/src/admit.rs", "gate"),
     // The step that ends a removal's wait, read from a node's report: the one place of the
@@ -303,7 +308,8 @@ fn fields_read(code: &str, name: &str) -> Vec<String> {
 /// The function `step_of_removal` (the one place the node's membership report is read to decide a
 /// removal's step) is called only by the leader's removal pass and by `Register`'s check of the
 /// step for the write budget (#158, Q329 a): anything else would be a new reader that the list
-/// above does not name. The readers list holds 9 entries, as the owner allowed (Q329 a): registration
+/// above does not name. The readers list holds the 9 entries that the owner allowed (Q329 a), and the
+/// one of #571 that lets the field through (for the owner's approval): registration
 /// reaches the field only through this function and the comparison `membership_report_changed`,
 /// both in `removals.rs`.
 #[test]
@@ -355,7 +361,7 @@ fn step_of_removal_has_two_callers() {
     );
 }
 
-/// What a node reports of its membership is read only by the 9 readers of `MEMBERSHIP_READERS` (the
+/// What a node reports of its membership is read only by the 10 readers of `MEMBERSHIP_READERS` (the
 /// member gate, the leader's removal pass through `step_of_removal`, and the others named there),
 /// besides its decoding and what the API shows (spec row 3, M13). Skipped: the node's agent
 /// (`crates/agent`, which sends the report), the report's builder in the daemon

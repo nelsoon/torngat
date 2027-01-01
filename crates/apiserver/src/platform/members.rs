@@ -1678,11 +1678,11 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
-    /// The stated limit (S2-N7), pinned: an update that says nothing of the roles follows those that
-    /// the node's record holds, whoever wrote them. So a taken-over serving program, which may ask for
-    /// no operation on a member (#571), has a node made one by the next update of an administrator.
+    /// An update that says nothing of the roles follows those that the node's record holds, and they
+    /// are an administrator's: the serving program writes none (#571, S2-N7), so a taken-over one has no
+    /// member made by the next update of an administrator.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_update_of_a_node_follows_roles_that_the_serving_program_wrote() {
+    async fn an_update_of_a_node_follows_no_role_of_the_serving_program_s() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = race_env(dir.path(), serde_json::json!(["compute"])).await;
         let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
@@ -1697,10 +1697,14 @@ mod tests {
             serde_json::to_vec(&node).unwrap(),
             torngat_store::Precondition::Revision(v.revision),
         );
-        put.await.unwrap();
-        let members = super::follow_roles(&st, committed(&st), &n1, None, false)
-            .await
-            .unwrap();
+        let wrote = put.await;
+        let follows = || super::follow_roles(&st, committed(&st), &n1, None, false);
+        let members = follows().await.unwrap();
+        assert!(members.current(&n1).unwrap().is_none());
+        assert!(matches!(wrote, Err(torngat_store::StoreError::Refused(_))));
+        // An administrator's are followed.
+        set_roles(&store, serde_json::json!(["standby-controller"])).await;
+        let members = follows().await.unwrap();
         assert!(members.current(&n1).unwrap().is_some());
         store.shutdown().await.unwrap();
     }

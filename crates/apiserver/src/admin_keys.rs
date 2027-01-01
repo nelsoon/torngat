@@ -84,7 +84,7 @@ impl KeyCache {
     }
 
     /// A cache whose lists are kept for `max_age` (production: [`CACHE_MAX_AGE`], [`KeyCache::new`]).
-    fn with_max_age(max_age: Duration) -> Result<Self, KeyError> {
+    pub(crate) fn with_max_age(max_age: Duration) -> Result<Self, KeyError> {
         Ok(Self {
             current: Arc::new(Cached::with_max_age(admin_keys_key()?, max_age)),
             local: Arc::default(),

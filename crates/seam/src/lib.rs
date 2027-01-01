@@ -62,6 +62,7 @@ pub mod in_folder;
 mod issued;
 mod ledger;
 mod local;
+mod node_record;
 mod on_node;
 pub mod operations;
 mod organization_state;
@@ -335,8 +336,9 @@ pub const SERVING_READS: List = List {
 
 /// What the serving program may write: what nodes report of their own instances, pools, volumes and
 /// images, the end of a volume's delete (its record, its key by [`Seam::destroy_volume_key`], its
-/// operation), the nodes' records, and the store's history once (`sync_history`). By prefix, so of any
-/// node and any customer: that a node reports of its own alone is this program's own check.
+/// operation), what a node's record says that the node reports ([`node_record`]), and the store's history
+/// once (`sync_history`). By prefix, so of any node and any customer: that a node reports of its own
+/// alone is this program's own check.
 pub const SERVING_WRITES: List = List {
     allowed: &[
         "compute",
@@ -373,7 +375,8 @@ pub const SCHEDULING_READS: List = List {
 
 /// What the scheduling program may write: its read list but the provider networks and the volume
 /// types, which it reads only. `network/` holds the provider networks' address allocations, in
-/// records of their own (#144 S2-4n, Q460 b).
+/// records of their own (#144 S2-4n, Q460 b). Of a node's record it writes only whether the leader
+/// hears the node ([`node_record`]).
 pub const SCHEDULING_WRITES: List = List {
     allowed: &[
         "compute",
@@ -1472,7 +1475,8 @@ impl Seam {
     /// whole of it, before it is sent. The customers' caller puts an organization's state key again
     /// as it is, on its revision, and nothing else; the operators' a project's
     /// ([`organization_state`]). What the customers' writes of customers' resources, here and in
-    /// [`Seam::put`] and [`Seam::delete`], is under a rule of its own ([`customers_write`]).
+    /// [`Seam::put`] and [`Seam::delete`], is under a rule of its own ([`customers_write`]), and so are
+    /// the serving and the scheduling programs' writes of a node's record ([`node_record`]).
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
         match &self.form {
             Form::Here(h) => {
@@ -1562,9 +1566,11 @@ impl Seam {
             Form::There(c) => return c.transact_in(lead, fence, txn).await,
         };
         let table = self.fence_of(h, "write pinned to a lead")?;
-        // The rules on what a caller of the API writes ([`organization_state`], [`customers_write`])
-        // are not run here: this call never goes on the list of either without them.
+        // The rules of [`Seam::may_write_records`] are run here: [`node_record`]'s, and for a caller of
+        // the customers' API [`customers_write`]'s. Two are not, [`organization_state`]'s and the
+        // quotas' ([`Seam::adds`]): this call never goes on the list of a caller of the API without them.
         self.may_transact(&txn)?;
+        self.may_write_records(h, Written::all_of(&txn)).await?;
         let _admitted = table.admit(fence)?;
         h.store.transact_in(lead, txn).await
     }

@@ -2417,8 +2417,9 @@ fn wait_applied_is_called_only_where_allowed() {
 /// the rule on an organization's state key (`crates/seam/src/tests/organization_state.rs`, #571: the
 /// customers' caller puts it again in a transaction, as it is, and in no other way), those of the
 /// rule on what that caller writes of customers' resources
-/// (`crates/seam/src/tests/customers_write.rs`, #571: it holds for a transaction too), and
-/// the provider networks' address allocations (#144 S2-4n): the interface pass
+/// (`crates/seam/src/tests/customers_write.rs`, #571: it holds for a transaction too), those of the
+/// rule on what the serving program writes of a node (`crates/seam/src/tests/node_record.rs`, #571,
+/// likewise), and the provider networks' address allocations (#144 S2-4n): the interface pass
 /// (`crates/controller/src/interfaces.rs`, an address given on the condition that the provider
 /// network and its record are as read) and the API's provider networks
 /// (`crates/apiserver/src/platform/provider_networks.rs`, a provider network deleted with its
@@ -2449,8 +2450,10 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 52] = [
+    const ALLOWED: [&str; 53] = [
         "crates/store/src/lib.rs",
+        // What the serving program writes of a node (#571).
+        "crates/seam/src/tests/node_record.rs",
         // A session that its browser binds to a key (#558), on the condition that it is as read.
         "crates/apiserver/src/auth/browser.rs",
         // The limits of a quota (#145), on the condition that they, and the organization, are as read.
@@ -2602,6 +2605,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/tests/api_callers.rs"
             || f == "crates/seam/src/tests/organization_state.rs"
             || f == "crates/seam/src/tests/customers_write.rs"
+            // What the serving program writes of a node (#571).
+            || f == "crates/seam/src/tests/node_record.rs"
             // A put that a quota lets in, on the condition that it had (#145).
             || f == "crates/seam/src/lib.rs"
             || f == "crates/seam/src/tests/quotas.rs"

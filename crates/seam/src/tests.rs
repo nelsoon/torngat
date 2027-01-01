@@ -22,6 +22,7 @@ use super::*;
 mod api_callers;
 mod customers_write;
 pub(crate) mod members;
+mod node_record;
 mod organization_state;
 pub(crate) mod project_end;
 mod quotas;
@@ -358,7 +359,12 @@ async fn conditions_on_readable_keys_are_accepted() {
     let store = open(dir.path()).await;
     let serving = Seam::serving(store.clone(), None);
     for (seam, node, third) in [
-        (&serving, "platform/nodes/n1", "platform/roleremovals/n1"),
+        // A record that is under no rule of its own, as a node's is (`node_record.rs`).
+        (
+            &serving,
+            "platform/storagepools/p1",
+            "platform/roleremovals/n1",
+        ),
         (
             &serving.for_operators(),
             "platform/nodes/n2",
