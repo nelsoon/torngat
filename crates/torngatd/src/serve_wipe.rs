@@ -13,14 +13,15 @@
 //! Cut anywhere, it is finished by the next run: what is left is removed, and the directory is
 //! synced again whether or not anything was left.
 //!
-//! And `torngatd tenant-wipe` (#571), the same of the customers' program's directory
-//! ([`crate::tenant`]), which keeps the same two parts: run after it, in the same places and on the
-//! same terms, by `torngat-controller-tenant-wipe.service` as that program's user.
+//! And `torngatd platform-wipe` and `tenant-wipe` (#571), the same of the operators' and of the
+//! customers' program's directory ([`crate::platform`], [`crate::tenant`]), which keep the same two
+//! parts: run after it, in that order, in the same places and on the same terms, by
+//! `torngat-controller-platform-wipe.service` and `-tenant-wipe.service` as those programs' users.
 
 use std::path::{Path, PathBuf};
 
 use crate::Res;
-use crate::seam_sockets::{SERVING_USER, TENANT_USER};
+use crate::seam_sockets::{PLATFORM_USER, SERVING_USER, TENANT_USER};
 use crate::serve::{BUSY, TLS_DIR, UPLOADS_DIR};
 
 /// `torngatd serve-wipe` on the serving program's directory `data`. Refused as busy
@@ -30,6 +31,13 @@ pub(crate) fn wipe(data: &Path) -> Res<()> {
     crate::program::not_dumpable("serving")?;
     crate::program::never_root(rustix::process::geteuid(), "serving", SERVING_USER)?;
     empty_held(data, BUSY)
+}
+
+/// `torngatd platform-wipe` on the operators' program's directory `data`, as [`wipe`].
+pub(crate) fn wipe_platform(data: &Path) -> Res<()> {
+    crate::program::not_dumpable("operators'")?;
+    crate::program::never_root(rustix::process::geteuid(), "operators'", PLATFORM_USER)?;
+    empty_held(data, crate::platform::BUSY)
 }
 
 /// `torngatd tenant-wipe` on the customers' program's directory `data`, as [`wipe`].

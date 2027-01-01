@@ -631,7 +631,9 @@ is started, stopped and restarted with the other two; its log is `journalctl -u 
 is the **customers' program**, `torngat-controller-tenant.service` (`torngatd tenant`), as the user `torngat-tenant`,
 with its files in `/var/lib/torngat-controller-tenant`: it answers the customers' API, keeps the key of its certificate and the image
 uploads of projects there, and holds no connection to a node: a console goes through the serving program. It stops and
-restarts with the controller program. The extension of a release also has the **formula program**,
+restarts with the controller program. The fifth is the **operators' program**, `torngat-controller-platform.service`
+(`torngatd platform`), as the user `torngat-platform`, with its directory in `/var/lib/torngat-controller-platform`. It serves
+nothing yet: the operators' API is the serving program's. The extension of a release also has the **formula program**,
 which runs twice: `torngat-formulas.service`, as the user `torngat-formulas`, checks and runs the formulas of customers'
 custom constraints, and `torngat-formulas-conditions.service`, as the user `torngat-formulas-conditions`, judges the conditions of roles
 and deny rules. While the first does not run on a controller, customers with such limits get
@@ -644,8 +646,8 @@ interface. It is inactive until you wrote [the names](install.md#browsers). It s
 the controller program, and its log is `journalctl -u torngat-web`.
 
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of
-  the store, and that starts the other three. Do not enable or start `torngat-controller`,
-  `torngat-controller-serve`, `torngat-controller-schedule` or `torngat-controller-tenant` yourself.
+  the store, and that starts the other four. Do not enable or start `torngat-controller`,
+  `torngat-controller-serve`, `torngat-controller-schedule`, `torngat-controller-platform` or `torngat-controller-tenant` yourself.
 - The serving program stops and restarts with the controller program. Restarted alone (`systemctl restart
   torngat-controller-serve`), it costs a few seconds without the operators' API and the endpoints on that controller, closes the open consoles, and does not
   change which controller leads. While it does not run on the controller that leads, the cluster's operators' API and endpoints do
@@ -662,6 +664,8 @@ the controller program, and its log is `journalctl -u torngat-web`.
   consoles; nodes, instances and the operators' API go on. While it does not run on the controller that leads, the cluster
   has no customers' API, and no other controller takes the lead for it: see
   [A controller without the customers' API](#a-controller-without-the-customers-api).
+- The operators' program, too, stops and restarts with the controller program. Restarted alone or stopped, it changes
+  nothing that you can see, for as long as it serves nothing.
 - Restart the controller program alone with `systemctl restart torngat-controller`, only while the agent runs, never
   while it is masked (a procedure below has the controller stopped on purpose). Restarting `torngatd` does not
   restart it. The API and the endpoints of that controller refuse connections for a few seconds meanwhile; a request
@@ -686,15 +690,16 @@ the controller program, and its log is `journalctl -u torngat-web`.
   certificate's `WARNING` appears, when expiry is near. On the node, `systemctl show -P LoadState torngatd` prints
   `masked`.
 - Logs: `journalctl -u torngatd -u torngat-controller -u torngat-controller-serve -u torngat-controller-schedule
-  -u torngat-controller-tenant`.
-- When the node's membership ends, the agent stops the four programs and has the directories of the three that have one
+  -u torngat-controller-platform -u torngat-controller-tenant`.
+- When the node's membership ends, the agent stops the five programs and has the directories of the four that have one
   emptied, each as its own user: first `/var/lib/torngat-controller` by `torngat-controller-wipe.service`, then, only if that succeeded,
   `/var/lib/torngat-controller-serve` by `torngat-controller-serve-wipe.service` (the keys and certificates of the operators' API
-  and the endpoints, and the uploads of the platform's images not yet imported), then, if it is there, `/var/lib/torngat-controller-tenant`
+  and the endpoints, and the uploads of the platform's images not yet imported), then
+  `/var/lib/torngat-controller-platform` by `torngat-controller-platform-wipe.service`, if it is there, then, if it is there, `/var/lib/torngat-controller-tenant`
   by `torngat-controller-tenant-wipe.service` (the customers' API's key and certificate, and the uploads of projects' images). A wipe cut short or failed is tried again every minute,
   and at the agent's next start. Do not start any of these units yourself: on a controller or a standby controller it stops
   the programs and is then refused, and nothing starts them again by itself. To bring them back, run `systemctl
-  restart torngatd`: at its start the agent starts the controller program, and with it the other three. (During a
+  restart torngatd`: at its start the agent starts the controller program, and with it the other four. (During a
   `torngatd restore` in place that was cut short, `torngat-controller-serve-wipe.service` is not refused: it deletes
   the server keys, which are made again, and the image uploads.) The controller program keeps its own copy of the
   membership in `/var/lib/torngat-controller/member/membership.json`; the directories are emptied only once that copy
@@ -900,7 +905,9 @@ has served for 5 seconds, so a program that ends each time within 5 seconds of s
 
 1. On the node, read why: `systemctl status torngat-controller-tenant` and `journalctl -u torngat-controller-tenant`.
    - It is inactive because a start condition was not met, and the log of `torngat-controller` says that the user
-     `torngat-tenant` is missing: [update the host image](changes.md#updating-a-nodes-operating-system).
+     `torngat-tenant` is missing: the node's host image lacks it; [install this release's](changes.md#updating-a-nodes-operating-system).
+     (With a host image from before that user, the controller program itself does not start:
+     [Troubleshooting](troubleshooting.md).)
    - It is started again every 2 seconds: its log says why, most often a port that is taken or a damaged certificate
      file ([Troubleshooting](troubleshooting.md)).
    - It was stopped by hand: it is inactive, not failed, and nothing starts it again. `systemctl restart
@@ -1063,7 +1070,7 @@ systemctl start torngatd
 
 It prints what it removed (`/var/lib/torngat-controller/store`, `/var/lib/torngat-controller/member` with the member key,
 `/var/lib/torngat-controller/uploads` if an earlier release left one, `tls` and `uploads` in
-`/var/lib/torngat-controller-serve` and in `/var/lib/torngat-controller-tenant`, and the membership). If it is cut short or fails, run it
+`/var/lib/torngat-controller-serve`, `/var/lib/torngat-controller-platform` and `/var/lib/torngat-controller-tenant`, and the membership). If it is cut short or fails, run it
 again: it finishes what is left. Nothing else is touched: the node's identity and key, its instances, volumes and pools stay as they are. On any node, it also deletes
 the admin token files that an earlier version wrote, if there are any (`admin-token`, `admin-token.new`): on a node
 that is not the controller they would be a live credential of a cluster that still takes that token. It is refused
@@ -1180,8 +1187,8 @@ reports, a hint, and nothing acts on it: before you run `recover-store`, check o
 at most one of three parts:
 
 - `held`: the node is a member (`cluster_uid`, `id`, `kind`: `controller` or `non_voting`);
-- `cleared`: its membership ended, and the directories of its controller, serving and customers' programs (`/var/lib/torngat-controller`, and that name
-  with `-serve` and with `-tenant`) were emptied since the agent last started (or there were none): the node holds nothing of that cluster's memberships at that `id` or below;
+- `cleared`: its membership ended, and the directories of its controller, serving, operators' and customers' programs (`/var/lib/torngat-controller`, and that name
+  with `-serve`, `-platform` and `-tenant`) were emptied since the agent last started (or there were none): the node holds nothing of that cluster's memberships at that `id` or below;
 - `clearing`: its membership ended, and one of these directories is not emptied yet. `reason` says why:
   - `pending`: the wipe has not finished yet (seconds);
   - `no_evidence`: the controller program has no evidence of its own that the membership ended. Nothing is removed
@@ -1193,7 +1200,7 @@ at most one of three parts:
   - `no_wipe`: the base image has no `torngat-controller` user, so nothing empties the directory: install the node
     again from this release's host image;
   - `unknown`: any other failure; `journalctl -u torngatd -u torngat-controller-wipe -u torngat-controller-serve-wipe
-    -u torngat-controller-tenant-wipe` says which.
+    -u torngat-controller-platform-wipe -u torngat-controller-tenant-wipe` says which.
 
 The wipe is tried again every minute. Only the last wipe counts: one that fails after one that succeeded makes the
 membership `clearing` again. `"unknown_parts": true` means the node is of a later release and reported something

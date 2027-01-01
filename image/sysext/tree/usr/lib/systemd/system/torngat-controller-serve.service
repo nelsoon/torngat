@@ -27,8 +27,10 @@ StateDirectoryMode=0700
 # link there. The program binds heard.sock (0660) in it itself, on a controller only, and checks
 # the directory (its own user, the client's group, 2750, not a link) before it does.
 ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-scheduling /run/torngat-controller/heard
-# The consoles' socket directory (#571), likewise, for the customers' program's group. "-": on a host
-# image from before the user torngat-tenant this step fails and the program serves without it.
+# The consoles' socket directories (#571), likewise, one for each program of the API: for the operators'
+# program's group, then for the customers'. "-": without the user torngat-tenant alone this step fails
+# and the program serves without it.
+ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-platform /run/torngat-controller/console-platform
 ExecStartPre=-+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-tenant /run/torngat-controller/console
 ExecStart=/usr/bin/torngatd serve
 Restart=on-failure
@@ -64,7 +66,7 @@ ReadOnlyPaths=/run
 # "-": systemd sets up this namespace for the root steps above too, before they made the directories;
 # without it the first start of each boot fails at the first step (status 226). The program's own
 # start gets the namespace again, with them there and writable.
-ReadWritePaths=-/run/torngat-controller/heard -/run/torngat-controller/console
+ReadWritePaths=-/run/torngat-controller/heard -/run/torngat-controller/console-platform -/run/torngat-controller/console
 ProtectHome=yes
 ProtectProc=invisible
 ProtectKernelTunables=yes
@@ -85,4 +87,4 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # boot partition, the controller program's directory (the store, the cluster CA, the platform key),
 # the agent's socket, the customers' program's directory and socket. It asks the controller program,
 # over the serving socket only.
-InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-tenant -/run/torngat-controller/tenant -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue
+InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-tenant -/run/torngat-controller/tenant -/var/lib/torngat-controller-platform -/run/torngat-controller/platform -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue

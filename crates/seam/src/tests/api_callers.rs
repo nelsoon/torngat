@@ -840,3 +840,32 @@ async fn the_customers_program_s_handle_has_no_volume_key_and_no_backup() {
     drop(over);
     store.shutdown().await.unwrap();
 }
+
+/// The handle the controller program serves to the operators' program ([`Seam::for_operators`]) makes
+/// the backup, and is refused a volume's key by its list; it has not been given it either: with the
+/// serving caller's list it answers that there is none.
+#[tokio::test]
+async fn the_operators_program_s_handle_has_the_backup_and_no_volume_key() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let given = Arc::<Counted>::default();
+    let (serving, over) = forms(&store, Caller::Serving, &given).await;
+    let id = uuid::Uuid::now_v7();
+    let ask = async |seam: &Seam| {
+        let scope = torngat_api::Scope::Platform;
+        let key = seam.volume_key(n("n1"), id, scope, n("v"), id).await.key;
+        key.map(drop)
+    };
+    let operators = serving.for_operators();
+    let answer = ask(&operators).await;
+    let refused = matches!(&answer, Err(OpError::Store(StoreError::Refused(_))));
+    assert!(refused, "{answer:?}");
+    let answer = ask(&operators.clone().of_caller(Caller::Serving)).await;
+    let none = matches!(answer, Err(OpError::Unimplemented(_)));
+    assert!(none, "{answer:?}");
+    assert_eq!(given.calls(), 0);
+    let _ = operators.make_backup().await;
+    assert_eq!(given.calls(), 1, "the backup is asked");
+    drop(over);
+    store.shutdown().await.unwrap();
+}

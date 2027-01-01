@@ -83,4 +83,4 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # None of it is this program's: the other programs' directories (the store, the cluster CA, the
 # platform key; the other server keys) and their socket directories, the agent's socket, the node's
 # own state, the instances', the boot partition. It asks the controller program over its own socket.
-InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat-controller/schedule -/run/torngat-controller/heard -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue
+InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat-controller/schedule -/var/lib/torngat-controller-platform -/run/torngat-controller/platform -/run/torngat-controller/console-platform -/run/torngat-controller/uploads-platform -/run/torngat-controller/heard -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue

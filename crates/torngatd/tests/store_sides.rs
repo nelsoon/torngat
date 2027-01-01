@@ -4476,6 +4476,18 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
     ),
     ("crates/store/src/lib.rs", "torngat", 1, "the Raft group"),
     (
+        "crates/torngatd/src/agent_side.rs",
+        "platform",
+        1,
+        "the command of the operators' program",
+    ),
+    (
+        "crates/torngatd/src/seam_sockets.rs",
+        "platform",
+        1,
+        "the directory of the operators' program's socket",
+    ),
+    (
         "crates/torngatd/src/backup.rs",
         "platform",
         2,

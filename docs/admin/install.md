@@ -271,10 +271,11 @@ program (`torngat-controller-serve.service`, as the user `torngat-serving`, its 
 `/var/lib/torngat-controller-serve`). The scheduling program (`torngat-controller-schedule.service`, as the user
 `torngat-scheduling`, with no data and no network) places instances. The customers' program
 (`torngat-controller-tenant.service`, as the user `torngat-tenant`, its data in `/var/lib/torngat-controller-tenant`)
-answers the customers' API. The four run apart from the node's agent
+answers the customers' API. The operators' program (`torngat-controller-platform.service`, as the user
+`torngat-platform`, its directory `/var/lib/torngat-controller-platform`) serves nothing yet. The five run apart from the node's agent
 (`torngatd.service`, `torngatd run`). The agent starts, stops and restarts the controller program as the node's
-membership asks, and the other three follow it: do not enable or start any of them yourself. Their logs are
-`journalctl -u torngat-controller -u torngat-controller-serve -u torngat-controller-schedule -u torngat-controller-tenant`.
+membership asks, and the other four follow it: do not enable or start any of them yourself. Their logs are
+`journalctl -u torngat-controller -u torngat-controller-serve -u torngat-controller-schedule -u torngat-controller-platform -u torngat-controller-tenant`.
 
 Listening on every address exposes the customers' API on every network the controller is on.
 

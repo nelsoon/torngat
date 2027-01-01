@@ -43,7 +43,8 @@ use torngat_proto::http2::{KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT};
 use crate::local::{Names, warns};
 use crate::server::SOCKET_MODE;
 
-/// The consoles' socket in its directory (the node-facing program's, of the customers' group).
+/// The consoles' socket in its directory (the node-facing program's, of the group of the program it is
+/// for).
 pub const CONSOLE_SOCKET: &str = "console.sock";
 
 /// The finished uploads' socket in its directory (an API program's, of the node-facing group).

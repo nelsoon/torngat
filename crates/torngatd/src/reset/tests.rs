@@ -2269,6 +2269,8 @@ async fn the_scheduling_program_waits_on_a_member_without_the_services() {
     let socket = |dir: &str| seam.join(dir).join("seam.sock").exists();
     assert!(socket(crate::seam_sockets::SERVE));
     assert!(!socket(crate::seam_sockets::SCHEDULE));
+    // Nor the operators' program's yet (#571), which waits there too.
+    assert!(!socket(crate::seam_sockets::PLATFORM));
     assert!(!seam.join(crate::seam_sockets::HEARD).exists());
     standby.stop().await.unwrap();
     let waits = tokio::time::timeout(Duration::from_secs(2), &mut scheduling).await;

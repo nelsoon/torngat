@@ -212,12 +212,14 @@ impl Launch {
         Ok(running)
     }
 
-    /// Empties the serving program's and the customers' program's directories of the node whose
-    /// state directory is `data`, once the controller half emptied the controller's (`member
+    /// Empties the directories of the other programs ([`Keeps::ALL`]) of the node whose state
+    /// directory is `data`, once the controller half emptied the controller's (`member
     /// reset`, #144 S2-6f, #571). What was there and is gone.
     pub(crate) fn empty_programs(&self, data: &Path) -> Res<Vec<PathBuf>> {
-        let mut gone = self.empty_one(Keeps::Serving, data)?;
-        gone.extend(self.empty_one(Keeps::Tenant, data)?);
+        let mut gone = Vec::new();
+        for whose in Keeps::ALL {
+            gone.extend(self.empty_one(whose, data)?);
+        }
         Ok(gone)
     }
 
@@ -245,6 +247,7 @@ impl Launch {
                 let dir = whose.dir(&cdata);
                 match whose {
                     Keeps::Serving => crate::serve_wipe::wipe(&dir)?,
+                    Keeps::Platform => crate::serve_wipe::wipe_platform(&dir)?,
                     Keeps::Tenant => crate::serve_wipe::wipe_tenant(&dir)?,
                 }
                 return Ok(left);
@@ -262,14 +265,19 @@ impl Launch {
 #[derive(Clone, Copy)]
 enum Keeps {
     Serving,
+    Platform,
     Tenant,
 }
 
 impl Keeps {
+    /// In the order they are emptied in.
+    const ALL: [Self; 3] = [Self::Serving, Self::Platform, Self::Tenant];
+
     /// As texts name it.
     fn name(self) -> &'static str {
         match self {
             Self::Serving => "serving",
+            Self::Platform => "operators'",
             Self::Tenant => "customers'",
         }
     }
@@ -278,6 +286,7 @@ impl Keeps {
     fn dir(self, data: &Path) -> PathBuf {
         match self {
             Self::Serving => crate::agent_side::serving_dir(data),
+            Self::Platform => crate::agent_side::platform_dir(data),
             Self::Tenant => crate::agent_side::tenant_dir(data),
         }
     }
@@ -286,6 +295,7 @@ impl Keeps {
     fn unit(self) -> &'static str {
         match self {
             Self::Serving => crate::agent_side::SERVE_WIPE_UNIT,
+            Self::Platform => crate::agent_side::PLATFORM_WIPE_UNIT,
             Self::Tenant => crate::agent_side::TENANT_WIPE_UNIT,
         }
     }
@@ -294,6 +304,7 @@ impl Keeps {
     fn command(self) -> &'static str {
         match self {
             Self::Serving => "serve-wipe",
+            Self::Platform => "platform-wipe",
             Self::Tenant => "tenant-wipe",
         }
     }
@@ -306,10 +317,15 @@ impl Keeps {
     }
 }
 
-/// Whether a membership left something in the directory of either program ([`Keeps`]) of the node
+/// Whether a membership left something in the directory of any of the programs ([`Keeps`]) of the node
 /// whose state directory is `data`.
 pub(crate) fn programs_left(data: &Path) -> Res<bool> {
-    Ok(!Keeps::Serving.left(data)?.is_empty() || !Keeps::Tenant.left(data)?.is_empty())
+    for whose in Keeps::ALL {
+        if !whose.left(data)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What a reset says when the wipe of `whose` program's directory failed (`status`) with `left`

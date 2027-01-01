@@ -1404,6 +1404,7 @@ if command -v apparmor_parser >/dev/null && [ -f "$shipped/torngat-agent" ]; the
   # profiles without the denial of the directory of any of the controller's programs (#144, #571).
   for want in 'deny /var/lib/torngat-controller{,/**} rwklmx,' \
     'deny /var/lib/torngat-controller-serve{,/**} rwklmx,' \
+    'deny /var/lib/torngat-controller-platform{,/**} rwklmx,' \
     'deny /var/lib/torngat-controller-tenant{,/**} rwklmx,' \
     'deny /etc/{shadow,gshadow}* rwklmx,' 'deny /etc/nshadow rwklmx,' \
     'deny /etc/security/opasswd* rwklmx,' 'deny /etc/ssh/ssh_host_* rwklmx,'; do
