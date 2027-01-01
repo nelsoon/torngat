@@ -221,7 +221,8 @@ fn spec(a: &ImageUpload, checksum: Checksum) -> Result<ImageSpec, String> {
 
 /// `send`, again while the API may answer otherwise a little later: for [`FAILING`] when it fails or
 /// was not reached, for `busy` when it has no room now or still works on what it got. Each counts from
-/// the first failure on, and no try begins after it. Never sooner than the API said (`Retry-After`).
+/// the first failure on, and no try begins after it. Between two of these tries it waits as long as the
+/// API said (`Retry-After`); within one, the client may ask its addresses twice.
 async fn again<T>(
     progress: &mut Progress,
     busy: Duration,

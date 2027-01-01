@@ -1051,8 +1051,9 @@ torngat --project acme/web image delete mine
     when standard error is a terminal.
   - A part, or the finish, that fails or does not reach the API is sent again for up to 2 minutes. While the API is busy, a
     part is sent again for up to 5 minutes and the finish for up to an hour, as it may wait for other images that are being
-    finished. It waits as long as the API says between two tries. A try that began is not cut by this: the API has 15
-    minutes to answer a part, and an hour for the finish, which reads the whole image.
+    finished. The addresses are tried once more within 2 seconds, as for every request; then it waits as long as the
+    API says. A try that began is not cut by this: the API has 15 minutes to answer a part, and an hour for the finish,
+    which reads the whole image.
   - If parts are missing at the finish (the service moved to another machine meanwhile), it sends them again, up to twice.
   - After the upload it says `the API's check matched` and shows the checksum, on standard error. Then it prints the
     operation, as `import` does, or waits with `--wait` and `--timeout`, with the same exit codes.

@@ -1216,8 +1216,8 @@ fn is_upload(method: &Method, path: &str) -> bool {
 /// next address. A read; a sign-in, or a session, handed in for a session (one whose answer was lost is
 /// nobody's, and ends by itself); the end of a session; a formula tried or a permission asked
 /// about, which change nothing; a part of an upload, which takes the place of one of its number; and
-/// the upload's finish, which takes what matches the image's checksum and nothing else, and once it did
-/// takes nothing more.
+/// the upload's finish, which takes what matches the image's checksum and nothing else, and made again
+/// writes the same result.
 fn can_repeat(method: &Method, path: &str) -> bool {
     if is_upload(method, path) {
         return true;
