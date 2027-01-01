@@ -172,10 +172,18 @@ async fn the_other_callers_make_uids_of_their_own() {
     let customers = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
     let first = customers.new_uid().await.unwrap().uid();
     assert_eq!(customers.new_uid().await.unwrap().uid(), first);
-    // A customer's records are the scheduling caller's to write too, a network's among them.
+    // A customer's records are the scheduling caller's to write too, a network's among them, and the
+    // serving caller's but for a network's: with a uid that nobody gave.
     let scheduling = Seam::scheduling(store.clone());
+    let serving = Seam::serving(store.clone(), None);
     for kind in &kinds() {
         kind.make(&scheduling, "a", Uuid::now_v7()).await.unwrap();
+        let made = kind.make(&serving, "b", Uuid::now_v7()).await;
+        if kind.key("b").as_str().starts_with("network/") {
+            assert!(refused(made));
+        } else {
+            made.unwrap();
+        }
     }
     store.shutdown().await.unwrap();
 }

@@ -2768,12 +2768,13 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   `standby-controller` and its record); `Members.MarkRemoving` checks only that the node no
   longer holds the record's role (the voter rule stays the reconciler's, on its own Raft view);
   `AdminKeys.Replace` writes only over the revision read. Limit (S2-N7): the controller
-  program takes the serving program's word for who asked and reads the node records it writes,
-  so a taken-over serving program can have a member made or marked by writing a node's roles
-  first, have any reachable peer address set on a member still `adding` by writing the node's
-  `spec.peer_address` first (its pinned peer key still decides who may answer there), replace
-  the administrator keys, end a wait under any fingerprint and set the hold
-  (docs/SECURITY-NOTES.md, the three programs).
+  program takes the word of the program that asks for who asked (since #571 the operators' API, and
+  no other may ask these) and reads node records that this program writes, so a taken-over one can
+  have a member made or marked by writing a node's roles first, have any reachable peer address set on
+  a member still `adding` by writing the node's `spec.peer_address` first (its pinned peer key still
+  decides who may answer there), replace the administrator keys, end a wait under any fingerprint
+  and set the hold. The serving program writes node records too: what that gives it is in
+  docs/SECURITY-NOTES.md, "What a taken-over serving program can still do".
 - **The operations that sign** (S2-3a-1, owner's decisions Q363 a, Q365 c, Q366 a; built, in
   one process): `Node.RenewCertificate` and `Member.FirstCertificates`. `crates/seam` defines
   them (`torngat_seam::Operations`); `torngat_controller::signing::Signing` implements them with

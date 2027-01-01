@@ -246,11 +246,11 @@ impl Caller {
 /// serving code says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// The services: the API, the control and join endpoints (a voter, or the first controller,
-    /// whose keys' side started).
+    /// The services: the control and join endpoints, the scheduler and the customers' API beside the
+    /// operators' (a voter, or the first controller, whose keys' side started).
     Services,
-    /// The API of a member without the services only: a standby, or a controller member before it
-    /// holds the keys a leader needs.
+    /// The operators' API only: a standby, or a controller member before it holds the keys a leader
+    /// needs.
     NoServices,
 }
 
