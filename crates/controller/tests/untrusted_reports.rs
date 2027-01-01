@@ -226,7 +226,8 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
         json!({"metadata": meta("vol", &p, VOLUME),
                "spec": {"volume_type": "fast", "size_gib": 10},
                "status": {"phase": "placed", "pool": {"name": "data", "uid": POOL},
-                          "granted_bytes": 10 * GIB, "attached_to": INSTANCE}}),
+                          "granted_bytes": 10 * GIB, "attached_to": INSTANCE,
+                          "epoch": 1, "grants": common::grants("n1", Some(INSTANCE))}}),
     )
     .await;
     put::<Instance>(
@@ -303,6 +304,9 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
         open: true,
         filled: true,
         format_started: true,
+        epoch: 1,
+        used_for: INSTANCE.to_string(),
+        released: true,
     };
     let image = ImageReport {
         org: "acme".into(),
@@ -399,7 +403,7 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
             "storage/orgs/acme/projects/web/volumes/vol:.status.format_started",
             "storage/orgs/acme/projects/web/volumes/vol:.status.formatted",
             "storage/orgs/acme/projects/web/volumes/vol:.status.message",
-            "storage/orgs/acme/projects/web/volumes/vol:.status.open",
+            "storage/orgs/acme/projects/web/volumes/vol:.status.held",
             "storage/orgs/acme/projects/web/volumes/vol:.status.phase",
             "storage/orgs/acme/projects/web/volumes/vol:.status.size_bytes",
         ])

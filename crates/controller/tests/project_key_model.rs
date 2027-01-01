@@ -181,11 +181,14 @@ impl World {
     }
 
     async fn put_volume(&self, p: usize, v: usize, uid: Uuid, phase: &str) {
+        let user = Uuid::now_v7();
         let record = json!({
             "metadata": {"name": Self::volume(v), "scope": path(p), "uid": uid},
             "spec": {"volume_type": "fast", "size_gib": 1},
             "status": {"phase": phase, "pool": {"name": "p1", "uid": self.pool},
-                       "attached_to": Uuid::now_v7()},
+                       "attached_to": user, "epoch": 1,
+                       "grants": [{"node_uid": self.node, "mode": "writer", "epoch": 1,
+                                   "for": {"instance": user}}]},
         });
         let at = keys::volume(&path(p), &Self::volume(v)).unwrap();
         self.put(at, &record).await;
@@ -225,9 +228,9 @@ impl World {
             }
             Op::Key(p, v, uid) => {
                 self.put_volume(p, v, uid, "placed").await;
-                let ask = self
-                    .seam
-                    .volume_key(n("n1"), self.node, path(p), Self::volume(v), uid);
+                let ask =
+                    self.seam
+                        .volume_key(n("n1"), self.node, path(p), Self::volume(v), uid, 1);
                 return Done::Key(uid, ask.await.key.map(|k| *k.expose()));
             }
             Op::Delete(p, v, uid) => {

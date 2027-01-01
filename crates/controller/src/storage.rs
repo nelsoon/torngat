@@ -18,8 +18,8 @@ use torngat_api::storage::{
     Volume, VolumePhase, VolumeType,
 };
 use torngat_api::{Name, Scope};
-use torngat_seam::Seam;
 use torngat_seam::record::Record;
+use torngat_seam::{Reach, Seam, reach};
 use torngat_store::{
     Condition, Key, Kv, Operation, Precondition, StoreError, Transaction, Versioned,
 };
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::one_uid::Unused;
 use crate::scheduler::{ScheduleError, list_all};
-use crate::{Sched, keys, ops};
+use crate::{Sched, grants, keys, ops};
 
 /// Retries for compare-and-swap loops.
 pub(crate) const CAS_RETRIES: usize = 8;
@@ -182,9 +182,7 @@ pub async fn place_volume(
         let Some((pool, _)) = get::<StoragePool>(kv, &keys::storage_pool(p)?).await? else {
             continue;
         };
-        let elsewhere = node.is_some_and(|on| {
-            !crate::node_refs::is_on(Some(&pool.spec.node), pool.status.node_uid, on)
-        });
+        let elsewhere = node.is_some_and(|(name, id)| !reach(&pool).is_on(name, id));
         if !usable(&pool) || elsewhere {
             continue;
         }
@@ -302,7 +300,8 @@ pub async fn storage_once(s: &Sched) -> Result<usize, ScheduleError> {
             || volumes.iter().any(|(vol, _)| names(vol, p));
         // On no node (#181): not claimed, and its status says why. Its node's record unreadable:
         // neither (its delete, which its node does not decide, goes on).
-        let off = match crate::node_refs::off(&nodes, &p.spec.node, p.status.node_uid) {
+        let Reach::One { node, uid } = reach(p);
+        let off = match crate::node_refs::off(&nodes, node, uid) {
             Ok(off) => off,
             Err(()) if p.metadata.delete_time.is_none() => continue,
             Err(()) => None,
@@ -566,7 +565,7 @@ pub(crate) async fn report_pool(
         .await
         .map_err(status)?
         .ok_or_else(denied)?;
-    if pool.metadata.uid != r.uid || !node.holds(Some(&pool.spec.node), pool.status.node_uid) {
+    if pool.metadata.uid != r.uid || !reach(&pool).is_on(&node.name, node.uid) {
         return Err(denied());
     }
     // Volumes still on it keep their space and their deletion: it cannot be released yet.
@@ -668,8 +667,13 @@ pub(crate) struct VolumeState {
     pub formatted: bool,
     /// The node is about to format it for the first time: never cleared.
     pub format_started: bool,
-    /// Open on the node for an instance.
+    /// The grant that the node read: its epoch, and the uid of what it is for (0 and `None`: none).
+    pub epoch: u64,
+    pub used_for: Option<Uuid>,
+    /// Open on the node under that grant.
     pub open: bool,
+    /// The node read that grant as ending, and holds nothing of the volume.
+    pub released: bool,
     /// Filled from its image: never cleared.
     pub filled: bool,
     pub message: Option<String>,
@@ -695,7 +699,7 @@ async fn node_volume(
     let pool_key = keys::storage_pool(&pool_ref.name).map_err(internal)?;
     let pool = get::<StoragePool>(seam, &pool_key).await.map_err(status)?;
     let on_node = pool.is_some_and(|(p, _)| {
-        p.metadata.uid == pool_ref.uid && node.holds(Some(&p.spec.node), p.status.node_uid)
+        p.metadata.uid == pool_ref.uid && reach(&p).is_on(&node.name, node.uid)
     });
     if v.metadata.uid != uid || !on_node {
         return Err(denied());
@@ -736,7 +740,14 @@ pub(crate) async fn report_volume(
         return remove_volume(seam, &v, spend, async || {}).await;
     }
     let key = volume_key(&v).map_err(crate::service::internal)?;
-    let mut refusal = None;
+    let said = grants::Reported {
+        node_uid: node.uid,
+        epoch: r.epoch,
+        used_for: r.used_for,
+        open: r.open,
+        released: r.released,
+    };
+    let (mut refusal, mut ignored) = (None, false);
     modify(seam, &key, |cur: &mut Volume| {
         refusal = None;
         if cur.metadata.uid != r.uid || cur.status.pool.as_ref() != Some(&pool_ref) {
@@ -749,16 +760,22 @@ pub(crate) async fn report_volume(
         new.formatted |= r.formatted;
         new.format_started |= r.format_started;
         new.filled |= r.filled && new.fill.is_some();
-        new.open = r.open;
+        ignored = !grants::report(&mut new, &said);
         // Never more than was granted.
         new.size_bytes = r.size_bytes.min(new.granted_bytes);
         new.message = r.message.clone();
         if new == cur.status {
             return false;
         }
-        // A volume closed gives back: never refused (#158). Not repeatable for free: it must be
-        // reported open again, a charged write, before it closes again.
-        if let Err(s) = spend.write(cur.status.open && !new.open) {
+        if let Err(e) = new.validate() {
+            refusal = Some(tonic::Status::failed_precondition(e.to_string()));
+            return false;
+        }
+        // A volume closed or given back: never refused (#158). Not repeatable for free: it must be
+        // reported open again, or granted again, before that.
+        let gives_back =
+            (cur.status.held.len(), cur.status.grants.len()) > (new.held.len(), new.grants.len());
+        if let Err(s) = spend.write(gives_back) {
             refusal = Some(s);
             return false;
         }
@@ -768,6 +785,10 @@ pub(crate) async fn report_volume(
     })
     .await
     .map_err(status)?;
+    if ignored {
+        tracing::warn!(node = %node, volume = %r.uid, epoch = r.epoch, open = r.open,
+            "a report of a grant that the volume does not have is not taken");
+    }
     refusal.map_or(Ok(()), Err)
 }
 
@@ -805,11 +826,7 @@ pub(crate) async fn assigned_storage(
     // Deleted ones too, until the node released them. On the node by its id (#181).
     let (pools, mine): (Vec<_>, BTreeSet<_>) = pools
         .into_iter()
-        .filter(|(p, _)| {
-            on.is_some_and(|u| {
-                crate::node_refs::is_on(Some(&p.spec.node), p.status.node_uid, (node, u))
-            }) && p.status.claimed
-        })
+        .filter(|(p, _)| on.is_some_and(|u| reach(p).is_on(node, u)) && p.status.claimed)
         .map(|(p, v)| (v.value, p.metadata.uid))
         .unzip();
     let volumes = all::<Volume>(kv, &keys::all_volumes()?)

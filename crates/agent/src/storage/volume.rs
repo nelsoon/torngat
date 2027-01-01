@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tonic::transport::Channel;
-use torngat_api::storage::{LUKS_HEADER_BYTES, StorageDriver, Volume, VolumePhase};
+use torngat_api::storage::{
+    Grant, LUKS_HEADER_BYTES, StorageDriver, Volume, VolumeMode, VolumePhase,
+};
 use torngat_proto::storage::v1 as drv;
 use torngat_proto::v1::control_client::ControlClient;
 use torngat_proto::v1::{VolumeKeyRequest, VolumeReport};
@@ -14,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::assigned::org_project;
 use super::crypt::{self, Crypt, mapping};
-use super::driver::{Driver, Drivers};
+use super::driver::{Attachment, Driver, Drivers, attach_mode};
 use super::formats::{self, Formats};
 use super::luks2;
 use super::pass::{Tools, VolumeState};
@@ -39,14 +41,14 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
         }
     }
 
-    /// What to report on `v`, or `None` if there is nothing to do yet. `use_` is set while an
-    /// instance on this node uses it, with the size of its open mapping if there is one.
+    /// What to report on `v`, or `None` if there is nothing to do yet. `use_` is set while it may be
+    /// open here: the grant, with the size of the mapping opened for it if there is one.
     pub(super) async fn volume_step(
         &self,
         client: &mut ControlClient<Channel>,
         v: &Volume,
         on: &(drv::Pool, StorageDriver),
-        use_: Option<Option<u64>>,
+        use_: Option<(&Grant, Option<u64>)>,
         state: &mut VolumeState,
     ) -> Option<VolumeReport> {
         let (org, project) = org_project(&v.metadata.scope)?;
@@ -72,6 +74,16 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
     }
 
     /// Its mapping was closed before.
+    async fn detach(&self, pool: &drv::Pool, kind: StorageDriver, uid: Uuid) -> Result<(), String> {
+        let request = drv::DetachVolumeRequest {
+            pool: Some(pool.clone()),
+            uid: uid.to_string(),
+        };
+        let detached = self.drivers.get(kind).detach_volume(request).await;
+        detached.map(drop).map_err(msg)
+    }
+
+    /// Its mapping was closed before.
     async fn delete(
         &self,
         v: &Volume,
@@ -80,15 +92,8 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
         report: &mut VolumeReport,
     ) -> Result<(), String> {
         no_format_running(v.metadata.uid)?;
+        self.detach(pool, kind, v.metadata.uid).await?;
         let (pool, uid) = (Some(pool.clone()), v.metadata.uid.to_string());
-        self.drivers
-            .get(kind)
-            .detach_volume(drv::DetachVolumeRequest {
-                pool: pool.clone(),
-                uid: uid.clone(),
-            })
-            .await
-            .map_err(msg)?;
         self.drivers
             .get(kind)
             .delete_volume(drv::DeleteVolumeRequest { pool, uid })
@@ -104,7 +109,7 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
         client: &mut ControlClient<Channel>,
         v: &Volume,
         on: &(drv::Pool, StorageDriver),
-        use_: Option<Option<u64>>,
+        use_: Option<(&Grant, Option<u64>)>,
         state: &mut VolumeState,
         report: &mut VolumeReport,
     ) -> Result<(), String> {
@@ -120,6 +125,12 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
             report.formatted = v.status.formatted;
             return Err(why);
         }
+        // Not used: detached first, whatever becomes of its size.
+        let detached = match use_ {
+            Some(_) => Ok(()),
+            None => self.detach(&on.0, kind, uid).await,
+        };
+        report.released = use_.is_none() && detached.is_ok();
         let want = v.status.granted_bytes.saturating_add(LUKS_HEADER_BYTES);
         let mut size = self
             .drivers
@@ -150,30 +161,26 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
         report.size_bytes = usable;
         report.formatted = v.status.formatted;
 
-        let Some(open) = use_ else {
-            // Its mapping was closed before.
-            self.drivers
-                .get(kind)
-                .detach_volume(drv::DetachVolumeRequest {
-                    pool,
-                    uid: uid.to_string(),
-                })
-                .await
-                .map_err(msg)?;
-            return Ok(());
+        let Some((grant, open)) = use_ else {
+            return detached;
         };
+        let reads = grant.mode == VolumeMode::Reader;
         let name = mapping(uid);
         if let Some(open) = open {
             // Open, so formatted; the instance sees the mapping's size until it follows.
             report.formatted = true;
             report.open = true;
             report.size_bytes = open.min(usable);
-            if open < usable {
-                let key = self.key(client, v, state).await?;
+            // One that is only read stays as large as it was opened.
+            if open < usable && !reads {
+                let key = self.key(client, v, grant, state).await?;
                 self.crypt.resize(&name, &key).await?;
                 report.size_bytes = usable;
             }
             return Ok(());
+        }
+        if reads && !v.status.formatted {
+            return Err("it is not formatted: there is nothing to read".into());
         }
         let attached = self
             .drivers
@@ -181,17 +188,18 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
             .attach_volume(drv::AttachVolumeRequest {
                 pool,
                 uid: uid.to_string(),
+                mode: attach_mode(grant.mode).into(),
+                epoch: grant.epoch,
             })
             .await
             .map_err(msg)?;
-        // Kinds that a newer driver may answer with are refused.
-        let dev = match attached.device {
-            Some(drv::attach_volume_response::Device::Block(b)) if b.path.starts_with('/') => {
-                PathBuf::from(b.path)
-            }
-            _ => return Err("the driver answered with an unknown kind of device".into()),
-        };
-        if v.status.format_started && !v.status.formatted {
+        let at = Attachment::answered(attached, grant.mode)?;
+        let (dev, used_for) = (at.path().to_owned(), grant.used_for);
+        if reads {
+            // Its header is not looked at first: that could write to it, or end in a format.
+            let key = self.key(client, v, grant, state).await?;
+            self.crypt.open(&at, &name, used_for, &key).await?;
+        } else if v.status.format_started && !v.status.formatted {
             // Its record says this node began formatting it, and it was not reported opened.
             // Opened first, with its key: a format that completed opens, and is never wiped (a
             // stop before the report, a store restored from before `formatted`). One that does not
@@ -201,8 +209,8 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
             let running = Formats::process()
                 .start(uid)
                 .map_err(|w| w.message().to_owned())?;
-            let key = self.key(client, v, state).await?;
-            if let Err(e) = self.crypt.open(&dev, &name, &key).await {
+            let key = self.key(client, v, grant, state).await?;
+            if let Err(e) = self.crypt.open(&at, &name, used_for, &key).await {
                 // Formatted here already: another format would not make it open.
                 if state.formatted_here {
                     return Err(e);
@@ -223,7 +231,7 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
                 state.formatted_here = true;
                 self.format(running, dev.clone(), key.clone(), wipe).await?;
                 tracing::info!(volume = %uid, "volume formatted");
-                self.crypt.open(&dev, &name, &key).await?;
+                self.crypt.open(&at, &name, used_for, &key).await?;
             }
             state.formatted_here = false;
         } else {
@@ -237,14 +245,14 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
                     // The key first (the controller makes its record): a store that has the
                     // format record has the key too. Formatted once the controller has stored the
                     // record (read back at a later pass).
-                    self.key(client, v, state).await?;
+                    self.key(client, v, grant, state).await?;
                     report.format_started = true;
                     report.message = "waiting for the controller to store the format record".into();
                     return Ok(());
                 }
                 crypt::Header::Luks => {
-                    let key = self.key(client, v, state).await?;
-                    self.crypt.open(&dev, &name, &key).await?;
+                    let key = self.key(client, v, grant, state).await?;
+                    self.crypt.open(&at, &name, used_for, &key).await?;
                 }
                 crypt::Header::Other => {
                     return Err(
@@ -283,11 +291,12 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
         .map_err(|e| format!("the format stopped: {e}"))?
     }
 
-    /// The volume's key, unless it was refused a short while ago.
+    /// The volume's key under `grant`, unless it was refused a short while ago.
     async fn key(
         &self,
         client: &mut ControlClient<Channel>,
         v: &Volume,
+        grant: &Grant,
         state: &mut VolumeState,
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let uid = v.metadata.uid;
@@ -306,6 +315,7 @@ impl<D: Drivers, C: Crypt> Tools<D, C> {
                 project,
                 name: v.metadata.name.to_string(),
                 uid: uid.to_string(),
+                epoch: grant.epoch,
             })
             .await;
         match r {
@@ -348,7 +358,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::storage::crypt::FakeCrypt;
-    use crate::storage::testing::{GIB, object};
+    use crate::storage::testing::{GIB, granted, object};
+    use torngat_api::storage::VolumeUse;
 
     /// A driver whose volumes attach as what it is told.
     #[derive(Clone)]
@@ -438,6 +449,7 @@ mod tests {
         let on = (drv::Pool::default(), StorageDriver::Lvm);
         let block = |path: &str| Some(Device::Block(drv::BlockDevice { path: path.into() }));
         let unknown = "the driver answered with an unknown kind of device";
+        let grant = granted(VolumeUse::Instance(Uuid::now_v7()));
         for (device, refused) in [
             (block("dev/vg/v1"), true),
             (block(""), true),
@@ -453,7 +465,7 @@ mod tests {
                     &mut client,
                     &v,
                     &on,
-                    Some(None),
+                    Some((&grant, None)),
                     &mut VolumeState::default(),
                 )
                 .await
@@ -468,18 +480,25 @@ mod tests {
     /// `zeroize`'s own promise.
     #[test]
     fn a_received_key_is_kept_in_memory_that_is_erased() {
-        let src = [
-            include_str!("mod.rs"),
-            include_str!("assigned.rs"),
-            include_str!("pass.rs"),
-            include_str!("volume.rs"),
-            include_str!("report.rs"),
-        ]
-        .map(|src| {
-            src.split_once("#[cfg(test)]\nmod tests {")
-                .map_or(src, |(code, _)| code)
-        })
-        .concat();
+        // Every file here: a key taken in a new one is seen too.
+        let here = concat!(env!("CARGO_MANIFEST_DIR"), "/src/storage");
+        let files: Vec<_> = std::fs::read_dir(here)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        let rust = |p: &PathBuf| p.extension().is_some_and(|e| e == "rs");
+        assert!(
+            files.iter().all(rust),
+            "a folder is not looked into: {files:?}"
+        );
+        let src: String = files
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .map(|src| match src.split_once("#[cfg(test)]\nmod tests {") {
+                Some((code, _)) => code.to_owned(),
+                None => src,
+            })
+            .collect();
         assert_eq!(src.matches("get_volume_key(").count(), 1);
         assert_eq!(src.matches("into_inner().key").count(), 1);
         assert!(src.contains("let key = Zeroizing::new(r.into_inner().key);"));

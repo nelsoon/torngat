@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::process::Command;
 
 use torngat_agent::qemu::{self, QemuConfig, QemuRuntime, console_log, unit};
+use torngat_agent::storage::Attachment;
 use torngat_agent::{Disk, Runtime};
 use torngat_api::compute::{Instance, InstanceSpec, PowerState};
 use torngat_api::{Name, Object, ObjectMeta, Scope};
@@ -409,7 +410,7 @@ impl Loop {
     fn disk(&self, boot: bool) -> Disk {
         Disk {
             volume: self.2,
-            path: self.0.clone().into(),
+            attachment: Attachment::writable(&self.0),
             boot,
             size: self.size(),
             throttle: Default::default(),
@@ -561,7 +562,7 @@ async fn instances_boot_from_their_disks() {
     let ub = b.metadata.uid;
     let bad = Disk {
         volume: Uuid::now_v7(),
-        path: dir.path().join("boot"),
+        attachment: Attachment::writable(dir.path().join("boot")),
         boot: true,
         size: 0,
         throttle: Default::default(),

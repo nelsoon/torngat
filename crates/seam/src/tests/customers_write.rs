@@ -413,7 +413,9 @@ async fn the_honest_list_is_pinned() {
         json!([
             {"phase": "ready"}, {"phase": "deleting"}, {"pool": {"name": "p", "uid": id}},
             {"granted_bytes": 1}, {"size_bytes": 1}, {"formatted": true}, {"format_started": true},
-            {"attached_to": id}, {"open": true}, {"owner": {"image": id}},
+            {"attached_to": id}, {"open": true}, {"epoch": 1},
+            {"grants": [{"node_uid": id, "mode": "writer", "epoch": 1, "for": {"instance": id}}]},
+            {"held": [{"node_uid": id, "mode": "writer", "epoch": 1}]}, {"owner": {"image": id}},
             {"owner": {"instance": id, "delete_with_it": true}},
             {"fill": {"image": id, "volume": id, "size_bytes": 1}}, {"filled": true}, {"message": "x"},
             {"pending_operation": id}

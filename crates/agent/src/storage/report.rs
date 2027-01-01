@@ -7,10 +7,10 @@ use uuid::Uuid;
 use crate::AgentError;
 use crate::budget::HeldBack;
 
-/// Whether `r` gives back the volume `v` as the controller holds it: its blocks gone, or closed
-/// while the controller has it open.
+/// Whether `r` gives back the volume `v` as the controller holds it: its blocks gone, its grant
+/// over, or closed while the controller has it open.
 fn volume_gives_back(v: &Volume, r: &VolumeReport) -> bool {
-    r.deleted || (v.status.open && !r.open)
+    r.deleted || r.released || (v.status.is_open() && !r.open)
 }
 
 /// Sends the report `r` of volume `v` ([`report`]). While it says that a format started and the

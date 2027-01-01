@@ -11,7 +11,8 @@ use torngat_api::Name;
 use torngat_api::compute::Instance;
 use torngat_api::image::Image;
 use torngat_api::storage::{
-    MAX_SCRUB_AHEAD_SECS, StorageDriver, StoragePool, Volume, VolumeOwner, VolumePhase,
+    Grant, MAX_SCRUB_AHEAD_SECS, StorageDriver, StoragePool, Volume, VolumeMode, VolumeOwner,
+    VolumePhase, VolumeUse,
 };
 use torngat_proto::storage::v1 as drv;
 use torngat_proto::v1::control_client::ControlClient;
@@ -19,8 +20,8 @@ use torngat_proto::v1::{PoolReport, VolumeReport};
 use uuid::Uuid;
 
 use super::assigned::{Assigned, Disks};
-use super::crypt::{Crypt, device, mapping};
-use super::driver::{Driver, Drivers};
+use super::crypt::{Crypt, Mapping, device, mapping};
+use super::driver::{Attachment, Driver, Drivers};
 use super::report::{report, report_volume};
 use crate::budget::HeldBack;
 use crate::runtime::Disk;
@@ -35,8 +36,8 @@ pub struct Storage<D, C> {
     pools_reported: HashMap<Uuid, Option<PoolReport>>,
     /// What the agent keeps of each volume, lent whole to the volume's step.
     volumes: HashMap<Uuid, VolumeState>,
-    /// Volumes open for an instance on this node, with their size, as of their last step.
-    open: BTreeMap<Uuid, u64>,
+    /// Volumes open on this node, as of their last step: their size, and what they are open for.
+    open: BTreeMap<Uuid, (u64, VolumeUse)>,
     /// Scrubs of each pool, as this agent saw them.
     scrubs: HashMap<Uuid, Scrubs>,
 }
@@ -125,6 +126,13 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         self.open.clear();
     }
 
+    /// `v`, as `a` has it, if it is open here under the grant that stands: its size, and what for.
+    fn open_as_granted(&self, a: &Assigned, v: &Volume) -> Option<(u64, VolumeUse)> {
+        let grant = a.grant_of(v).filter(|g| !g.ending)?;
+        let open = self.open.get(&v.metadata.uid)?;
+        (open.1 == grant.used_for).then_some(*open)
+    }
+
     /// `inst`'s disks that are open on this node, in order (its boot disk first), and what it
     /// still waits for. `a` is `None` while storage is not available.
     pub fn disks(&self, a: Option<&Assigned>, inst: &Instance) -> Disks {
@@ -159,12 +167,15 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                         // Not before it holds its image.
                         && (v.status.fill.is_none() || v.status.filled)
                 })
-                .and_then(|v| Some((v, *self.open.get(&v.metadata.uid)?)));
+                .and_then(|v| {
+                    let (size, used_for) = self.open_as_granted(a, v)?;
+                    (used_for == VolumeUse::Instance(inst.metadata.uid)).then_some((v, size))
+                });
             let limits = open.and_then(|(v, _)| a.throttle(v));
             match (open, limits) {
                 (Some((v, size)), Some(throttle)) => out.ready.push(Disk {
                     volume: v.metadata.uid,
-                    path: device(v.metadata.uid),
+                    attachment: Attachment::writable(device(v.metadata.uid)),
                     boot: boot.as_ref() == Some(n),
                     size,
                     throttle,
@@ -195,7 +206,10 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 && v.status.phase == VolumePhase::Ready
                 && v.status.formatted
         })?;
-        let size = *self.open.get(&v.metadata.uid)?;
+        let (size, used_for) = self.open_as_granted(a, v)?;
+        if used_for != VolumeUse::Import(image.metadata.uid) {
+            return None;
+        }
         Some((self.tools.crypt.device_of(v.metadata.uid), size))
     }
 
@@ -206,7 +220,11 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             .iter()
             // Not before the controller knows it was opened, as for an instance's disks.
             .filter(|v| {
-                !v.status.filled && v.status.formatted && self.open.contains_key(&v.metadata.uid)
+                !v.status.filled
+                    && v.status.formatted
+                    && self
+                        .open_as_granted(a, v)
+                        .is_some_and(|(_, u)| u.mode() == VolumeMode::Writer)
             })
             .filter_map(|v| {
                 let f = v.status.fill?;
@@ -214,7 +232,10 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                     s.metadata.uid == f.volume
                         && s.status.owner == Some(VolumeOwner::Image { image: f.image })
                 })?;
-                self.open.get(&src.metadata.uid)?;
+                let (_, used_for) = self.open_as_granted(a, src)?;
+                if used_for != VolumeUse::Fill(f.image) {
+                    return None;
+                }
                 Some((
                     v.metadata.uid,
                     self.tools.crypt.device_of(src.metadata.uid),
@@ -312,26 +333,25 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             };
             let name = mapping(uid);
             stepped.insert(name.clone());
-            let kept = keeps(&a, &mine, v);
-            // Closed first: no longer used, or left open by an agent that stopped. One that does
-            // not close (busy) keeps its device attached, so that its deletion fails and is
-            // retried.
-            let mut busy = false;
-            let open = match opened.get(&name) {
-                Some(size) if kept => Some(*size),
-                Some(_) => {
-                    busy = !self.tools.close(&name).await;
-                    None
-                }
-                None => None,
+            let granted = granted(&a, &mine, v);
+            // Closed first: no longer used, or open for another use than the grant's, also one left by
+            // an agent that stopped. One that does not close (busy) keeps its device attached, so
+            // that its deletion fails and is retried, and is given to no other use.
+            let open = opened.get(&name);
+            let stays = open.filter(|m| granted.is_some_and(|g| is_under(v, m, g)));
+            let busy = match open {
+                Some(m) if stays.is_none() && !self.tools.close(&name).await => Some(m),
+                _ => None,
             };
-            let use_ = kept.then_some(open);
+            let use_ = granted
+                .filter(|_| busy.is_none())
+                .map(|g| (g, stays.map(|m| m.size)));
             let state = self.volumes.entry(uid).or_default();
             let Some(mut r) = self.tools.volume_step(client, v, on, use_, state).await else {
                 continue;
             };
-            if use_.is_some() && r.open {
-                in_use.insert(uid, r.size_bytes);
+            if let Some((g, _)) = use_.filter(|_| r.open) {
+                in_use.insert(uid, (r.size_bytes, g.used_for));
             }
             r.filled = v.status.fill.is_some() && (v.status.filled || filled.contains(&uid));
             if v.status.fill.is_some()
@@ -341,8 +361,19 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             {
                 r.message = sanitize(&format!("cannot fill it from its image: {e}"));
             }
-            // Still open: the controller does not give it to another instance yet.
-            r.open |= busy;
+            // What the controller may take from this: the grant that was read, and only what is open
+            // under it. One that is still open is not given to another use yet.
+            let read = a.grant_of(v);
+            if let Some(g) = read {
+                (r.epoch, r.used_for) = (g.epoch, g.used_for.uid().to_string());
+            }
+            if let Some(m) = busy {
+                r.open |= read.is_none_or(|g| is_under(v, m, g));
+                if r.message.is_empty() || granted.is_some() {
+                    r.message = "it is still open for its last use here".into();
+                }
+            }
+            r.released &= busy.is_none() && read.is_some_and(|g| g.ending);
             report_volume(&mut state.reported, v, r, holdback, |r| {
                 client.report_volume(r)
             })
@@ -352,8 +383,11 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         // stopped): closed unless the newest view keeps them. Those of the volumes stepped were
         // decided at their step.
         if walked && let Some(a) = newest() {
-            for name in opened.keys().filter(|n| !stepped.contains(*n)) {
-                let kept = |v: &Volume| mapping(v.metadata.uid) == *name && keeps(&a, &mine, v);
+            for (name, open) in opened.iter().filter(|(n, _)| !stepped.contains(*n)) {
+                let kept = |v: &Volume| {
+                    mapping(v.metadata.uid) == *name
+                        && granted(&a, &mine, v).is_some_and(|g| is_under(v, open, g))
+                };
                 if !a.volumes.iter().any(kept) {
                     self.tools.close(name).await;
                 }
@@ -535,9 +569,22 @@ fn pool_of<'a>(mine: &'a Mine, v: &Volume) -> Option<&'a (drv::Pool, StorageDriv
     v.status.pool.as_ref().and_then(|r| mine.get(&r.uid))
 }
 
-/// Whether the mapping of `v` stays open on `a`: in use by an instance on this node that lists
-/// it, by an image that this node imports, or to fill such a volume.
-fn keeps(a: &Assigned, mine: &Mine, v: &Volume) -> bool {
+/// Whether the mapping `m` of `v` is the one that `g` allows: opened for its use, and in its mode. The
+/// use decides, not the epoch: a store restored from a backup gives the same number again. One of which
+/// it is not kept what it was opened for (before that was) is, if the controller has it as open under
+/// this very grant.
+fn is_under(v: &Volume, m: &Mapping, g: &Grant) -> bool {
+    m.read_only == (g.mode == VolumeMode::Reader)
+        && match m.used_for {
+            Some(used_for) => used_for == g.used_for,
+            None => v.status.is_held_under(g),
+        }
+}
+
+/// The grant under which `v` is open here on `a`, if it is to be: this node's, not ending, and its
+/// use is here: an instance on this node that lists the volume, an image that this node imports, or a
+/// volume of such an instance that is to be filled from it.
+fn granted<'a>(a: &Assigned, mine: &Mine, v: &'a Volume) -> Option<&'a Grant> {
     let usable = |v: &Volume| {
         pool_of(mine, v).is_some()
             && v.metadata.delete_time.is_none()
@@ -557,7 +604,17 @@ fn keeps(a: &Assigned, mine: &Mine, v: &Volume) -> bool {
             used(w) && !w.status.filled && w.status.fill.is_some_and(|f| f.volume == v.metadata.uid)
         })
     };
-    used(v) || (usable(v) && (a.image_of(v).is_some() || a_source()))
+    let grant = a.grant_of(v).filter(|g| !g.ending)?;
+    let here = match grant.used_for {
+        VolumeUse::Instance(i) => used(v) && v.status.attached_to == Some(i),
+        VolumeUse::Import(i) => {
+            usable(v) && a.image_of(v).is_some_and(|image| image.metadata.uid == i)
+        }
+        VolumeUse::Fill(i) => {
+            usable(v) && v.status.owner == Some(VolumeOwner::Image { image: i }) && a_source()
+        }
+    };
+    here.then_some(grant)
 }
 
 /// Of `items`, the one with the smallest uid above `after` (the smallest, without `after`).
@@ -578,7 +635,7 @@ mod tests {
     use super::*;
     use crate::storage::crypt::FakeCrypt;
     use crate::storage::driver::NoDriver;
-    use crate::storage::testing::{GIB, exhausted, object};
+    use crate::storage::testing::{self, GIB, NODE, exhausted, grant, here, object};
     use drv::pool_health::State;
     use torngat_api::Scope;
     use torngat_api::storage::VolumeType;
@@ -716,10 +773,14 @@ mod tests {
         object(name, spec, status)
     }
 
-    /// Storage on no driver, with `open` open as of its last pass.
+    /// Storage on no driver, with `open` open as of its last pass, each for what it is granted for.
     fn storage(open: &[&Volume]) -> Storage<NoDriver, FakeCrypt> {
         let mut s = Storage::new(NoDriver, FakeCrypt::default(), Uuid::now_v7());
-        s.open = open.iter().map(|v| (v.metadata.uid, GIB)).collect();
+        let used_for = |v: &Volume| v.status.grants[0].used_for;
+        s.open = open
+            .iter()
+            .map(|v| (v.metadata.uid, (GIB, used_for(v))))
+            .collect();
         s
     }
 
@@ -739,12 +800,14 @@ mod tests {
             serde_json::json!({"phase": "ready", "attached_to": inst.metadata.uid,
                 "format_started": true}),
         );
+        grant(&mut v, VolumeUse::Instance(inst.metadata.uid));
         let fast: VolumeType = object(
             "fast",
             serde_json::json!({"pools": ["p1"]}),
             serde_json::json!(null),
         );
         let assigned = |v: &Volume| Assigned {
+            pools: vec![here()],
             volumes: vec![v.clone()],
             volume_types: vec![fast.clone()],
             ..Default::default()
@@ -757,6 +820,15 @@ mod tests {
         let disks = s.disks(Some(&assigned(&v)), &inst);
         assert_eq!(disks.ready.len(), 1);
         assert_eq!(disks.waiting, None);
+        // Nor one that is open here for another use than the grant's, or whose grant ends.
+        let mut ending = v.clone();
+        ending.status.grants[0].ending = true;
+        let mut others = v.clone();
+        grant(&mut others, VolumeUse::Instance(Uuid::now_v7()));
+        for other in [ending, others] {
+            let disks = s.disks(Some(&assigned(&other)), &inst);
+            assert_eq!(disks.ready.len(), 0, "{:?}", other.status.grants);
+        }
     }
 
     /// Of the volumes open on the node, an instance gets those of its own project that it lists and
@@ -770,11 +842,15 @@ mod tests {
             serde_json::json!({}),
         );
         let volume = |name: &str, attached: Option<Uuid>| -> Volume {
-            object(
+            let mut v = object(
                 name,
                 serde_json::json!({"volume_type": "fast", "size_gib": 1}),
                 serde_json::json!({"phase": "ready", "formatted": true, "attached_to": attached}),
-            )
+            );
+            // All are open here, the free one for the instance too.
+            let user = attached.unwrap_or(inst.metadata.uid);
+            grant(&mut v, VolumeUse::Instance(user));
+            v
         };
         // First, so that it is the one found if the name were enough.
         let mut elsewhere = volume("own", Some(inst.metadata.uid));
@@ -793,6 +869,7 @@ mod tests {
         );
         let s = storage(&volumes.iter().collect::<Vec<_>>());
         let a = Assigned {
+            pools: vec![here()],
             volumes: volumes.to_vec(),
             volume_types: vec![fast],
             ..Default::default()
@@ -812,13 +889,16 @@ mod tests {
             serde_json::json!({"phase": "ready", "formatted": true, "owner": {"image": image}}),
         );
         src.status.owner = Some(VolumeOwner::Image { image });
+        grant(&mut src, VolumeUse::Fill(image));
         let mut v: Volume = object(
             "v1",
             serde_json::json!({"volume_type": "fast", "size_gib": 1}),
             serde_json::json!({"phase": "ready", "format_started": true,
                 "fill": {"image": image, "volume": src.metadata.uid, "size_bytes": 1024}}),
         );
+        grant(&mut v, VolumeUse::Instance(Uuid::now_v7()));
         let assigned = |v: &Volume| Assigned {
+            pools: vec![here()],
             volumes: vec![src.clone(), v.clone()],
             ..Default::default()
         };
@@ -851,7 +931,7 @@ mod tests {
             object(
                 name,
                 serde_json::json!({"node": "n1", "driver": "zfs", "source": name}),
-                serde_json::json!({}),
+                serde_json::json!({"node_uid": NODE}),
             )
         };
         let (p1, p2) = (pool("p1"), pool("p2"));
@@ -861,6 +941,7 @@ mod tests {
             "v1",
             serde_json::json!({"volume_type": "fast", "size_gib": 1}),
             serde_json::json!({"phase": "ready", "attached_to": inst, "formatted": true,
+                "epoch": 1, "grants": [testing::granted(VolumeUse::Instance(inst))],
                 "granted_bytes": GIB, "pool": {"name": "p2", "uid": p2.metadata.uid}}),
         );
         let name = mapping(v.metadata.uid);
@@ -950,6 +1031,18 @@ mod tests {
         }
     }
 
+    /// The image's volume `source`, granted to import it if `images` are imported here.
+    fn source_for(source: &Volume, images: &[Image]) -> Volume {
+        let mut source = source.clone();
+        if !images.is_empty() {
+            let VolumeUse::Fill(image) = source.status.grants[0].used_for else {
+                unreachable!()
+            };
+            source.status.grants = vec![testing::granted(VolumeUse::Import(image))];
+        }
+        source
+    }
+
     /// What keeps a volume's mapping open, each with its control: an instance on this node that
     /// lists it and has it attached; an image this node imports, for its own two volumes; such an
     /// instance's volume still to be filled, for the image volume it is filled from. Never one
@@ -971,13 +1064,16 @@ mod tests {
             });
             v
         };
+        let granted_for = |used_for| serde_json::json!([testing::granted(used_for)]);
         let source = on_pool(
             "debian-image",
-            serde_json::json!({"owner": {"image": image}}),
+            serde_json::json!({"owner": {"image": image}, "epoch": 1,
+                "grants": granted_for(VolumeUse::Fill(image))}),
         );
         let used = on_pool(
             "disk",
-            serde_json::json!({"attached_to": inst,
+            serde_json::json!({"attached_to": inst, "epoch": 1,
+                "grants": granted_for(VolumeUse::Instance(inst)),
                 "fill": {"image": image, "volume": source.metadata.uid, "size_bytes": 1}}),
         );
         let importing: Image = serde_json::from_value(serde_json::json!({
@@ -986,8 +1082,12 @@ mod tests {
             "status": {"phase": "importing"},
         }))
         .unwrap();
+        let mut pool = here();
+        pool.metadata.uid = on;
         let view = |disk: &Volume, lists: &str, images: &[Image]| Assigned {
-            volumes: vec![source.clone(), disk.clone()],
+            pools: vec![pool.clone()],
+            // Granted as the controller grants it: to import it, or to fill from it.
+            volumes: vec![source_for(&source, images), disk.clone()],
             instances: [(
                 inst,
                 (Scope::Platform, BTreeSet::from([Name::new(lists).unwrap()])),
@@ -997,7 +1097,8 @@ mod tests {
             ..Default::default()
         };
         // Whether the disk, and the image volume, stay open.
-        let kept = |a: &Assigned, disk: &Volume| (keeps(a, &mine, disk), keeps(a, &mine, &source));
+        let keeps = |a: &Assigned, v: &Volume| granted(a, &mine, v).is_some();
+        let kept = |a: &Assigned, disk: &Volume| (keeps(a, disk), keeps(a, &a.volumes[0]));
 
         assert_eq!(kept(&view(&used, "disk", &[]), &used), (true, true));
         assert_eq!(kept(&view(&used, "other", &[]), &used), (false, false));
@@ -1013,6 +1114,14 @@ mod tests {
         assert_eq!(across, (false, false), "of another project");
         let deleting = with(|v| v.status.phase = VolumePhase::Deleting);
         assert_eq!(deleting, (false, false), "being deleted");
+        let ending = with(|v| v.status.grants[0].ending = true);
+        assert_eq!(ending, (false, true), "its grant ends");
+        let none = with(|v| v.status.grants.clear());
+        assert_eq!(none, (false, true), "not granted");
+        let other = with(|v| v.status.grants[0].node_uid = Uuid::now_v7());
+        assert_eq!(other, (false, true), "granted to another node");
+        let before = with(|v| v.status.epoch = 2);
+        assert_eq!(before, (false, true), "granted at an epoch before");
         let elsewhere = with(|v| v.status.pool.as_mut().unwrap().uid = Uuid::now_v7());
         assert_eq!(elsewhere, (false, false), "on a pool released");
 
@@ -1036,19 +1145,22 @@ mod tests {
                 "boot_disk": {"volume_type": "fast", "size_gib": 1}}),
             serde_json::json!({}),
         );
-        let source = ready_volume(
+        let mut source = ready_volume(
             "debian-image",
             serde_json::json!({"owner": {"image": image}}),
         );
-        let boot = ready_volume(
+        grant(&mut source, VolumeUse::Fill(image));
+        let mut boot = ready_volume(
             "web-boot",
             serde_json::json!({"attached_to": inst.metadata.uid,
                 "fill": {"image": image, "volume": source.metadata.uid, "size_bytes": 1024}}),
         );
+        grant(&mut boot, VolumeUse::Instance(inst.metadata.uid));
         let s = storage(&[&source, &boot]);
         // How many disks the instance gets, and how many copies run, with these two volumes.
         let with = |source: &Volume, boot: &Volume| {
             let a = Assigned {
+                pools: vec![here()],
                 volumes: vec![source.clone(), boot.clone()],
                 volume_types: vec![object(
                     "fast",
@@ -1073,5 +1185,35 @@ mod tests {
         let mut another = boot.clone();
         another.status.fill.as_mut().unwrap().volume = boot.metadata.uid;
         assert_eq!(with(&source, &another), (0, 0), "not the one recorded");
+    }
+
+    /// Which open mapping is the grant's: by what it was opened for and its mode, never by the epoch.
+    /// One of which nothing is kept was opened before that was kept: it is only if the controller has
+    /// it as open under this grant, as it does for a volume that was open when grants came.
+    #[test]
+    fn an_open_mapping_is_the_grant_s_by_its_use_and_its_mode() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut v = ready_volume("v1", serde_json::json!({}));
+        let open = |used_for, read_only| Mapping {
+            size: GIB,
+            read_only,
+            used_for,
+        };
+        grant(&mut v, VolumeUse::Instance(a));
+        let g = v.status.grants[0].clone();
+        assert!(is_under(&v, &open(Some(VolumeUse::Instance(a)), false), &g));
+        for (what, used_for, read_only) in [
+            ("another instance", Some(VolumeUse::Instance(b)), false),
+            ("another use", Some(VolumeUse::Import(a)), false),
+            ("the other mode", Some(VolumeUse::Instance(a)), true),
+            ("not kept, not held", None, false),
+        ] {
+            assert!(!is_under(&v, &open(used_for, read_only), &g), "{what}");
+        }
+        v.status.held = vec![torngat_api::storage::Held::under(&g)];
+        assert!(is_under(&v, &open(None, false), &g), "held under it");
+        assert!(!is_under(&v, &open(None, true), &g), "in the other mode");
+        let others = Some(VolumeUse::Instance(b));
+        assert!(!is_under(&v, &open(others, false), &g), "another's, held");
     }
 }

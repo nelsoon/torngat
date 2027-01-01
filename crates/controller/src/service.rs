@@ -1085,7 +1085,13 @@ impl Control for ControlService {
             deleted: r.deleted,
             formatted: r.formatted,
             format_started: r.format_started,
+            epoch: r.epoch,
+            used_for: match r.used_for.as_str() {
+                "" => None,
+                u => Some(Uuid::parse_str(u).map_err(|_| bad("used_for"))?),
+            },
             open: r.open,
+            released: r.released,
             filled: r.filled,
             message: message(r.message)?,
         };
@@ -1400,7 +1406,7 @@ impl Control for ControlService {
         let answer = self
             .ctl
             .seam
-            .volume_key(me.name.clone(), me.uid, scope, name, uid)
+            .volume_key(me.name.clone(), me.uid, scope, name, uid, r.epoch)
             .await;
         self.spend(&me).made(answer.writes);
         let key = answer.key.map_err(op_status)?;

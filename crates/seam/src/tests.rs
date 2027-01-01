@@ -1343,7 +1343,7 @@ async fn a_handle_without_the_platform_key_s_operation_refuses_a_volume_key() {
         project: n("web"),
     };
     let answer = seam
-        .volume_key(n("n1"), Uuid::now_v7(), scope, n("v1"), Uuid::now_v7())
+        .volume_key(n("n1"), Uuid::now_v7(), scope, n("v1"), Uuid::now_v7(), 1)
         .await;
     assert_eq!(answer.writes, 0);
     match answer.key {
@@ -1386,6 +1386,7 @@ async fn the_volume_key_s_answer_shows_no_key() {
             _: torngat_api::Scope,
             _: Name,
             _: Uuid,
+            _: u64,
         ) -> KeyFuture<'_> {
             Box::pin(std::future::pending())
         }
@@ -1746,7 +1747,7 @@ impl Operations for Signs {
 }
 
 impl PlatformKeyOperations for Signs {
-    fn volume_key(&self, _: Name, _: Uuid, _: Scope, _: Name, _: Uuid) -> KeyFuture<'_> {
+    fn volume_key(&self, _: Name, _: Uuid, _: Scope, _: Name, _: Uuid, _: u64) -> KeyFuture<'_> {
         Box::pin(async {
             VolumeKeyAnswer {
                 writes: 0,
@@ -1798,7 +1799,14 @@ async fn a_handle_over_the_socket_takes_no_operations_of_its_own() {
         .map(drop);
     unimplemented(renewed, operations::NO_RENEWAL);
     let key = there
-        .volume_key(n("n2"), Uuid::nil(), Scope::Platform, n("v"), Uuid::nil())
+        .volume_key(
+            n("n2"),
+            Uuid::nil(),
+            Scope::Platform,
+            n("v"),
+            Uuid::nil(),
+            1,
+        )
         .await;
     assert_eq!(key.writes, 0);
     unimplemented(key.key.map(drop), operations::NO_VOLUME_KEYS);
@@ -1830,7 +1838,14 @@ async fn a_handle_over_the_socket_takes_no_operations_of_its_own() {
         &there.renew_certificate(n("n2"), Uuid::nil(), vec![1]).await
     ));
     let key = there
-        .volume_key(n("n2"), Uuid::nil(), Scope::Platform, n("v"), Uuid::nil())
+        .volume_key(
+            n("n2"),
+            Uuid::nil(),
+            Scope::Platform,
+            n("v"),
+            Uuid::nil(),
+            1,
+        )
         .await;
     assert!(is_fake(&key.key));
     drop(signing);

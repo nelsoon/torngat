@@ -157,6 +157,7 @@ FolderView
 FolderViewList
 ForceRemoveRole
 FormulaResult
+Grant
 GrantNode
 GrantNodeInput
 GrantNodeKind
@@ -479,6 +480,7 @@ UserStatus
 VersionInfo
 ViewMeta
 Violation
+VolumeMode
 VolumeOwnerView
 VolumePhase
 VolumeSpec
@@ -491,6 +493,7 @@ VolumeTypeList
 VolumeTypeSpec
 VolumeTypeSpecInput
 VolumeTypeSpecPatch
+VolumeUse
 VolumeView
 VolumeViewList
 WebClientSecret

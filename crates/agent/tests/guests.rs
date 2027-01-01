@@ -30,6 +30,7 @@ use serde_json::json;
 use torngat_agent::metadata;
 use torngat_agent::net::{self, Ovs, System};
 use torngat_agent::qemu::{QemuConfig, QemuRuntime};
+use torngat_agent::storage::Attachment;
 use torngat_agent::{Disk, Runtime};
 use torngat_api::compute::Instance;
 use torngat_api::network::{NodeEgress, NodeNetworks, mac_of};
@@ -78,7 +79,7 @@ impl Loop {
     fn disk(&self, boot: bool) -> Disk {
         Disk {
             volume: Uuid::now_v7(),
-            path: self.0.clone().into(),
+            attachment: Attachment::writable(&self.0),
             boot,
             size: std::fs::metadata(&self.1).unwrap().len(),
             throttle: Default::default(),

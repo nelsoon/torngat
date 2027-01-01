@@ -1004,7 +1004,8 @@ storage pool. `placement` shows it, for every project and the platform, or for t
 - `-o json` prints for each object its `kind`, `organization`, `project`, `name`, `uid`, `generation`, `cell` and
   `phase`; for an instance or an image `node` and `node_uid`; for an instance `runtime`, `vcpus`,
   `memory_mib` and `parked` (stopped, and holding none of its node's memory); for a volume `pool`,
-  `granted_bytes`, `formatted`, `open` (its node has it open) and `attached_to`; for a volume or an image `size_bytes`.
+  `granted_bytes`, `formatted`, `open` (its node has it open), `attached_to` and `grants` (the node that may open it: `node_uid`, `mode`
+  `writer` or `reader`, `epoch`, `for` which instance or image, `ending`); for a volume or an image `size_bytes`.
   What a customer wrote is not there but for the names and an instance's size: no user data, SSH keys, labels, descriptions
   or image URLs.
 - Only the platform's administrator reads it (`platform.admin`), not its viewer.

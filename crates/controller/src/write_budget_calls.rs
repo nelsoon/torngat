@@ -97,7 +97,7 @@ fn pool_state(uid: Uuid, released: bool) -> PoolState {
 
 /// A volume of the pool `pool`, open on the node.
 async fn volume(store: &Store, pool: Uuid, deleting: bool) -> Uuid {
-    let uid = Uuid::now_v7();
+    let (uid, node) = (Uuid::now_v7(), caller("n1").uid);
     put(
         store,
         keys::volume(&project(), &n("v1")).unwrap(),
@@ -106,11 +106,21 @@ async fn volume(store: &Store, pool: Uuid, deleting: bool) -> Uuid {
             "spec": {"volume_type": "t", "size_gib": 1},
             "status": {"phase": if deleting { "deleting" } else { "ready" },
                        "pool": {"name": "p1", "uid": pool}, "granted_bytes": 1u64 << 30,
-                       "size_bytes": 1u64 << 30, "open": true},
+                       "size_bytes": 1u64 << 30, "epoch": 1,
+                       "grants": grants(node),
+                       "held": [{"node_uid": node, "mode": "writer", "epoch": 1}]},
         }),
     )
     .await;
     uid
+}
+
+/// The instance that the volumes here are granted for.
+const USER: Uuid = Uuid::from_u128(0xa);
+
+/// A volume's grant to the node `node`, for [`USER`] at epoch 1.
+fn grants(node: Uuid) -> serde_json::Value {
+    json!([{"node_uid": node, "mode": "writer", "epoch": 1, "for": {"instance": USER}}])
 }
 
 fn volume_state(uid: Uuid, open: bool, deleted: bool) -> VolumeState {
@@ -124,6 +134,9 @@ fn volume_state(uid: Uuid, open: bool, deleted: bool) -> VolumeState {
         open,
         filled: false,
         message: None,
+        epoch: 1,
+        used_for: Some(USER),
+        released: false,
     }
 }
 
@@ -302,9 +315,10 @@ async fn closing_a_volume_is_exempt_and_cannot_be_repeated_for_free() {
             .await
             .unwrap()
             .unwrap();
-        serde_json::from_slice::<serde_json::Value>(&v.value).unwrap()["status"]["open"]
-            .as_bool()
-            .unwrap_or(false)
+        serde_json::from_slice::<torngat_api::storage::Volume>(&v.value)
+            .unwrap()
+            .status
+            .is_open()
     };
     drain(&b, &me);
     // Open to closed: exempt, with nothing left.
@@ -459,7 +473,8 @@ async fn keyed(store: &Store, names: &[&str]) -> (crate::Controller, Vec<Uuid>) 
                 "metadata": {"name": name, "scope": project(), "uid": uid, "generation": 1},
                 "spec": {"volume_type": "t", "size_gib": 1},
                 "status": {"phase": "ready", "pool": {"name": "p1", "uid": pool},
-                           "attached_to": Uuid::now_v7()},
+                           "attached_to": USER, "epoch": 1,
+                           "grants": grants(caller("n1").uid)},
             }),
         )
         .await;
@@ -479,7 +494,7 @@ async fn key_charged(
 ) -> bool {
     let answer = ctl
         .seam
-        .volume_key(me.name.clone(), me.uid, project(), n(name), uid)
+        .volume_key(me.name.clone(), me.uid, project(), n(name), uid, 1)
         .await;
     spend(b, me).made(answer.writes);
     answer.key.is_ok()

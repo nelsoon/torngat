@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use torngat_api::image::{Image, image_volume, staging_volume};
 use torngat_api::settings::ImageSettings;
-use torngat_api::storage::{StoragePool, Throttle, Volume, VolumeOwner, VolumeType};
+use torngat_api::storage::{Grant, StoragePool, Throttle, Volume, VolumeOwner, VolumeType};
 use torngat_api::{Name, Scope};
 use uuid::Uuid;
 
@@ -84,6 +84,14 @@ pub struct Sent {
 }
 
 impl Assigned {
+    /// The grant of `v` to this node at its present epoch: the node that the volume's pool is on, as
+    /// the controller sends a node its own pools only.
+    pub fn grant_of<'a>(&self, v: &'a Volume) -> Option<&'a Grant> {
+        let pool = v.status.pool.as_ref()?;
+        let pool = self.pools.iter().find(|p| p.metadata.uid == pool.uid)?;
+        v.status.grant_of(pool.status.node_uid?)
+    }
+
     /// The image being imported here that `v` holds or stages.
     pub fn image_of(&self, v: &Volume) -> Option<&Image> {
         let VolumeOwner::Image { image } = v.status.owner? else {

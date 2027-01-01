@@ -14,7 +14,8 @@ use torngat_seam::operations::is_a_platform_volume_s;
 use torngat_seam::project_key::{LiveProjectKey, ProjectKeyRecord, is_a_system_project_s};
 use torngat_seam::record::Record;
 use torngat_seam::{
-    KeyFuture, OpError, PlatformKeyOperations, QuestionFuture, SchedulingQuestions, VolumeKeyAnswer,
+    KeyFuture, OpError, PlatformKeyOperations, QuestionFuture, SchedulingQuestions,
+    VolumeKeyAnswer, reach,
 };
 use torngat_store::{
     Condition, Key, Operation, Precondition, Store, StoreError, Transaction, Versioned,
@@ -132,7 +133,7 @@ fn internal(e: impl std::fmt::Display) -> OpError {
 /// checked here is in a record the serving program writes (the volume's whole record, its pool),
 /// or is true of any active node that it names, so a taken-over serving program can obtain the key
 /// of any volume whose key record is not a tombstone, one call at a time, each logged here: it
-/// names a node and first rewrites the volume's record (its phase, deletion, attachment and pool)
+/// names a node and first rewrites the volume's record (its phase, deletion, grants and pool)
 /// and its pool's `node` and `node_uid`. It can have a key made for a volume whose key record is missing by clearing
 /// `formatted` and `format_started` in the volume's record. It cannot write, change or remove a
 /// key record or a tombstone (S2-N7), nor the state key that says which project has a name: that is
@@ -165,15 +166,30 @@ impl PlatformKeyOperations for VolumeKeys {
         scope: Scope,
         name: Name,
         uid: Uuid,
+        epoch: u64,
     ) -> KeyFuture<'_> {
         Box::pin(async move {
             let node = Caller {
                 name: node,
                 uid: caller,
             };
-            volume_key(&self.store, &self.platform_key, &node, &scope, &name, uid).await
+            let asked = Asked {
+                scope,
+                name,
+                uid,
+                epoch,
+            };
+            volume_key(&self.store, &self.platform_key, &node, &asked).await
         })
     }
+}
+
+/// The volume whose key is asked for, and the epoch of the grant that its node read.
+struct Asked {
+    scope: Scope,
+    name: Name,
+    uid: Uuid,
+    epoch: u64,
 }
 
 /// The volume's key, if `node` may have it now, and the store writes proposed for it.
@@ -181,12 +197,11 @@ async fn volume_key(
     store: &Store,
     platform: &PlatformKey,
     node: &Caller,
-    scope: &Scope,
-    name: &Name,
-    uid: Uuid,
+    asked: &Asked,
 ) -> VolumeKeyAnswer {
     let mut writes = 0;
-    let key = check_and_get(store, platform, node, scope, name, uid, &mut writes).await;
+    let key = check_and_get(store, platform, node, asked, &mut writes).await;
+    let uid = asked.uid;
     match &key {
         Ok(_) => tracing::info!(node = %node, volume = %uid, "volume key given"),
         Err(e) => {
@@ -209,11 +224,16 @@ async fn check_and_get(
     store: &Store,
     platform: &PlatformKey,
     node: &Caller,
-    scope: &Scope,
-    name: &Name,
-    uid: Uuid,
+    asked: &Asked,
     writes: &mut u8,
 ) -> Result<Secret, OpError> {
+    let Asked {
+        scope,
+        name,
+        uid,
+        epoch,
+    } = asked;
+    let (uid, epoch) = (*uid, *epoch);
     if let Scope::Organization { .. } = scope {
         return Err(OpError::Invalid(
             "a volume is a project's or the platform's".into(),
@@ -228,9 +248,8 @@ async fn check_and_get(
     };
     let pool_key = keys::storage_pool(&pool_ref.name)?;
     let pool: Option<StoragePool> = get(store, &pool_key).await?;
-    let on_node = pool.is_some_and(|p| {
-        p.metadata.uid == pool_ref.uid && node.holds(Some(&p.spec.node), p.status.node_uid)
-    });
+    let on_node = pool
+        .is_some_and(|p| p.metadata.uid == pool_ref.uid && reach(&p).is_on(&node.name, node.uid));
     if volume.metadata.uid != uid || !on_node {
         return Err(denied());
     }
@@ -248,16 +267,13 @@ async fn check_and_get(
     {
         return Err(OpError::Refused("volume is not in use".into()));
     }
-    // Only while an instance uses it (also to format it), or while the node imports its image.
-    if volume.status.attached_to.is_none()
-        && !crate::images::importing_on(store, node, &volume)
-            .await
-            .map_err(internal)?
-        && !crate::images::filling_on(store, node, &volume)
-            .await
-            .map_err(internal)?
-    {
-        return Err(OpError::Refused("no instance uses the volume".into()));
+    // Only under the grant that the node read, and only while it stands (also to format the volume).
+    match volume.status.grant_of(node.uid) {
+        None => return Err(OpError::Refused("no instance uses the volume".into())),
+        Some(g) if g.ending || g.epoch != epoch => {
+            return Err(OpError::Refused("the volume's grant has changed".into()));
+        }
+        Some(_) => {}
     }
 
     // Read again after a write that lost its race, until the count of writes is spent.

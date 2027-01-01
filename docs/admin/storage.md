@@ -112,8 +112,11 @@ POST /v1/platform/volumeTypes?volume_type_id=fast
 - A volume gets its node when an instance first uses it (an image's, when the image gets its node). An instance's boot disk is a volume `<instance>-boot`
   whose `status.owner` names the instance; it is deleted once the instance is gone (not while it is `deleting`) unless the
   instance keeps it.
-- `open` (shown by [`torngat placement volumes -o json`](cli.md#where-instances-volumes-and-images-are)): the node has it open for an instance. A volume is released from its instance only once closed, so
-  that two instances never have it at once. If its node is lost, it stays with its instance. An instance being deleted
+- A node opens a volume only once the controller granted it to that node, for one instance or image.
+  [`torngat placement volumes -o json`](cli.md#where-instances-volumes-and-images-are) shows it: `grants` is which node may
+  open it, for what, and `ending` once it must close it; `open` is whether it is open. The volume goes to another instance
+  only once its node closed it and said so, so that two never have it at once. If its node is lost or does not answer, it
+  stays with its instance: there is no time limit after which it is given away. An instance being deleted
   (`deleting`) keeps its volumes until its node has stopped it and closed them.
 
 ### Disk limits
@@ -369,8 +372,8 @@ Each volume is encrypted with its own key. Keys are made and kept by the control
 for each project, itself encrypted under the **platform key**: `/var/lib/torngat-controller/keys/platform.key`.
 A project's key belongs to that project, known by its `uid`: a project made later under the same name has another one.
 
-- A node gets a volume's key only while it is enrolled, the volume is on it, and an instance uses it, or the volume is an
-  image's that this node imports now, or that it copies into a boot disk. The controller logs `volume key given`. A node must ask again after a reboot.
+- A node gets a volume's key only while it is enrolled, the volume is on it and granted to it: an instance
+  there uses it, or the volume is an image's that this node imports now, or that it copies into a boot disk. The controller logs `volume key given`. A node must ask again after a reboot.
 - A removed node gets no key ([remove a node](nodes.md#remove-a-node)). A node cannot be removed while it has pools or
   instances (a lost or stolen one: later); it is only given the keys of volumes on it that an instance uses.
 - A minute or so after a volume is gone, its key is destroyed: the platform does not give it out again, except after

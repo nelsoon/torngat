@@ -4559,6 +4559,40 @@
         "description": "A request passes a limit only when its formula is `true`. Known values: `true`, `false`, `no_answer`. A later release may add others.",
         "type": "string"
       },
+      "Grant": {
+        "description": "A node may open the volume.",
+        "properties": {
+          "ending": {
+            "description": "It is over: the node closes the volume and reports it, and then the grant is removed.",
+            "type": "boolean"
+          },
+          "epoch": {
+            "description": "The volume's `epoch` when it was made.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "for": {
+            "$ref": "#/components/schemas/VolumeUse"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/VolumeMode"
+          },
+          "node_uid": {
+            "description": "The node's unique id.",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_uid",
+          "mode",
+          "epoch",
+          "for"
+        ],
+        "type": "object"
+      },
       "GrantNode": {
         "anyOf": [
           {
@@ -9486,6 +9520,13 @@
               "null"
             ]
           },
+          "grants": {
+            "description": "Of a volume. Which node may open it, how and for what. One that is `ending` is removed once its node reported that it closed the volume; until then nothing else gets the volume.",
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            },
+            "type": "array"
+          },
           "kind": {
             "$ref": "#/components/schemas/PlacedKind"
           },
@@ -9681,6 +9722,13 @@
               "integer",
               "null"
             ]
+          },
+          "grants": {
+            "description": "Of a volume. Which node may open it, how and for what. One that is `ending` is removed once its node reported that it closed the volume; until then nothing else gets the volume.",
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            },
+            "type": "array"
           },
           "kind": {
             "$ref": "#/components/schemas/PlacedKind"
@@ -9881,6 +9929,13 @@
               "integer",
               "null"
             ]
+          },
+          "grants": {
+            "description": "Of a volume. Which node may open it, how and for what. One that is `ending` is removed once its node reported that it closed the volume; until then nothing else gets the volume.",
+            "items": {
+              "$ref": "#/components/schemas/Grant"
+            },
+            "type": "array"
           },
           "kind": {
             "$ref": "#/components/schemas/PlacedKind"
@@ -14769,6 +14824,10 @@
         ],
         "type": "object"
       },
+      "VolumeMode": {
+        "description": "How a node may use a volume. Known values: `writer`, `reader`. A later release may add others.",
+        "type": "string"
+      },
       "VolumeOwnerView": {
         "anyOf": [
           {
@@ -15403,6 +15462,53 @@
           }
         },
         "type": "object"
+      },
+      "VolumeUse": {
+        "anyOf": [
+          {
+            "description": "An instance (its uid) that has it as a disk.",
+            "properties": {
+              "instance": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "instance"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The import of an image (its uid), which writes it.",
+            "properties": {
+              "import": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "import"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Boot disks being filled from an image (its uid), which the volume holds.",
+            "properties": {
+              "fill": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "fill"
+            ],
+            "type": "object"
+          },
+          {
+            "type": "object"
+          }
+        ],
+        "description": "What a volume is granted for."
       },
       "VolumeView": {
         "properties": {

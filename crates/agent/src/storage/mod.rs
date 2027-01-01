@@ -10,8 +10,10 @@
 //!   ([`formats`]), and a deletion, a detach, a creation or a growth of that volume waits for it.
 //! - Nothing writes to a volume (an instance's disk, a fill) before the controller has `formatted`:
 //!   one that may hold data is never formatted again.
-//! - Its decrypted mapping is open only while an instance on this node uses it. Keys are asked for
-//!   when needed and dropped (zeroed) right after.
+//! - Its decrypted mapping is open only under a grant that this node read from the controller
+//!   (`torngat_api::storage::Grant`), for the use and in the mode that the grant says. One left open
+//!   for another use is closed first, and never handed on. Keys are asked for when needed, with the
+//!   grant's epoch, and dropped (zeroed) right after.
 //! - Volumes that the controller does not list are never deleted: they are reported to the operator.
 //! - When the controller cannot read storage objects, nothing is changed.
 
@@ -31,7 +33,7 @@ pub mod zfs;
 pub(crate) use assigned::org_project;
 pub use assigned::{Assigned, Disks, Sent};
 pub use crypt::{Crypt, Cryptsetup, FakeCrypt, device, mapping};
-pub use driver::{AnyDriver, Builtin, Driver, Drivers, NoDriver};
+pub use driver::{AnyDriver, Attachment, Builtin, Driver, Drivers, NoDriver};
 pub use files::FileDriver;
 pub use formats::Formats;
 pub use lvm::LvmDriver;
@@ -43,6 +45,7 @@ pub use zfs::ZfsDriver;
 mod testing {
     #![allow(clippy::unwrap_used)]
     use torngat_api::Scope;
+    use torngat_api::storage::{Grant, PoolRef, StoragePool, Volume, VolumeUse};
     use uuid::Uuid;
 
     pub(super) fn object<T: serde::de::DeserializeOwned>(
@@ -56,6 +59,44 @@ mod testing {
             "status": status,
         }))
         .unwrap()
+    }
+
+    /// The node of the tests' pools.
+    pub(super) const NODE: Uuid = Uuid::from_u128(0x0de);
+
+    /// The uid of the pool [`here`].
+    pub(super) const POOL: Uuid = Uuid::from_u128(0xb0);
+
+    /// A pool of [`NODE`], for the volumes that [`grant`] places.
+    pub(super) fn here() -> StoragePool {
+        let mut pool: StoragePool = object(
+            "p1",
+            serde_json::json!({"node": "n1", "driver": "lvm", "source": "vg"}),
+            serde_json::json!({"node_uid": NODE}),
+        );
+        pool.metadata.uid = POOL;
+        pool
+    }
+
+    /// Places `v` in [`here`] and grants it to [`NODE`] for `used_for`.
+    pub(super) fn grant(v: &mut Volume, used_for: VolumeUse) {
+        v.status.pool = Some(PoolRef {
+            name: torngat_api::Name::new("p1").unwrap(),
+            uid: POOL,
+        });
+        v.status.epoch = 1;
+        v.status.grants = vec![granted(used_for)];
+    }
+
+    /// The grant that [`NODE`] has at epoch 1.
+    pub(super) fn granted(used_for: VolumeUse) -> Grant {
+        Grant {
+            node_uid: NODE,
+            mode: used_for.mode(),
+            epoch: 1,
+            used_for,
+            ending: false,
+        }
     }
 
     pub(super) const GIB: u64 = 1 << 30;

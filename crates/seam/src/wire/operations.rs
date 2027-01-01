@@ -445,14 +445,16 @@ impl Wire for (ServerRole, Vec<u8>) {
     }
 }
 
-/// `Volume.Key`: the node, the enrollment's id, the volume (which must be set).
-impl Wire for (Name, Uuid, (Scope, Name, Uuid)) {
+/// `Volume.Key`: the node, the enrollment's id, the volume (which must be set), and the epoch of the
+/// grant that the node read.
+impl Wire for (Name, Uuid, (Scope, Name, Uuid), u64) {
     type Message = v1::VolumeKeyRequest;
     fn to_wire(self) -> v1::VolumeKeyRequest {
         v1::VolumeKeyRequest {
             node: self.0.to_wire(),
             caller: self.1.to_wire(),
             volume: Some(self.2.to_wire()),
+            epoch: self.3,
         }
     }
     fn from_wire(m: v1::VolumeKeyRequest) -> Result<Self, WireError> {
@@ -460,6 +462,7 @@ impl Wire for (Name, Uuid, (Scope, Name, Uuid)) {
             Name::from_wire(m.node)?,
             Uuid::from_wire(m.caller)?,
             required(m.volume, "a volume")?,
+            m.epoch,
         ))
     }
 }

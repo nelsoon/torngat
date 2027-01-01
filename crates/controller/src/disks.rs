@@ -8,9 +8,11 @@
 //! - A volume is attached (`status.attached_to`) to the one instance that lists it, once that
 //!   instance has a node: placed on that node first if it was not placed yet. Local volumes bind
 //!   instances to their node, so the scheduler takes them into account ([`Needs`]).
+//! - Its node may open it only once it is granted to it (`crate::grants`), which is done once the
+//!   instance is on that node.
 //! - A volume is released when its instance is gone or no longer lists it, and only once its node
-//!   closed it (`status.open`): the instance's VM may still be stopping. An instance being deleted
-//!   is not gone: it is removed only once its node reported it stopped (`crate::deletes`).
+//!   closed it and gave its grant back: the instance's VM may still be stopping. An instance being
+//!   deleted is not gone: it is removed only once its node reported it stopped (`crate::deletes`).
 //! - If an instance or volume does not decode, nothing is released or deleted.
 
 use std::collections::{BTreeMap, HashMap};
@@ -21,12 +23,15 @@ use torngat_api::image::{Image, ImagePhase, image_volume};
 use torngat_api::meta::Cell;
 use torngat_api::storage::{
     Fill, GIB, StoragePool, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus, VolumeType,
+    VolumeUse,
 };
 use torngat_api::{Name, Object, ObjectMeta, Scope};
 use torngat_seam::record::Record;
+use torngat_seam::{Reach, reach};
 use torngat_store::{Condition, Key, Kv, Operation, Precondition, StoreError, Transaction};
 use uuid::Uuid;
 
+use crate::grants::{Wanted, settle_volume};
 use crate::one_uid::Unused;
 use crate::scheduler::ScheduleError;
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, usable};
@@ -192,8 +197,9 @@ impl World {
     /// The node a pool is on, by name and id (#181), if its record under that name holds the
     /// pool's `node_uid`.
     fn pool_node<'a>(&self, p: &'a StoragePool) -> Option<(&'a Name, Uuid)> {
-        let u = p.status.node_uid?;
-        (self.nodes.get(&p.spec.node) == Some(&Ok(u))).then_some((&p.spec.node, u))
+        let Reach::One { node, uid } = reach(p);
+        let u = uid?;
+        (self.nodes.get(node) == Some(&Ok(u))).then_some((node, u))
     }
 
     /// The node an instance is on, by name and id (#181), if its record under that name holds
@@ -240,8 +246,8 @@ fn refusal(v: &Volume, inst: &Instance, boot: Option<&Name>) -> Option<String> {
     if v.status.attached_to.is_some_and(|u| u != me) {
         return Some(format!("volume {n} is used by another instance"));
     }
-    // Released, but its node has not closed it yet.
-    if v.status.open && v.status.attached_to.is_none() {
+    // Its instance is gone, but its node has not closed it yet.
+    if !v.status.is_released() && v.status.attached_to.is_none() {
         return Some(format!("volume {n} is still open on its node"));
     }
     None
@@ -402,9 +408,7 @@ pub(crate) async fn attach(
             .await
             .map_err(err)?
             .filter(|(p, _)| p.metadata.uid == pool.uid)
-            .is_some_and(|(p, _)| {
-                crate::node_refs::is_on(Some(&p.spec.node), p.status.node_uid, node)
-            });
+            .is_some_and(|(p, _)| reach(&p).is_on(node.0, node.1));
         if !on {
             return Err(format!("volume {name} is on another node"));
         }
@@ -522,12 +526,18 @@ async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleE
                 .volumes(&i.metadata.name)
                 .is_ok_and(|names| names.contains(&v.metadata.name))
         };
-        // Released once its node closed it.
-        if let Some(u) = v.status.attached_to
-            && !of(u).is_some_and(|all| all.iter().any(lists))
-            && !v.status.open
-        {
-            count += changed(release(&s.seam, &v.metadata.scope, &v.metadata.name, u).await)?;
+        if let Some(u) = v.status.attached_to {
+            let user = of(u).and_then(|all| all.iter().copied().find(|i| lists(i)));
+            count += match user {
+                // Released once its node closed it and gave its grant back.
+                None if v.status.is_released() => {
+                    changed(release(&s.seam, &v.metadata.scope, &v.metadata.name, u).await)?
+                }
+                user => match wanted(&w, v, user) {
+                    Some(wanted) => settle_volume(&s.seam, v, wanted).await?,
+                    None => 0,
+                },
+            };
         }
         if let Some(VolumeOwner::Instance {
             instance,
@@ -545,6 +555,20 @@ async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleE
     }
     w.instances.retain(|i| !waiting.contains(&i.metadata.uid));
     Ok((w, count))
+}
+
+/// What is wanted of the grants of `v`, which is attached to an instance: `user`, if it is there and
+/// lists it. `None`: they stay as they are. An instance being deleted gets none, and keeps what it has
+/// until it is gone: its node stops it first. Nor does one whose node cannot be told now lose any.
+fn wanted(w: &World, v: &Volume, user: Option<&Instance>) -> Option<Wanted> {
+    let Some(inst) = user.filter(|i| i.status.node.is_some()) else {
+        return Some(Wanted::Nothing);
+    };
+    let (node, place) = (w.instance_node(inst)?, w.node_of(v)?);
+    (node == place && inst.metadata.delete_time.is_none()).then_some(Wanted::On {
+        node_uid: node.1,
+        used_for: VolumeUse::Instance(inst.metadata.uid),
+    })
 }
 
 /// Makes the boot volume, or keeps it in line with the instance (size, `keep`). `None`: it is to
@@ -706,8 +730,8 @@ async fn release(
     user: Uuid,
 ) -> Result<Option<Volume>, PlaceError> {
     modify(kv, &keys::volume(scope, name)?, |v: &mut Volume| {
-        // Opened meanwhile by a node that still had the instance listing it.
-        if v.status.attached_to != Some(user) || v.status.open {
+        // Granted meanwhile, to a node that the instance is on.
+        if v.status.attached_to != Some(user) || !v.status.is_released() {
             return false;
         }
         v.status.attached_to = None;

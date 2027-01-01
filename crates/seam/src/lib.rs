@@ -110,7 +110,7 @@ use crate::ledger::Adds;
 pub use fence::{Fence, REMEMBERED_RUNS, Run};
 pub use issued::NewUid;
 pub use ledger::{Quota, QuotaAsk, QuotaUse};
-pub use on_node::{compute_removal, on_node};
+pub use on_node::{Reach, compute_removal, on_node, reach};
 pub use operations::{
     AdminKey, AdminKeys, AskLeader, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote,
     Certificate, Challenge, EndWait, FileKeyJoin, FirstCertificates, FromLeader, KeyFuture,
@@ -1921,6 +1921,7 @@ impl Seam {
         scope: Scope,
         name: Name,
         uid: Uuid,
+        epoch: u64,
     ) -> VolumeKeyAnswer {
         if let Err(e) = self.may_operate("VolumeKey") {
             return VolumeKeyAnswer {
@@ -1933,7 +1934,7 @@ impl Seam {
             Form::There(c) => Some(c),
         };
         match platform {
-            Some(p) => p.volume_key(node, caller, scope, name, uid).await,
+            Some(p) => p.volume_key(node, caller, scope, name, uid, epoch).await,
             None => VolumeKeyAnswer {
                 writes: 0,
                 key: Err(OpError::Unimplemented(operations::NO_VOLUME_KEYS.into())),

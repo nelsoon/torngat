@@ -31,7 +31,9 @@ use torngat_proto::storage::v1::attach_volume_response::Device;
 use torngat_proto::storage::v1::*;
 use uuid::Uuid;
 
-use super::driver::{Driver, Marked, number, pool_ids, run_tool, volume_uid, what, write_zeros};
+use super::driver::{
+    Driver, Marked, number, pool_ids, reads_only, run_tool, volume_uid, what, write_zeros,
+};
 
 const ZFS: &str = "/usr/sbin/zfs";
 const ZPOOL: &str = "/usr/sbin/zpool";
@@ -375,6 +377,17 @@ impl Group {
         }
     }
 
+    /// Whether the kernel refuses writes to the volume's device: taken from its next opening on, when
+    /// nothing has it open.
+    async fn set_read_only(&self, uid: Uuid, read_only: bool) -> Result<(), Status> {
+        let value = if read_only {
+            "readonly=on"
+        } else {
+            "readonly=off"
+        };
+        zfs(&["set", value, &self.path(uid)]).await.map(drop)
+    }
+
     /// The volume's device, if udev made it.
     async fn device(&self, uid: Uuid) -> Option<String> {
         use std::os::unix::fs::FileTypeExt;
@@ -649,6 +662,7 @@ impl Driver for ZfsDriver {
         }
         // The header first, so that what is left cannot be opened; refused while in use, so that a
         // volume in use is never wiped.
+        g.set_read_only(uid, false).await?;
         let dev = g.wait_device(uid).await?;
         zero_head(&dev, v.size.min(LUKS_HEADER_BYTES)).await?;
         // udev looks at a device once it was written and closed: busy for a moment.
@@ -676,6 +690,7 @@ impl Driver for ZfsDriver {
         if g.volume(uid).await?.is_none() {
             return Err(Status::not_found("no such volume"));
         }
+        g.set_read_only(uid, reads_only(&r)?).await?;
         let path = g.wait_device(uid).await?;
         Ok(AttachVolumeResponse {
             device: Some(Device::Block(BlockDevice { path })),

@@ -10,7 +10,7 @@ use serde_json::json;
 use tonic::Code;
 use tonic::transport::Channel;
 use torngat_api::operation::{Operation, OperationVerb};
-use torngat_api::storage::{StoragePool, Volume, VolumeOwner, VolumePhase};
+use torngat_api::storage::{StoragePool, Volume, VolumeOwner, VolumePhase, VolumeUse};
 use torngat_api::{Name, Scope};
 use torngat_controller::storage::{PlaceError, place_volume};
 use torngat_controller::volume_keys::{self, PlatformKeyError, VolumeKeyRecord};
@@ -91,6 +91,7 @@ async fn save(e: &Env, scope: &Scope, v: &Volume) {
 
 /// A volume that has space in the pool.
 async fn volume(e: &Env, scope: &Scope, name: &str, pool: &StoragePool) -> Volume {
+    let user = user_of(e, scope, name).await;
     let v = object(
         name,
         scope,
@@ -98,7 +99,9 @@ async fn volume(e: &Env, scope: &Scope, name: &str, pool: &StoragePool) -> Volum
         json!({
             "phase": "placed",
             "pool": {"name": pool.metadata.name, "uid": pool.metadata.uid},
-            "attached_to": user_of(e, scope, name).await,
+            "attached_to": user,
+            "epoch": 1,
+            "grants": common::grants(pool.spec.node.as_str(), Some(user)),
         }),
     );
     let v: Volume = serde_json::from_value(v).unwrap();
@@ -106,12 +109,19 @@ async fn volume(e: &Env, scope: &Scope, name: &str, pool: &StoragePool) -> Volum
     v
 }
 
-async fn ask(c: &mut Client, project: &str, name: &str, uid: Uuid) -> Result<Vec<u8>, Code> {
+async fn ask(
+    c: &mut Client,
+    project: &str,
+    name: &str,
+    uid: Uuid,
+    epoch: u64,
+) -> Result<Vec<u8>, Code> {
     c.get_volume_key(VolumeKeyRequest {
         org: "acme".into(),
         project: project.into(),
         name: name.into(),
         uid: uid.to_string(),
+        epoch,
     })
     .await
     .map(|r| r.into_inner().key)
@@ -119,7 +129,14 @@ async fn ask(c: &mut Client, project: &str, name: &str, uid: Uuid) -> Result<Vec
 }
 
 async fn key(c: &mut Client, v: &Volume) -> Result<Vec<u8>, Code> {
-    ask(c, "web", v.metadata.name.as_str(), v.metadata.uid).await
+    ask(
+        c,
+        "web",
+        v.metadata.name.as_str(),
+        v.metadata.uid,
+        v.status.epoch,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -151,12 +168,12 @@ async fn only_the_node_that_has_the_volume_gets_its_key() {
         ("other", "a", uid),
     ] {
         assert_eq!(
-            ask(&mut n1, project, name, uid).await,
+            ask(&mut n1, project, name, uid, 1).await,
             Err(Code::PermissionDenied)
         );
     }
     assert_eq!(
-        ask(&mut n1, "../x", "a", uid).await,
+        ask(&mut n1, "../x", "a", uid, 1).await,
         Err(Code::InvalidArgument)
     );
 
@@ -247,6 +264,7 @@ async fn refusal(c: &mut Client, v: &Volume) -> (Code, String) {
             project: "web".into(),
             name: v.metadata.name.to_string(),
             uid: v.metadata.uid.to_string(),
+            epoch: v.status.epoch,
         })
         .await
         .expect_err("refused");
@@ -289,13 +307,13 @@ async fn each_key_refusal_keeps_its_code_and_its_message() {
     );
     v.status.phase = VolumePhase::Placed;
     // Row 8: no instance uses it.
-    v.status.attached_to = None;
+    common::use_on(&mut v, "n1", None);
     save(&e, &scope(), &v).await;
     assert_eq!(
         refusal(&mut n1, &v).await,
         not_ok(Code::FailedPrecondition, "no instance uses the volume")
     );
-    v.status.attached_to = user;
+    common::use_on(&mut v, "n1", user);
     // Row 9: formatted, without a key record.
     v.status.formatted = true;
     save(&e, &scope(), &v).await;
@@ -351,7 +369,7 @@ async fn states() {
 
     // With data on it but without a key record, another key is never made.
     v.status.formatted = true;
-    v.status.attached_to = Some(user);
+    common::use_on(&mut v, "n1", Some(user));
     save(&e, &scope(), &v).await;
     assert_eq!(key(&mut n1, &v).await, Err(Code::Internal));
     // Nor once its first format began: its key was made before the record.
@@ -364,10 +382,10 @@ async fn states() {
 
     // Only while an instance uses it, also the first time; the node reports when it formatted it.
     v.status.formatted = false;
-    v.status.attached_to = None;
+    common::use_on(&mut v, "n1", None);
     save(&e, &scope(), &v).await;
     assert_eq!(key(&mut n1, &v).await, no);
-    v.status.attached_to = Some(user);
+    common::use_on(&mut v, "n1", Some(user));
     save(&e, &scope(), &v).await;
     let k = key(&mut n1, &v).await;
     assert!(k.is_ok());
@@ -383,10 +401,10 @@ async fn states() {
     v.status.formatted = true;
     save(&e, &scope(), &v).await;
     assert_eq!(key(&mut n1, &v).await, k);
-    v.status.attached_to = None;
+    common::use_on(&mut v, "n1", None);
     save(&e, &scope(), &v).await;
     assert_eq!(key(&mut n1, &v).await, no);
-    v.status.attached_to = Some(user);
+    common::use_on(&mut v, "n1", Some(user));
     save(&e, &scope(), &v).await;
 
     // #167 PR 6 (owner's decision Q266 a): the phases `draining`, `maintenance` and `failed` are
@@ -1149,6 +1167,7 @@ async fn interrupted_placement_growth_and_deletion() {
         open: false,
         filled: false,
         format_started: false,
+        ..Default::default()
     };
     let code = |r: Result<tonic::Response<_>, tonic::Status>| r.map(|_| ()).map_err(|s| s.code());
     assert_eq!(
@@ -1166,7 +1185,8 @@ async fn interrupted_placement_growth_and_deletion() {
 
     // Deletion: once the node deleted the blocks, the space, the key and the object go.
     let mut a = now;
-    a.status.attached_to = Some(user_of(&e, &scope(), "a").await);
+    let user = user_of(&e, &scope(), "a").await;
+    common::use_on(&mut a, "n1", Some(user));
     save(&e, &scope(), &a).await;
     key(&mut n1, &a).await.unwrap();
     a = volume_now(&e, "a").await.unwrap();
@@ -2102,7 +2122,7 @@ async fn instances_get_their_disks() {
     .await;
 
     until("open reported", || async {
-        volume_now(&e, "data-1").await.unwrap().status.open
+        volume_now(&e, "data-1").await.unwrap().status.is_open()
     })
     .await;
     // Started once both were open, with its boot disk first.
@@ -2114,7 +2134,7 @@ async fn instances_get_their_disks() {
     let got: Vec<_> = disks.iter().map(|d| (d.volume, d.boot)).collect();
     assert_eq!(got, [(boot.metadata.uid, true), (data.metadata.uid, false)]);
     assert_eq!(
-        disks[0].path,
+        disks[0].attachment.path(),
         torngat_agent::storage::device(boot.metadata.uid)
     );
 
@@ -2211,7 +2231,7 @@ async fn instances_get_their_disks() {
     })
     .await;
     assert!(crypt.state().open.is_empty());
-    assert!(!volume_now(&e, "data-1").await.unwrap().status.open);
+    assert!(!volume_now(&e, "data-1").await.unwrap().status.is_open());
     assert_eq!(
         volume_now(&e, "data-1").await.unwrap().status.phase,
         VolumePhase::Ready
@@ -2395,7 +2415,7 @@ async fn a_deleting_instance_keeps_its_volume_until_its_node_stopped_it() {
     until("its volume closed and released", || async {
         let v = volume_now(&e, "v1").await.unwrap();
         v.status.attached_to.is_none()
-            && !v.status.open
+            && !v.status.is_open()
             && !crypt.state().open.contains_key(&mapping(v1))
     })
     .await;
@@ -3602,5 +3622,261 @@ async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
     assert_eq!(s, 200, "{v}");
     assert_ne!(common::project_key(&e.store, &scope()).await, key_record);
     assert_eq!(of_web().await, [key_record.as_str()]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The mappings of `uid` as they were opened (for what) and closed (`None`), in order.
+fn opened_for(crypt: &torngat_agent::storage::FakeCrypt, uid: Uuid) -> Vec<Option<VolumeUse>> {
+    let name = torngat_agent::storage::mapping(uid);
+    let history = crypt.state().history.clone();
+    let of = history.into_iter().filter(|(at, _)| *at == name);
+    of.map(|(_, used)| used.map(|(used_for, _)| used_for))
+        .collect()
+}
+
+/// Storage passes only, until the test ends: pools are claimed, and nothing is granted.
+fn storage_passes(e: &Env) -> tokio::task::JoinHandle<()> {
+    let ctl = e.ctl.clone();
+    tokio::spawn(async move {
+        loop {
+            let _ = torngat_controller::storage::storage_once(ctl.sched()).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+}
+
+/// Passes run every 100 ms: time for several.
+async fn some_passes() {
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+}
+
+/// The node makes a volume, and opens it only once it read a grant of its own that stands: not one
+/// of another node, nor one that ends. It gives the grant back once it read that it ends and closed
+/// the volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_opens_nothing_without_a_grant_it_read() {
+    // The grants are those written here.
+    let e = env_with(Vec::new(), false, false).await;
+    let _passes = storage_passes(&e);
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, _, uid, _agent) = agent_with_a_volume(&e, root.path()).await;
+    let i1 = instance(&e, "i1", "n1", &["v1"]).await;
+    for (what, node, ending) in [
+        ("none", None, false),
+        ("another node's", Some("n2"), false),
+        ("one that ends", Some("n1"), true),
+    ] {
+        change_volume(&e, "v1", |v| {
+            common::use_on(v, node.unwrap_or("n1"), Some(i1));
+            if node.is_none() {
+                v.status.grants.clear();
+            }
+            v.status.grants.iter_mut().for_each(|g| g.ending = ending);
+        })
+        .await;
+        some_passes().await;
+        assert_eq!(crypt.state().opens, 0, "{what}");
+        assert_eq!(wipes_and_formats(&crypt), (0, 0), "{what}");
+    }
+    change_volume(&e, "v1", |v| common::use_on(v, "n1", Some(i1))).await;
+    let grants = async || volume_now(&e, "v1").await.unwrap().status;
+    until("open under it", || async {
+        let s = grants().await;
+        s.grants.first().is_some_and(|g| s.is_held_under(g))
+    })
+    .await;
+    change_volume(&e, "v1", |v| v.status.grants[0].ending = true).await;
+    until("given back", || async { grants().await.is_released() }).await;
+    let user = Some(VolumeUse::Instance(i1));
+    assert_eq!(opened_for(&crypt, uid), [user, None]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A store restored from a backup gives the number of an epoch a second time. What the node has
+/// open from before the restore is not taken for the grant that has its number now: it is closed
+/// first, and while it does not close, the volume is not said to be open for its new use. The same
+/// with an agent that restarted meanwhile and remembers nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_open_from_before_a_restore_is_not_given_to_the_next_use() {
+    for restarts in [false, true] {
+        let e = env_with(Vec::new(), false, false).await;
+        let _passes = storage_passes(&e);
+        let root = tempfile::TempDir::new().unwrap();
+        let (crypt, _, uid, agent) = agent_with_a_volume(&e, root.path()).await;
+        let status = async || volume_now(&e, "v1").await.unwrap().status;
+        let i1 = instance(&e, "i1", "n1", &["v1"]).await;
+        change_volume(&e, "v1", |v| common::use_on(v, "n1", Some(i1))).await;
+        until("open for i1", || async {
+            let s = status().await;
+            s.is_open() && s.formatted
+        })
+        .await;
+        let name = torngat_agent::storage::mapping(uid);
+        crypt.state().busy.insert(name.clone());
+
+        let mut agent = Some(agent);
+        if restarts {
+            agent = Some(agent.take().unwrap().stop().await);
+        }
+        // As the restored store has it: i1 was never there, and i2 has the grant of that number.
+        let i2 = instance(&e, "i2", "n1", &["v1"]).await;
+        change_volume(&e, "v1", |v| {
+            common::use_on(v, "n1", Some(i2));
+            v.status.held.clear();
+        })
+        .await;
+        let i1_key = keys::instance(&scope(), &n("i1")).unwrap();
+        e.store.delete(i1_key, Precondition::None).await.unwrap();
+        if restarts {
+            agent = Some(agent.take().unwrap().restart());
+        }
+        until("told", || async {
+            message(&e, "v1")
+                .await
+                .contains("still open for its last use")
+        })
+        .await;
+        some_passes().await;
+        assert!(!status().await.is_open(), "restarted: {restarts}");
+        let (for_i1, for_i2) = (VolumeUse::Instance(i1), VolumeUse::Instance(i2));
+        assert_eq!(opened_for(&crypt, uid), [Some(for_i1)]);
+
+        crypt.state().busy.remove(&name);
+        until("open for i2", || async { status().await.is_open() }).await;
+        assert_eq!(opened_for(&crypt, uid), [Some(for_i1), None, Some(for_i2)]);
+        assert_eq!(status().await.epoch, 1, "the same number");
+        drop(agent);
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// Each way in which a volume that was open when grants came (`open` in its record, a mapping of
+/// which nothing is kept) goes on: in use, it gets its grant and is never closed; with no use, its
+/// node closes it and it may be used again; deleted, it goes. None stays open in the record for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_open_when_grants_came_keeps_its_use_or_is_closed() {
+    for what in ["in use", "its instance gone", "detached", "deleted"] {
+        let e = env(Vec::new(), false).await;
+        let root = tempfile::TempDir::new().unwrap();
+        let (crypt, file, uid, agent) = agent_with_a_volume(&e, root.path()).await;
+        let i1 = instance(&e, "i1", "n1", &["v1"]).await;
+        until("open", || async {
+            let v = volume_now(&e, "v1").await.unwrap();
+            v.status.is_open() && v.status.formatted
+        })
+        .await;
+        let agent = agent.stop().await;
+        // Its instance first: a pass must not find it attached and gone in between.
+        if what != "in use" {
+            let at = keys::instance(&scope(), &n("i1")).unwrap();
+            e.store.delete(at, Precondition::None).await.unwrap();
+        }
+        let at = keys::volume(&scope(), &n("v1")).unwrap();
+        change(&e, at, |v: &mut serde_json::Value| {
+            let s = v["status"].as_object_mut().unwrap();
+            for field in ["epoch", "grants", "held"] {
+                s.remove(field);
+            }
+            s.insert("open".into(), json!(true));
+            if what == "detached" || what == "deleted" {
+                s.remove("attached_to");
+            }
+            if what == "deleted" {
+                s.insert("phase".into(), json!("deleting"));
+                v["metadata"]["delete_time"] = json!("2027-01-01T00:00:00Z");
+            }
+        })
+        .await;
+        crypt.state().uses.clear();
+        let _agent = agent.restart();
+
+        let first = Some(VolumeUse::Instance(i1));
+        match what {
+            "in use" => {
+                until("granted", || async {
+                    let s = volume_now(&e, "v1").await.unwrap().status;
+                    s.grants.first().is_some_and(|g| s.is_held_under(g))
+                })
+                .await;
+                some_passes().await;
+                assert!(volume_now(&e, "v1").await.unwrap().status.is_open());
+                assert_eq!(opened_for(&crypt, uid), [first], "never closed");
+            }
+            "deleted" => {
+                until("gone", || async { volume_now(&e, "v1").await.is_none() }).await;
+                assert!(!file.exists());
+            }
+            _ => {
+                until("released", || async {
+                    let s = volume_now(&e, "v1").await.unwrap().status;
+                    s.is_released() && s.attached_to.is_none()
+                })
+                .await;
+                let i2 = instance(&e, "i2", "n1", &["v1"]).await;
+                until("open for another", || async {
+                    volume_now(&e, "v1").await.unwrap().status.is_open()
+                })
+                .await;
+                let next = Some(VolumeUse::Instance(i2));
+                assert_eq!(opened_for(&crypt, uid), [first, None, next], "{what}");
+            }
+        }
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// An agent that stops at any step of a grant goes on from there: granted and not opened, open,
+/// ending and not closed. The volume is formatted once, and open for one use at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_restarted_at_each_step_of_a_grant_goes_on() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, _, uid, mut agent) = agent_with_a_volume(&e, root.path()).await;
+    let name = torngat_agent::storage::mapping(uid);
+    let status = async || volume_now(&e, "v1").await.unwrap().status;
+    let mut want = Vec::new();
+    for (i, user) in ["i1", "i2"].into_iter().enumerate() {
+        // Granted, and not opened.
+        crypt.state().fail_open = true;
+        let before = crypt.state().opens;
+        let inst = instance(&e, user, "n1", &["v1"]).await;
+        until("granted", || async {
+            !status().await.grants.is_empty() && crypt.state().opens > before
+        })
+        .await;
+        agent = agent.stop().await;
+        assert!(!status().await.is_open());
+        crypt.state().fail_open = false;
+        agent = agent.restart();
+        // Opened: whether the controller was told or not yet.
+        until("opened", || async {
+            crypt.state().open.contains_key(&name)
+        })
+        .await;
+        agent = agent.stop().await.restart();
+        until("open", || async { status().await.is_open() }).await;
+        assert_eq!(status().await.epoch, i as u64 + 1);
+        want.push(Some(VolumeUse::Instance(inst)));
+        assert_eq!(opened_for(&crypt, uid), want, "opened once");
+        // Ending, and not closed.
+        crypt.state().busy.insert(name.clone());
+        let at = keys::instance(&scope(), &n(user)).unwrap();
+        e.store.delete(at, Precondition::None).await.unwrap();
+        until("ending", || async {
+            status().await.grants.iter().any(|g| g.ending)
+        })
+        .await;
+        agent = agent.stop().await.restart();
+        some_passes().await;
+        let s = status().await;
+        assert!(s.is_open() && !s.is_released(), "it did not close");
+        assert_eq!(s.attached_to, Some(inst), "still its volume");
+        crypt.state().busy.remove(&name);
+        until("released", || async { status().await.is_released() }).await;
+        want.push(None);
+        assert_eq!(opened_for(&crypt, uid), want);
+    }
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
+    drop(agent);
     e.store.shutdown().await.unwrap();
 }

@@ -5,6 +5,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/modes.rs"]
+mod modes;
+
 use std::io::{Read, Seek, SeekFrom};
 use std::process::Command;
 
@@ -172,6 +175,8 @@ async fn attach(d: &ZfsDriver, p: &Option<Pool>, uid: Uuid) -> String {
         .attach_volume(AttachVolumeRequest {
             pool: p.clone(),
             uid: uid.to_string(),
+            mode: AttachMode::Writer.into(),
+            epoch: 1,
         })
         .await
         .unwrap();
@@ -506,4 +511,18 @@ async fn health_and_scrubs_of_a_mirror() {
         .await
         .unwrap();
     println!("PASS");
+}
+
+#[tokio::test]
+#[ignore = "needs root and ZFS"]
+async fn a_reader_s_device_is_read_only() {
+    let z = Zpool::new();
+    let d = ZfsDriver::new(z.search.path());
+    let p = pool(&z.name, Uuid::now_v7(), Uuid::now_v7());
+    let claim = ClaimPoolRequest { pool: p.clone() };
+    d.claim_pool(claim).await.unwrap();
+    modes::an_attach_keeps_to_its_mode(&d, &p).await;
+    d.release_pool(ReleasePoolRequest { pool: p })
+        .await
+        .unwrap();
 }

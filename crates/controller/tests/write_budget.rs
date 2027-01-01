@@ -174,7 +174,8 @@ async fn keyed_volume(e: &Env, user: Uuid) -> Uuid {
             "metadata": {"name": "v1", "scope": scope(), "uid": volume, "generation": 1},
             "spec": {"volume_type": "t", "size_gib": 1},
             "status": {"phase": "ready", "pool": {"name": "p1", "uid": pool},
-                       "attached_to": user},
+                       "attached_to": user, "epoch": 1,
+                       "grants": common::grants("n1", Some(user))},
         }),
     )
     .await;
@@ -188,6 +189,7 @@ async fn volume_key(c: &mut ControlClient<Channel>, volume: Uuid) -> Vec<u8> {
         project: "web".into(),
         name: "v1".into(),
         uid: volume.to_string(),
+        epoch: 1,
     })
     .await
     .unwrap()

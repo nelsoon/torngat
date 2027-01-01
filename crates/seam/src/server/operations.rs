@@ -223,8 +223,8 @@ impl v1::operations_server::Operations for Ops {
         self.op(
             r,
             Wire::from_wire,
-            |seam, (node, caller, (scope, name, uid))| async move {
-                seam.volume_key(node, caller, scope, name, uid)
+            |seam, (node, caller, (scope, name, uid), epoch)| async move {
+                seam.volume_key(node, caller, scope, name, uid, epoch)
                     .await
                     .to_wire()
             },

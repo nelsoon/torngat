@@ -30,16 +30,15 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
-## `torngat image upload`
+## A volume says which node may open it
 
-`torngat image upload NAME FILE --type TYPE` makes an image from a file on your machine, also a platform image
-(`--platform`). It takes the file's checksum before anything is sent, creates the image with it, sends the parts and
-finishes the upload ([how](cli.md#images)). The API is unchanged.
+The record of a volume has `epoch`, `grants` and `held` in its status, in place of `open`
+([storage](storage.md)). `torngat placement volumes -o json` shows `grants` beside `open`, which keeps its meaning.
 
-## The store's log is kept in several files
-
-A controller's `log/` holds several files of about 64 MiB instead of one of up to 1 GiB, and a write of a large object
-no longer makes the store pause for seconds. There is nothing to do: the existing log is taken over as it is.
+**Update the controllers first, then the nodes.** A node that is updated gets its instances' volumes only from an updated
+controller, and an updated controller gives no volume's key to a node that is not updated yet. Instances that run keep
+running meanwhile, with their disks. What waits until both are updated: to start an instance with a disk, to add a disk to
+one, to grow a disk that is in use, to use a volume again or delete it after its instance is gone, and to import an image.
 
 ## The scheduler's state comes from the controller program
 

@@ -13,7 +13,8 @@ use torngat_proto::storage::v1::attach_volume_response::Device;
 use torngat_proto::storage::v1::*;
 use uuid::Uuid;
 
-use super::driver::Driver;
+use super::crypt::kernel_read_only;
+use super::driver::{Driver, reads_only};
 
 const MARK: &str = ".torngat-pool";
 const SUFFIX: &str = ".img";
@@ -132,6 +133,16 @@ impl FileDriver {
 
 fn io(e: std::io::Error) -> Status {
     Status::internal(e.to_string())
+}
+
+/// Stands for what the kernel does with a device, where the volume is the file itself.
+async fn set_writable(file: &Path, writable: bool) -> Result<(), Status> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if writable { 0o600 } else { 0o400 };
+    let permissions = std::fs::Permissions::from_mode(mode);
+    tokio::fs::set_permissions(file, permissions)
+        .await
+        .map_err(io)
 }
 
 fn rounded(bytes: u64) -> u64 {
@@ -289,15 +300,26 @@ impl Driver for FileDriver {
         if tokio::fs::metadata(&file).await.is_err() {
             return Err(Status::not_found("no such volume"));
         }
+        let read_only = reads_only(&r)?;
         let path = if self.loop_devices {
-            match Self::loops(&file).await?.into_iter().next() {
+            let mut attached = None;
+            for dev in Self::loops(&file).await? {
+                if kernel_read_only(Path::new(&dev)).await.map_err(io)? == read_only {
+                    attached = Some(dev);
+                } else {
+                    losetup(&["--detach"], Path::new(&dev)).await?;
+                }
+            }
+            match attached {
                 Some(dev) => dev,
-                None => losetup(&["--find", "--show", "--nooverlap"], &file)
-                    .await?
-                    .trim()
-                    .to_owned(),
+                None => {
+                    let mut args = vec!["--find", "--show", "--nooverlap"];
+                    args.extend(read_only.then_some("--read-only"));
+                    losetup(&args, &file).await?.trim().to_owned()
+                }
             }
         } else {
+            set_writable(&file, !read_only).await?;
             self.attached().insert(file.clone());
             file.to_string_lossy().into_owned()
         };
@@ -317,6 +339,7 @@ impl Driver for FileDriver {
                 losetup(&["--detach"], Path::new(&dev)).await?;
             }
         } else {
+            set_writable(&file, true).await?;
             self.attached().remove(&file);
         }
         Ok(DetachVolumeResponse {})
@@ -418,6 +441,8 @@ mod tests {
         let at = AttachVolumeRequest {
             pool: p.clone(),
             uid: v.to_string(),
+            mode: AttachMode::Writer.into(),
+            epoch: 1,
         };
         let Some(Device::Block(b)) = d.attach_volume(at).await.unwrap().device else {
             unreachable!()

@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::compute::{Instance, InstancePhase, Runtime};
 use crate::image::{Image, ImagePhase};
 use crate::meta::Cell;
-use crate::storage::{PoolRef, Volume, VolumePhase};
+use crate::storage::{Grant, PoolRef, Volume, VolumePhase};
 use crate::{Name, ObjectMeta, Scope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +76,10 @@ pub struct Placed<P> {
     /// Of a volume. Its node has it open for an instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<bool>,
+    /// Of a volume. Which node may open it, how and for what. One that is `ending` is removed once its
+    /// node reported that it closed the volume; until then nothing else gets the volume.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<Grant>,
     /// Of a volume. The uid of the instance that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_to: Option<Uuid>,
@@ -112,6 +116,7 @@ impl<P> Placed<P> {
             granted_bytes: None,
             formatted: None,
             open: None,
+            grants: Vec::new(),
             attached_to: None,
         }
     }
@@ -133,12 +138,14 @@ impl From<Instance> for PlacedInstance {
 
 impl From<Volume> for PlacedVolume {
     fn from(v: Volume) -> Self {
+        let open = v.status.is_open();
         Self {
             pool: v.status.pool,
             size_bytes: Some(v.status.size_bytes),
             granted_bytes: Some(v.status.granted_bytes),
             formatted: Some(v.status.formatted),
-            open: Some(v.status.open),
+            open: Some(open),
+            grants: v.status.grants,
             attached_to: v.status.attached_to,
             ..Self::new(PlacedKind::Volume, v.metadata, v.status.phase)
         }
@@ -207,6 +214,8 @@ mod tests {
         let want = json!({"kind": "volume", "name": "vm-boot", "uid": uid(2), "phase": "ready",
             "pool": {"name": "marker-pool", "uid": marker}, "size_bytes": 10_u64 << 30,
             "granted_bytes": 7_340_917_340_917_u64, "formatted": true, "open": true,
+            "grants": [{"node_uid": marker, "mode": "writer", "epoch": 4, "for": {"instance": uid(1)},
+                        "ending": true}],
             "attached_to": uid(1)});
         check(PlacedVolume::from(v), want);
 

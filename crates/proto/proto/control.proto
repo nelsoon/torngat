@@ -339,13 +339,21 @@ message VolumeReport {
   // The node opened it after formatting it, or found it formatted: from then on it is never
   // formatted again. Never cleared.
   bool formatted = 9;
-  // Open on the node for an instance. Released from its instance only once closed.
+  // Open on the node under the grant that `epoch` and `used_for` name.
   bool open = 10;
   // Filled from its image (status.fill). Never cleared.
   bool filled = 11;
   // The node saw its first 16 MiB zero and is about to format it for the first time: it formats
   // only once it reads this back from status.format_started. Never cleared.
   bool format_started = 12;
+  // The grant (status.grants) that the node read before it did what it reports: its epoch and the
+  // uid of the instance or the image it is for. 0 and empty: the node read none. `open` and
+  // `released` of another grant than the volume's present one say nothing of it and are ignored.
+  uint64 epoch = 13;
+  string used_for = 14;
+  // The node read that grant as ending, and holds nothing of the volume any more: it is closed and
+  // detached. The grant is then removed.
+  bool released = 15;
 }
 
 // Empty org and project: the platform's.
@@ -355,6 +363,9 @@ message VolumeKeyRequest {
   string name = 3;
   // The volume's metadata.uid.
   string uid = 4;
+  // The epoch of the node's grant, as it read it. The key is given only under the volume's present
+  // one.
+  uint64 epoch = 5;
 }
 // Empty org and project: the platform's. Each value is written once: a report that changes one is
 // refused.

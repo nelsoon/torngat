@@ -807,7 +807,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   None`); its pass then ends and the rest of the pass goes on. A pool walk that ends before its last
   pool ends the storage part there (no volume stepped, no mapping closed); the mappings of volumes
   no longer listed are closed only at the end of a complete walk, so a walk cut short leaves them
-  open until a later full pass. What the agent keeps of a volume between its steps (a key refusal
+  open until a later full pass. A volume is opened only under its **grant** (`status.grants`, made by the
+  controller's disks and images passes, `crates/controller/src/grants.rs`): the grant is stored at the
+  volume's next `epoch`; the node reads it, gets the key with that epoch, opens the volume and reports it
+  (`held`). To end, the grant is marked `ending`; the node reads that, closes, detaches and reports it, and
+  only then is the grant removed and the volume free for another use. What the agent keeps of a volume between its steps (a key refusal
   and when to ask again, the mark of a format of this process, the last report) is one value, lent
   whole to the volume's step. The steps of all images importing on the node run at once, but at
   most two read their upload from the controller, one of a project's image and one of a platform

@@ -3,15 +3,16 @@
 //! The key is the controller's, given for the volume while an instance uses it. It opens the
 //! volume's only key slot; the data is encrypted with a key that LUKS makes at formatting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use torngat_api::storage::LUKS_HEADER_BYTES;
+use torngat_api::storage::{LUKS_HEADER_BYTES, VolumeUse};
 use uuid::Uuid;
 
+use super::driver::Attachment;
 use super::luks2::{self, Slots};
 
 /// Names of the decrypted mappings: `torngat-vol-<uid>`. The udev rule
@@ -43,6 +44,16 @@ pub enum Header {
     Other,
 }
 
+/// A decrypted mapping that is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    /// In bytes.
+    pub size: u64,
+    pub read_only: bool,
+    /// What it was opened for. `None`: opened before that was kept, or it cannot be read.
+    pub used_for: Option<VolumeUse>,
+}
+
 /// Cloned into the task that formats a volume, which a dropped caller does not cancel.
 pub trait Crypt: Clone + Send + Sync + 'static {
     /// Reads the device; [`Header::Luks`] comes from `cryptsetup isLuks`, which may rewrite a
@@ -55,17 +66,20 @@ pub trait Crypt: Clone + Send + Sync + 'static {
     fn wipe(&self, dev: &Path) -> impl Future<Output = Result<(), String>> + Send;
     /// Formats a blank device. The caller checked that it is blank.
     fn format(&self, dev: &Path, key: &[u8]) -> impl Future<Output = Result<(), String>> + Send;
+    /// Opens `at` as the mapping `name`, and keeps with it what it is opened for, which it has as long
+    /// as the mapping (not past a reboot). `at` read-only: so is the mapping, and the device must be.
     fn open(
         &self,
-        dev: &Path,
+        at: &Attachment,
         name: &str,
+        used_for: VolumeUse,
         key: &[u8],
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Follows the device after it grew.
     fn resize(&self, name: &str, key: &[u8]) -> impl Future<Output = Result<(), String>> + Send;
     fn close(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
-    /// The open mappings named [`MAPPING_PREFIX`]`*`, with their size in bytes.
-    fn opened(&self) -> impl Future<Output = Result<BTreeMap<String, u64>, String>> + Send;
+    /// The open mappings named [`MAPPING_PREFIX`]`*`.
+    fn opened(&self) -> impl Future<Output = Result<BTreeMap<String, Mapping>, String>> + Send;
     /// Where the open mapping of volume `uid` is read and written.
     fn device_of(&self, uid: Uuid) -> PathBuf {
         device(uid)
@@ -77,6 +91,36 @@ pub trait Crypt: Clone + Send + Sync + 'static {
 pub struct Cryptsetup;
 
 const SYS_BLOCK: &str = "/sys/block";
+
+/// What each open mapping was opened for, a file of its name each: gone at a reboot, as they are.
+const USES: &str = "/run/torngat/volumes";
+
+/// Keeps what the mapping `name` is about to be opened for in `dir`: put in place whole, by a rename.
+async fn keep_use(dir: &Path, name: &str, used_for: VolumeUse) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let text = serde_json::to_vec(&used_for).map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(dir).await.map_err(err)?;
+    let new = dir.join(format!("{name}.new"));
+    tokio::fs::write(&new, text).await.map_err(err)?;
+    tokio::fs::rename(&new, dir.join(name)).await.map_err(err)
+}
+
+/// What [`keep_use`] kept of the mapping `name`.
+async fn kept_use(dir: &Path, name: &str) -> Option<VolumeUse> {
+    let text = tokio::fs::read(dir.join(name)).await.ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+/// Whether the kernel refuses writes to the block device `dev`.
+pub(super) async fn kernel_read_only(dev: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    // Held open meanwhile: a zvol takes its property when it is first opened.
+    let f = tokio::fs::File::open(dev).await?;
+    let n = f.metadata().await?.rdev();
+    let (major, minor) = (rustix::fs::major(n), rustix::fs::minor(n));
+    let ro = tokio::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/ro")).await?;
+    Ok(ro.trim() == "1")
+}
 
 /// Refuses anything but a block device: a driver could answer with a path to any file.
 async fn block_device(dev: &Path) -> Result<(), String> {
@@ -240,21 +284,40 @@ impl Crypt for Cryptsetup {
         cryptsetup(&a, Some(key)).await
     }
 
-    async fn open(&self, dev: &Path, name: &str, key: &[u8]) -> Result<(), String> {
+    async fn open(
+        &self,
+        at: &Attachment,
+        name: &str,
+        used_for: VolumeUse,
+        key: &[u8],
+    ) -> Result<(), String> {
+        let dev = at.path();
         block_device(dev).await?;
-        cryptsetup(
-            &[
-                os("open"),
-                os("--type"),
-                os("luks2"),
-                os("--key-file"),
-                os("-"),
-                dev.as_os_str(),
-                os(name),
-            ],
-            Some(key),
-        )
-        .await
+        let mut args = vec![
+            os("open"),
+            os("--type"),
+            os("luks2"),
+            os("--key-file"),
+            os("-"),
+        ];
+        if at.read_only() {
+            // `--readonly` alone is not enough: cryptsetup may still repair a damaged header copy.
+            let err = |e: std::io::Error| format!("{}: {e}", dev.display());
+            if !kernel_read_only(dev).await.map_err(err)? {
+                return Err(format!(
+                    "{} can be written: not opened to read only",
+                    dev.display()
+                ));
+            }
+            args.push(os("--readonly"));
+        }
+        args.extend([dev.as_os_str(), os(name)]);
+        // Never said of a mapping that is open for something else.
+        if Path::new("/dev/mapper").join(name).exists() {
+            return Err(format!("{name} is open already"));
+        }
+        keep_use(Path::new(USES), name, used_for).await?;
+        cryptsetup(&args, Some(key)).await
     }
 
     async fn resize(&self, name: &str, key: &[u8]) -> Result<(), String> {
@@ -266,10 +329,13 @@ impl Crypt for Cryptsetup {
     }
 
     async fn close(&self, name: &str) -> Result<(), String> {
-        cryptsetup(&[os("close"), os(name)], None).await
+        cryptsetup(&[os("close"), os(name)], None).await?;
+        // One left is of no mapping, and the next opening writes it again.
+        let _ = tokio::fs::remove_file(Path::new(USES).join(name)).await;
+        Ok(())
     }
 
-    async fn opened(&self) -> Result<BTreeMap<String, u64>, String> {
+    async fn opened(&self) -> Result<BTreeMap<String, Mapping>, String> {
         let err = |e: std::io::Error| format!("{SYS_BLOCK}: {e}");
         let mut out = BTreeMap::new();
         let mut entries = tokio::fs::read_dir(SYS_BLOCK).await.map_err(err)?;
@@ -288,8 +354,16 @@ impl Crypt for Cryptsetup {
             let Ok(sectors) = tokio::fs::read_to_string(e.path().join("size")).await else {
                 continue;
             };
+            let Ok(ro) = tokio::fs::read_to_string(e.path().join("ro")).await else {
+                continue;
+            };
             let sectors: u64 = sectors.trim().parse().map_err(|_| "bad size".to_owned())?;
-            out.insert(name.to_owned(), sectors.saturating_mul(512));
+            let open = Mapping {
+                size: sectors.saturating_mul(512),
+                read_only: ro.trim() == "1",
+                used_for: kept_use(Path::new(USES), name).await,
+            };
+            out.insert(name.to_owned(), open);
         }
         Ok(out)
     }
@@ -305,10 +379,16 @@ pub struct FakeState {
     pub formatted: BTreeMap<PathBuf, Vec<u8>>,
     /// Open mappings and their device.
     pub open: BTreeMap<String, PathBuf>,
+    /// What each was opened for, and whether it is read-only.
+    pub uses: BTreeMap<String, (VolumeUse, bool)>,
+    /// Each mapping opened, with what for and whether read-only, and each closed (`None`), in order.
+    pub history: Vec<(String, Option<(VolumeUse, bool)>)>,
     /// Calls that fail.
     pub fail: bool,
     /// Opens that fail.
     pub fail_open: bool,
+    /// Mappings that something has open: they do not close.
+    pub busy: BTreeSet<String>,
     /// Formats started, devices wiped, and opens tried.
     pub formats: usize,
     pub wipes: usize,
@@ -391,8 +471,23 @@ impl Crypt for FakeCrypt {
         Ok(())
     }
 
-    async fn open(&self, dev: &Path, name: &str, key: &[u8]) -> Result<(), String> {
+    async fn open(
+        &self,
+        at: &Attachment,
+        name: &str,
+        used_for: VolumeUse,
+        key: &[u8],
+    ) -> Result<(), String> {
+        let dev = at.path();
         self.check()?;
+        // As the tool: one that is only read cannot be written below either.
+        let below = tokio::fs::metadata(dev).await.map_err(|e| e.to_string())?;
+        if at.read_only() && !below.permissions().readonly() {
+            return Err(format!(
+                "{} can be written: not opened to read only",
+                dev.display()
+            ));
+        }
         let mut s = self.state();
         s.opens += 1;
         if s.fail_open {
@@ -402,6 +497,9 @@ impl Crypt for FakeCrypt {
             return Err("no key slot matches".into());
         }
         s.open.insert(name.to_owned(), dev.to_owned());
+        let used = (used_for, at.read_only());
+        s.uses.insert(name.to_owned(), used);
+        s.history.push((name.to_owned(), Some(used)));
         Ok(())
     }
 
@@ -415,7 +513,13 @@ impl Crypt for FakeCrypt {
 
     async fn close(&self, name: &str) -> Result<(), String> {
         self.check()?;
-        self.state().open.remove(name);
+        let mut s = self.state();
+        if s.busy.contains(name) {
+            return Err("device is still in use".into());
+        }
+        s.open.remove(name);
+        s.uses.remove(name);
+        s.history.push((name.to_owned(), None));
         Ok(())
     }
 
@@ -427,13 +531,22 @@ impl Crypt for FakeCrypt {
             .unwrap_or_else(|| device(uid))
     }
 
-    async fn opened(&self) -> Result<BTreeMap<String, u64>, String> {
+    async fn opened(&self) -> Result<BTreeMap<String, Mapping>, String> {
         self.check()?;
-        let open: Vec<_> = self.state().open.clone().into_iter().collect();
+        let (open, uses) = {
+            let s = self.state();
+            (s.open.clone(), s.uses.clone())
+        };
         let mut out = BTreeMap::new();
         for (name, dev) in open {
             let len = file_len(&dev).await.unwrap_or(0);
-            out.insert(name, len.saturating_sub(LUKS_HEADER_BYTES));
+            let used = uses.get(&name).copied();
+            let mapping = Mapping {
+                size: len.saturating_sub(LUKS_HEADER_BYTES),
+                read_only: used.is_some_and(|(_, read_only)| read_only),
+                used_for: used.map(|(used_for, _)| used_for),
+            };
+            out.insert(name, mapping);
         }
         Ok(out)
     }
@@ -444,6 +557,24 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// What a mapping was opened for is read back as it was kept; one of which nothing was kept, or
+    /// that does not decode, is told from every use.
+    #[tokio::test]
+    async fn what_a_mapping_is_open_for_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("volumes");
+        let uid = Uuid::from_u128(1);
+        assert_eq!(kept_use(&at, "a").await, None);
+        keep_use(&at, "a", VolumeUse::Instance(uid)).await.unwrap();
+        keep_use(&at, "b", VolumeUse::Fill(uid)).await.unwrap();
+        assert_eq!(kept_use(&at, "a").await, Some(VolumeUse::Instance(uid)));
+        assert_eq!(kept_use(&at, "b").await, Some(VolumeUse::Fill(uid)));
+        keep_use(&at, "a", VolumeUse::Import(uid)).await.unwrap();
+        assert_eq!(kept_use(&at, "a").await, Some(VolumeUse::Import(uid)));
+        std::fs::write(at.join("a"), "{").unwrap();
+        assert_eq!(kept_use(&at, "a").await, None);
+    }
 
     /// The reader's idea of what a cut format leaves ([`luks2::LAYOUT`]) holds only for the
     /// layout the node's format makes.
@@ -487,12 +618,15 @@ mod tests {
         let c = Cryptsetup;
         for (dev, why) in refused {
             let key = [7; 32];
+            let at = Attachment::writable(dev);
+            let used_for = VolumeUse::Instance(Uuid::now_v7());
+            let open = c.open(&at, "torngat-test", used_for, &key).await;
             for (call, e) in [
                 ("header", c.header(dev).await.unwrap_err()),
                 ("key_slots", c.key_slots(dev).await.unwrap_err()),
                 ("wipe", c.wipe(dev).await.unwrap_err()),
                 ("format", c.format(dev, &key).await.unwrap_err()),
-                ("open", c.open(dev, "torngat-test", &key).await.unwrap_err()),
+                ("open", open.unwrap_err()),
             ] {
                 assert!(e.contains(why), "{call} of {}: {e}", dev.display());
             }

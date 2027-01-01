@@ -59,6 +59,8 @@ pub enum StorageError {
     TooManyVolumes,
     #[error("limits: {0}")]
     Limits(&'static str),
+    #[error("a volume's grants: {0}")]
+    Grants(&'static str),
 }
 
 // ---------- pools ----------
@@ -597,6 +599,89 @@ pub struct PoolRef {
     pub uid: Uuid,
 }
 
+/// How a node may use a volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeMode {
+    /// Reads and writes.
+    Writer,
+    /// Reads only.
+    Reader,
+}
+
+/// What a volume is granted for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeUse {
+    /// An instance (its uid) that has it as a disk.
+    Instance(Uuid),
+    /// The import of an image (its uid), which writes it.
+    Import(Uuid),
+    /// Boot disks being filled from an image (its uid), which the volume holds.
+    Fill(Uuid),
+}
+
+impl VolumeUse {
+    /// The uid of the instance or the image.
+    pub fn uid(&self) -> Uuid {
+        match self {
+            VolumeUse::Instance(u) | VolumeUse::Import(u) | VolumeUse::Fill(u) => *u,
+        }
+    }
+
+    /// An instance and an import write it; a fill only reads it.
+    pub fn mode(&self) -> VolumeMode {
+        match self {
+            VolumeUse::Instance(_) | VolumeUse::Import(_) => VolumeMode::Writer,
+            VolumeUse::Fill(_) => VolumeMode::Reader,
+        }
+    }
+}
+
+/// A node may open the volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Grant {
+    /// The node's unique id.
+    pub node_uid: Uuid,
+    pub mode: VolumeMode,
+    /// The volume's `epoch` when it was made.
+    pub epoch: u64,
+    #[serde(rename = "for")]
+    pub used_for: VolumeUse,
+    /// It is over: the node closes the volume and reports it, and then the grant is removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ending: bool,
+}
+
+/// A node has the volume open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Held {
+    /// The node's unique id.
+    pub node_uid: Uuid,
+    pub mode: VolumeMode,
+    /// The epoch of the grant under which it was opened.
+    pub epoch: u64,
+}
+
+impl Held {
+    /// Open under `grant`.
+    pub fn under(grant: &Grant) -> Self {
+        Self {
+            node_uid: grant.node_uid,
+            mode: grant.mode,
+            epoch: grant.epoch,
+        }
+    }
+}
+
+fn no_epoch(epoch: &u64) -> bool {
+    *epoch == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VolumeStatus {
@@ -626,8 +711,19 @@ pub struct VolumeStatus {
     /// uid of the one instance that uses it, set with compare-and-swap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_to: Option<Uuid>,
-    /// Open on its node for an instance (reported by the node). It is released from its instance
-    /// only once closed.
+    /// Operator's view, with the next three; not for tenants. Raised with each grant made where none
+    /// stood. It goes down only with the whole store, restored from a backup.
+    #[serde(default, skip_serializing_if = "no_epoch")]
+    pub epoch: u64,
+    /// Which node may open it now, how and for what. Stored before the node opens it, and removed
+    /// once the node reported that it holds nothing of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<Grant>,
+    /// Where it is open, as the node with the grant reported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<Held>,
+    /// Open since before there were `grants`, on a node that it does not name. Not set any more: it
+    /// goes with the volume's first grant, or once its node reported it closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open: bool,
     /// What the platform made it for, if it made it.
@@ -647,9 +743,168 @@ pub struct VolumeStatus {
     pub pending_operation: Option<Uuid>,
 }
 
+/// The most grants of one volume.
+const MAX_GRANTS: usize = 2;
+
+impl VolumeStatus {
+    /// Whether some node has it open.
+    pub fn is_open(&self) -> bool {
+        self.open || !self.held.is_empty()
+    }
+
+    /// Whether it may be given to another use, or to another node: nothing may open it and no node
+    /// has it open. Only its nodes' own reports lead here: one that does not answer keeps it.
+    pub fn is_released(&self) -> bool {
+        self.grants.is_empty() && !self.is_open()
+    }
+
+    /// The grant of node `node_uid` at the present epoch.
+    pub fn grant_of(&self, node_uid: Uuid) -> Option<&Grant> {
+        self.grants
+            .iter()
+            .find(|g| g.node_uid == node_uid && g.epoch == self.epoch)
+    }
+
+    /// Whether the node of `grant` reported it open under it.
+    pub fn is_held_under(&self, grant: &Grant) -> bool {
+        self.held.contains(&Held::under(grant))
+    }
+
+    /// Whether its grants, and where it is open, can stand together.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        let wrong = |why| Err(StorageError::Grants(why));
+        if self.grants.len() > MAX_GRANTS {
+            return wrong("at most two grants");
+        }
+        if self.grants.iter().any(|g| g.epoch != self.epoch) {
+            return wrong("each grant is of its present epoch");
+        }
+        if let [a, b] = &self.grants[..] {
+            if a.node_uid == b.node_uid {
+                return wrong("one grant on a node");
+            }
+            if a.mode == b.mode {
+                return wrong("one writer, and readers on one node");
+            }
+        }
+        let granted = |h: &Held| self.grants.iter().any(|g| Held::under(g) == *h);
+        if self.open && !self.grants.is_empty() {
+            return wrong("none while it is open on a node that it does not name");
+        }
+        if !self.held.iter().all(granted) {
+            return wrong("open only under a grant");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grant(node: u128, used_for: VolumeUse, epoch: u64) -> Grant {
+        Grant {
+            node_uid: Uuid::from_u128(node),
+            mode: used_for.mode(),
+            epoch,
+            used_for,
+            ending: false,
+        }
+    }
+
+    /// How the grants of a volume are stored, for each use: known answers, only ever added.
+    #[test]
+    fn the_grants_of_a_volume_known_answer() {
+        let node = "0193a5b0-7e00-7000-8000-000000000001";
+        let user = "0193a5b0-7e00-7000-8000-000000000002";
+        for (used, mode) in [
+            ("instance", "writer"),
+            ("import", "writer"),
+            ("fill", "reader"),
+        ] {
+            let stored = serde_json::json!({
+                "phase": "ready", "granted_bytes": 0, "size_bytes": 0, "formatted": false,
+                "epoch": 7,
+                "grants": [{"node_uid": node, "mode": mode, "epoch": 7, "for": {used: user},
+                            "ending": true}],
+                "held": [{"node_uid": node, "mode": mode, "epoch": 7}],
+            });
+            let status: VolumeStatus =
+                serde_json::from_value(stored.clone()).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(status.validate(), Ok(()));
+            let grant = &status.grants[0];
+            assert_eq!(grant.used_for.uid().to_string(), user);
+            assert_eq!(grant.used_for.mode(), grant.mode);
+            assert!(status.is_held_under(grant));
+            let again = serde_json::to_value(&status).unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(again, stored);
+        }
+        // Nothing is written of none, nor of a grant that is not ending that it is not.
+        let none = serde_json::to_value(VolumeStatus::default()).unwrap_or_default();
+        for field in ["epoch", "grants", "held", "open"] {
+            assert!(none.get(field).is_none(), "{field}: {none}");
+        }
+        let used = VolumeUse::Instance(Uuid::from_u128(9));
+        let plain = serde_json::to_value(grant(1, used, 1)).unwrap_or_default();
+        assert!(plain.get("ending").is_none(), "{plain}");
+    }
+
+    /// A record of before the grants that says `open` is never read as closed.
+    #[test]
+    fn a_volume_open_before_the_grants_is_read_as_open() {
+        let read = |json: &str| -> VolumeStatus {
+            serde_json::from_str(json).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let open = read(r#"{"open": true}"#);
+        assert!(open.is_open() && !open.is_released() && open.held.is_empty());
+        assert_eq!((open.validate(), open.epoch), (Ok(()), 0));
+        let again = serde_json::to_string(&open).unwrap_or_default();
+        assert_eq!(read(&again), open);
+        let beside = VolumeStatus {
+            grants: vec![grant(1, VolumeUse::Instance(Uuid::from_u128(9)), 0)],
+            ..open
+        };
+        assert!(beside.validate().is_err(), "granted beside it");
+        for closed in [r#"{"open": false}"#, "{}"] {
+            assert!(read(closed).is_released());
+        }
+    }
+
+    #[test]
+    fn a_volume_has_one_writer() {
+        let image = Uuid::from_u128(8);
+        let writer = |node, epoch| grant(node, VolumeUse::Instance(Uuid::from_u128(9)), epoch);
+        let reader = |node| grant(node, VolumeUse::Fill(image), 3);
+        let refused = |grants: &[Grant], held: &[&Grant]| {
+            let status = VolumeStatus {
+                epoch: 3,
+                grants: grants.to_vec(),
+                held: held.iter().map(|g| Held::under(g)).collect(),
+                ..Default::default()
+            };
+            status.validate().is_err()
+        };
+        let one = writer(1, 3);
+        assert!(!refused(&[], &[]));
+        assert!(!refused(std::slice::from_ref(&one), &[]));
+        assert!(!refused(std::slice::from_ref(&one), &[&one]));
+        assert!(!refused(&[one.clone(), reader(2)], &[&one, &reader(2)]));
+        assert!(refused(&[one.clone(), writer(2, 3)], &[]), "two writers");
+        assert!(refused(&[writer(1, 2)], &[]), "of an epoch before");
+        assert!(refused(&[writer(1, 4)], &[]), "of an epoch to come");
+        assert!(
+            refused(&[reader(2), reader(3)], &[]),
+            "readers on two nodes"
+        );
+        assert!(refused(&[one.clone(), reader(1)], &[]), "twice on a node");
+        let three = [one.clone(), reader(2), reader(2)];
+        assert!(refused(&three, &[]), "three grants");
+        assert!(
+            refused(std::slice::from_ref(&one), &[&reader(2)]),
+            "another's"
+        );
+        assert!(refused(&[], &[&one]), "open without a grant");
+    }
 
     /// #181: `node_uid` on the wire, a known answer added: written as a string beside the node,
     /// left out when empty, and a status of an earlier release (without it) still read.

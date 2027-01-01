@@ -353,18 +353,18 @@ fn other(m: &str) -> std::io::Error {
     std::io::Error::other(m.to_owned())
 }
 
-/// Opens `d` for QEMU: read-write, bypassing the host's page cache.
+/// Opens `d` for QEMU: read-write, unless it is attached read-only, bypassing the host's page cache.
 fn open_disk(d: &Disk) -> std::io::Result<std::fs::File> {
     // Checked before opening it too: O_DIRECT fails on some other kinds of files.
     let block = |m: std::fs::Metadata| m.file_type().is_block_device();
-    if !block(std::fs::metadata(&d.path)?) {
+    if !block(std::fs::metadata(d.attachment.path())?) {
         return Err(other("a disk is not a block device"));
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(!d.attachment.read_only())
         .custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32)
-        .open(&d.path)?;
+        .open(d.attachment.path())?;
     if !block(file.metadata()?) {
         return Err(other("a disk is not a block device"));
     }
@@ -383,6 +383,7 @@ fn add_disk(q: &mut Qmp, port: usize, d: &Disk, file: &std::fs::File) -> std::io
         Some(json!({
             "driver": "raw",
             "node-name": node,
+            "read-only": d.attachment.read_only(),
             "file": {
                 "driver": "host_device",
                 "filename": format!("/dev/fdset/{port}"),
@@ -658,7 +659,9 @@ fn update_disks(
         if had >= d.size {
             continue;
         }
-        let actual = match std::fs::File::open(&d.path).and_then(|mut f| f.seek(SeekFrom::End(0))) {
+        let actual = match std::fs::File::open(d.attachment.path())
+            .and_then(|mut f| f.seek(SeekFrom::End(0)))
+        {
             Ok(a) => a,
             Err(e) => {
                 fail(e, false);
@@ -2528,7 +2531,7 @@ mod tests {
     fn disk(path: &str) -> Disk {
         Disk {
             volume: Uuid::now_v7(),
-            path: path.into(),
+            attachment: crate::storage::Attachment::writable(path),
             boot: false,
             size: 1,
             throttle: Throttle::default(),
