@@ -608,8 +608,8 @@ pub(crate) struct Standby {
     level: tokio::task::JoinHandle<()>,
     /// A controller member's: its certificate and the keys ([`crate::promotion`]).
     promotion: Option<tokio::task::JoinHandle<()>>,
-    /// Its serving program's socket: the API is that program's ([`crate::serve`]).
-    seam: Option<crate::seam_sockets::ServingSocket>,
+    /// Its operators' program's socket: the API is that program's ([`crate::platform`]).
+    seam: Option<crate::seam_sockets::MemberSocket>,
     /// Its asks of the leader it was named, while it has no data (#404).
     asks: Option<tokio::task::JoinHandle<()>>,
     /// Whether its listener takes the leader its section names (tests).
@@ -766,11 +766,11 @@ impl Standby {
             ))),
             _ => None,
         };
-        // Its serving program's socket (mode no services), for the API it serves: a failure to
+        // Its operators' program's socket (mode no services), for the API it serves: a failure to
         // bind it leaves the store running.
         let seam = ctx.seam.clone().map(|(node, at, program)| {
             let (w, ca_pem) = (wired.clone(), torngat_pki::cert_pem(&ctx.ca_der));
-            crate::seam_sockets::ServingSocket::keep(
+            crate::seam_sockets::MemberSocket::keep(
                 at,
                 crate::standby_api::LISTEN_RETRY,
                 move || seam_server(&w, &node, ca_pem.clone(), program),
@@ -789,7 +789,7 @@ impl Standby {
         })
     }
 
-    /// Stops its serving program's socket, then its listener, then its store.
+    /// Stops its operators' program's socket, then its listener, then its store.
     pub(crate) async fn stop(self) -> Res<()> {
         if let Some(seam) = self.seam {
             seam.stop().await;
@@ -811,9 +811,9 @@ impl Standby {
 }
 
 /// The seam's server of a member that does not run the controller's services, on `wired`'s store
-/// (#144 S2-6e): the serving caller's handle with no operation that signs and none that uses a
-/// cluster key, whose `Server.Certificate` asks the leader for the API's certificate on this
-/// member's peer connection ([`torngat_seam::FromLeader`]).
+/// (#144 S2-6e): the operators' caller's handle with no operation that signs and none that uses a
+/// cluster key, whose `Server.Certificate` asks the leader for the API's
+/// certificate on this member's peer connection ([`torngat_seam::FromLeader`]).
 fn seam_server(
     wired: &Arc<torngat_peer::Wired>,
     node: &Name,
@@ -836,7 +836,8 @@ fn seam_server(
         })
     }));
     let seam = torngat_seam::Seam::serving(wired.store.clone(), Some(node.clone()))
-        .with_server_certificates(Arc::new(from_leader));
+        .with_server_certificates(Arc::new(from_leader))
+        .for_operators();
     let source =
         torngat_peer::read::ReadIndexClient::new(wired.dialer.clone(), wired.store.clone());
     Ok(torngat_seam::server::Server::new(

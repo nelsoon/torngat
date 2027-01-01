@@ -622,8 +622,8 @@ the controllers' store (a controller or a standby controller), the agent also st
 `torngat-controller.service` (`torngatd controller`), as the user `torngat-controller`, never root: it holds the
 store, the cluster's CA key and platform key, and the member key. Its files are in `/var/lib/torngat-controller`; the
 agent never opens them. With it runs the **serving program**, `torngat-controller-serve.service` (`torngatd serve`), as
-the user `torngat-serving`: it serves the operators' API, the control and the join endpoints, keeps the keys of their certificates
-and the uploads of the platform's images in `/var/lib/torngat-controller-serve`, and holds none of the cluster's keys. It reaches the store
+the user `torngat-serving`: it serves the control and the join endpoints, which nodes connect to, keeps the key of their
+certificate in `/var/lib/torngat-controller-serve`, and holds none of the cluster's keys. It reaches the store
 only by asking the controller program on the same machine. The third is the **scheduling program**,
 `torngat-controller-schedule.service` (`torngatd schedule`), as the user `torngat-scheduling`: on the controller that
 leads it places instances and does the other periodic work on resources. It has no files, no keys and no network, and
@@ -632,8 +632,9 @@ is the **customers' program**, `torngat-controller-tenant.service` (`torngatd te
 with its files in `/var/lib/torngat-controller-tenant`: it answers the customers' API, keeps the key of its certificate and the image
 uploads of projects there, and holds no connection to a node: a console goes through the serving program. It stops and
 restarts with the controller program. The fifth is the **operators' program**, `torngat-controller-platform.service`
-(`torngatd platform`), as the user `torngat-platform`, with its directory in `/var/lib/torngat-controller-platform`. It serves
-nothing yet: the operators' API is the serving program's. The extension of a release also has the **formula program**,
+(`torngatd platform`), as the user `torngat-platform`, with its files in `/var/lib/torngat-controller-platform`: it answers
+the operators' API, keeps the key of its certificate and the uploads of platform images and of the projects of `system` there, and
+like the customers' program holds no connection to a node. The extension of a release also has the **formula program**,
 which runs twice: `torngat-formulas.service`, as the user `torngat-formulas`, checks and runs the formulas of customers'
 custom constraints, and `torngat-formulas-conditions.service`, as the user `torngat-formulas-conditions`, judges the conditions of roles
 and deny rules. While the first does not run on a controller, customers with such limits get
@@ -649,9 +650,9 @@ the controller program, and its log is `journalctl -u torngat-web`.
   the store, and that starts the other four. Do not enable or start `torngat-controller`,
   `torngat-controller-serve`, `torngat-controller-schedule`, `torngat-controller-platform` or `torngat-controller-tenant` yourself.
 - The serving program stops and restarts with the controller program. Restarted alone (`systemctl restart
-  torngat-controller-serve`), it costs a few seconds without the operators' API and the endpoints on that controller, closes the open consoles, and does not
-  change which controller leads. While it does not run on the controller that leads, the cluster's operators' API and endpoints do
-  not answer, and nothing is handed to another controller by itself: look at its log, or stop `torngatd` and
+  torngat-controller-serve`), it costs a few seconds without the endpoints on that controller, closes the open consoles, and does not
+  change which controller leads; both APIs go on. While it does not run on the controller that leads, no node
+  reaches the cluster, and nothing is handed to another controller by itself: look at its log, or stop `torngatd` and
   `torngat-controller` there for another controller to lead.
 - The scheduling program, too, stops and restarts with the controller program. Restarted alone (`systemctl restart
   torngat-controller-schedule`), it costs a few seconds in which nothing new is placed and no delete finishes; the API
@@ -664,8 +665,11 @@ the controller program, and its log is `journalctl -u torngat-web`.
   consoles; nodes, instances and the operators' API go on. While it does not run on the controller that leads, the cluster
   has no customers' API, and no other controller takes the lead for it: see
   [A controller without the customers' API](#a-controller-without-the-customers-api).
-- The operators' program, too, stops and restarts with the controller program. Restarted alone or stopped, it changes
-  nothing that you can see, for as long as it serves nothing.
+- The operators' program, too, stops and restarts with the controller program. Restarted alone (`systemctl restart
+  torngat-controller-platform`), it costs a few seconds without the operators' API on that controller and closes the open
+  consoles of `system`'s instances; nodes, instances and the customers' API go on. While it does not run on the controller that leads,
+  commands for the platform fail (`torngat node list`, say), no status shows it, and no other controller takes the lead
+  for it: look at its log on that controller (`journalctl -u torngat-controller-platform`).
 - Restart the controller program alone with `systemctl restart torngat-controller`, only while the agent runs, never
   while it is masked (a procedure below has the controller stopped on purpose). Restarting `torngatd` does not
   restart it. The API and the endpoints of that controller refuse connections for a few seconds meanwhile; a request
@@ -693,15 +697,15 @@ the controller program, and its log is `journalctl -u torngat-web`.
   -u torngat-controller-platform -u torngat-controller-tenant`.
 - When the node's membership ends, the agent stops the five programs and has the directories of the four that have one
   emptied, each as its own user: first `/var/lib/torngat-controller` by `torngat-controller-wipe.service`, then, only if that succeeded,
-  `/var/lib/torngat-controller-serve` by `torngat-controller-serve-wipe.service` (the keys and certificates of the operators' API
-  and the endpoints, and the uploads of the platform's images not yet imported), then
-  `/var/lib/torngat-controller-platform` by `torngat-controller-platform-wipe.service`, if it is there, then, if it is there, `/var/lib/torngat-controller-tenant`
+  `/var/lib/torngat-controller-serve` by `torngat-controller-serve-wipe.service` (the key and certificate of
+  the endpoints), then `/var/lib/torngat-controller-platform` by `torngat-controller-platform-wipe.service`, if it is there
+  (the operators' API's key and certificate, and the uploads of platform images not yet imported), then, if it is there, `/var/lib/torngat-controller-tenant`
   by `torngat-controller-tenant-wipe.service` (the customers' API's key and certificate, and the uploads of projects' images). A wipe cut short or failed is tried again every minute,
   and at the agent's next start. Do not start any of these units yourself: on a controller or a standby controller it stops
   the programs and is then refused, and nothing starts them again by itself. To bring them back, run `systemctl
   restart torngatd`: at its start the agent starts the controller program, and with it the other four. (During a
   `torngatd restore` in place that was cut short, `torngat-controller-serve-wipe.service` is not refused: it deletes
-  the server keys, which are made again, and the image uploads.) The controller program keeps its own copy of the
+  the server key, which is made again.) The controller program keeps its own copy of the
   membership in `/var/lib/torngat-controller/member/membership.json`; the directories are emptied only once that copy
   records why the membership ended (the store removed it, the leading controller refused it as removed, or a
   recovered controller was answered). A membership that ended otherwise (no controller reachable: after
@@ -739,7 +743,7 @@ answers `torngat version` itself and sends every other request to the controller
 follows), or answers `503` with `Retry-After` when it knows of none or does not yet hold the administrator
 keys. It never does the work itself, never takes part in a vote, and runs no control or join endpoint: the nodes
 still use the controllers. Its certificate for the operators' API is renewed by the controller that leads,
-as its member certificate is. Under a controller of an earlier release it answers no API, and the log of its serving
+as its member certificate is. Under a controller of an earlier release it answers no API, and the log of its operators'
 program says so once a minute (`the leader is of an earlier release: this member serves no operators' API until the
 leader is updated`):
 update the controllers (see [Updates and changes](changes.md#standbys-answer-the-api)).
@@ -1248,7 +1252,7 @@ The API answers on every controller. One that does not lead checks who asks, the
 that leads, at its peer address (the client follows, see [the command-line client](cli.md#connect)). Port 8444, the operators' API, does
 the work of an administrator's key. Port 8443, the customers' API, does that of their people and service accounts, and refuses
 an administrator's key on every controller. So keep each controller's network API listeners there, or on every
-address: the customers' program warns at start when `--api-tls` does not take it, the serving program when `--platform-api-tls` does not. Give
+address: the customers' program warns at start when `--api-tls` does not take it, the operators' program when `--platform-api-tls` does not. Give
 the client the address of every controller, and let the machine you administer from reach ports 8443 and 8444 of each. A
 controller that is being made a voter (`learner` in `torngat member list`) answers the API too, as one that does not
 lead. A [standby](#standby-controllers) answers the operators' API in the same way, so it may be in the client's list. A
@@ -1323,7 +1327,7 @@ What happens then, by itself, once the node is connected:
 5. The node is told to run the controller's services: it writes the role `controller` in its
    `/var/lib/torngat/node.json` (its log says `this node runs the controller's services from its next start`) and
    restarts `torngatd`. Its instances keep running through the restart. It then starts its own services, signs the
-   certificates of its serving program with the CA key it holds, and reports that it runs them once that program serves. It also deletes the controller certificate
+   certificates of its programs with the CA key it holds, and reports that it runs them once that program serves. It also deletes the controller certificate
    the leading controller issued it in step 2 (`/var/lib/torngat-controller/member/controller.pem` and `controller.key`; its log
    says `removed the controller certificate a leader issued`): nothing revokes a certificate, so a copy of it taken
    before stays valid until it expires (30 days). If the deletion fails, the log says so and it is tried again at the
@@ -1665,8 +1669,8 @@ is down; only changes (new instances, keys, disks) wait for it.
 ## Certificates
 
 Each node has a certificate for its key (`identity/node.pem`), and the controller one of its own for its endpoints
-(`tls/controller.pem`, for `tls/controller.key`) and one for the operators' API (`tls/platform-api.pem`, for
-`tls/platform-api.key`), both in `/var/lib/torngat-controller-serve`, and one for the customers' API (`tls/api.pem`, for
+(`tls/controller.pem`, for `tls/controller.key`) in `/var/lib/torngat-controller-serve`, one for the operators' API
+(`tls/platform-api.pem`, for `tls/platform-api.key`) in `/var/lib/torngat-controller-platform`, and one for the customers' API (`tls/api.pem`, for
 `tls/api.key`) in `/var/lib/torngat-controller-tenant`. They last one year.
 
 - The controller renews its own certificate, for the same key, once two thirds of its lifetime have passed (about
@@ -1695,7 +1699,7 @@ Each node has a certificate for its key (`identity/node.pem`), and the controlle
 - A node asks for a certificate at most once a minute; an attempt that is refused also counts.
 - If both `tls/controller.pem` and `tls/controller.key` are missing on a controller (its first start, or removed by
   hand), the serving program makes a new pair, signed by the cluster's CA, at start (log: `no controller certificate: made
-  one with the cluster CA`), as for the API's pair. A key without its certificate (a start cut by a power cut) gets one
+  one with the cluster CA`), as the operators' and the customers' program for the pair of their API. A key without its certificate (a start cut by a power cut) gets one
   at the next start. A certificate without its key, or a damaged file, stops it and its log names the file: remove
   the one that is there for a new pair to be made. A pair of another cluster (the node was set up
   again) is removed at start, with a warning, and made again.

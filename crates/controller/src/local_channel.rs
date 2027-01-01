@@ -1,8 +1,7 @@
 //! The node-facing program's side of the local channel (#571 AS-4; `torngat_seam::channel`): the
 //! consoles it serves to the program of each side of the API, on a socket of that side's own
 //! ([`Consoles`]), and which program it reads a finished upload from
-//! ([`crate::Serving::with_project_uploads`]). Until the operators' side is a program, its consoles
-//! and uploads stay in this process (`service.rs`, `torngatd`'s `serve.rs`).
+//! ([`crate::Serving::with_uploads`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,7 +46,7 @@ impl Side {
     }
 
     /// Its program, as the log names it.
-    fn program(self) -> &'static str {
+    pub fn program(self) -> &'static str {
         match self {
             Self::Customers => "customers",
             Self::Operators => "operators",
@@ -170,11 +169,11 @@ impl torngat_seam::channel::consoles::Consoles for Consoles {
 pub const NODE_READS: usize = 2;
 
 /// The programs that keep finished uploads, by whose images they are, and what nodes read of
-/// them ([`FinishedUploads::keeps`]). Cheap to clone: clones share the reads under way.
+/// them ([`FinishedUploads::read`]). Cheap to clone: clones share the reads under way.
 #[derive(Debug, Clone)]
 pub struct FinishedUploads {
     customers: Keeper,
-    operators: Option<Keeper>,
+    operators: Keeper,
 }
 
 /// One program that keeps uploads. Its reads are apart from the other program's: one that stalls
@@ -197,31 +196,25 @@ struct Reads {
 impl FinishedUploads {
     /// `customers`: the customers' program's, the images of customers' projects. `operators`: the
     /// operators' program's, the platform's images and those of the platform's own organization
-    /// (#553); `None` while no such program keeps them.
-    pub fn new(customers: Reader, operators: Option<Reader>) -> Self {
+    /// (#553).
+    pub fn new(customers: Reader, operators: Reader) -> Self {
         let keeper = |reader| Keeper {
             reader,
             reads: Arc::default(),
         };
         Self {
             customers: keeper(customers),
-            operators: operators.map(keeper),
+            operators: keeper(operators),
         }
     }
 
     /// The program that keeps the uploads of the images in `scope`: only a customer's project's are
     /// the customers' program's.
-    fn keeper(&self, scope: &Scope) -> Option<&Keeper> {
+    fn keeper(&self, scope: &Scope) -> &Keeper {
         match Side::of(scope) {
-            Side::Customers => Some(&self.customers),
-            Side::Operators => self.operators.as_ref(),
+            Side::Customers => &self.customers,
+            Side::Operators => &self.operators,
         }
-    }
-
-    /// Whether one of these programs keeps the uploads of the images in `scope`. If none does, they
-    /// are in the directory of the program that asks.
-    pub fn keeps(&self, scope: &Scope) -> bool {
-        self.keeper(scope).is_some()
     }
 
     /// Reads for the node `node` (its id) the finished upload of `image`, whose record is in
@@ -238,7 +231,7 @@ impl FinishedUploads {
         offset: u64,
         most: u64,
     ) -> Result<Reading, ReadError> {
-        let keeper = self.keeper(scope).ok_or(ReadError::NotThere)?;
+        let keeper = self.keeper(scope);
         let finished = image.status.uploaded.then_some(image.status.download_bytes);
         let uid = image.metadata.uid;
         let upload = Recorded {

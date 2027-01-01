@@ -211,8 +211,8 @@ POST /v1/platform/images?image_id=debian-13
   and copies it into the volume `<image>-image`, the size of its disk. Both are volumes of the image's scope (platform
   images have platform volumes) with `status.owner.image`, and take space like any volume. The staging volume is deleted
   once the image is ready, or failed.
-- Uploads are kept on the controller, those of platform images in `/var/lib/torngat-controller-serve/uploads/<image uid>/`,
-  those of projects' images in `/var/lib/torngat-controller-tenant/uploads/<image uid>/`: leave room there
+- Uploads are kept on the controller, those of platform images and of the projects of `system` in
+  `/var/lib/torngat-controller-platform/uploads/<image uid>/`, those of customers' projects in `/var/lib/torngat-controller-tenant/uploads/<image uid>/`: leave room there
   ([how much](#room-for-uploads)). Every controller removes the upload data it holds within two minutes once the image is
   deleted, imported or failed; a controller that was stopped or cut off from the others does so within two minutes of
   following a leader again. An upload in which nothing changed for a day is removed

@@ -306,7 +306,7 @@ fetched again as long as the provider lists it.
   refused with the rule's name: keep a copy of the rule, delete it, and make it again for the new provider. Then give its users
   and groups their roles again: those they had were for the deleted one, and count for nothing.
 - **The platform's state cannot be read.** Every change of a platform provider then answers `UNAVAILABLE`, and the log
-  (`journalctl -u torngat-controller-serve`) names `iam/platform/state`. **`disable` still works**, and so do `get`,
+  (`journalctl -u torngat-controller-platform`) names `iam/platform/state`. **`disable` still works**, and so do `get`,
   `list` and the providers of organizations. If a controller went back to an older version, start the newer one again.
   Otherwise the only way out today is a [restore](backup.md) of a backup made before; report it.
 

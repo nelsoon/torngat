@@ -314,25 +314,68 @@ and the metadata service only, until the node restarts. To remove them without a
 find /run/torngat-meta -type f ! -name table.json -delete
 ```
 
-## A program for the operators' API, which serves nothing yet
+## The operators' API runs in a program of its own (breaking)
 
 A controller and a standby controller have one more program, the operators' program: `torngatd platform`, unit
-`torngat-controller-platform.service`, as the user `torngat-platform`, with its directory in
-`/var/lib/torngat-controller-platform`. The operators' API moves to it in a later version; until then the serving program answers it as
-before, at the same addresses.
+`torngat-controller-platform.service`, as the user `torngat-platform`, with its data in
+`/var/lib/torngat-controller-platform`. It answers the operators' API (ports 8444 and 8081), which the serving program did
+before. Addresses and ports stay as they are. The serving program keeps what nodes connect to, ports 7443 and 7444.
 
-- **The node needs a host image that has the user `torngat-platform`** (`getent passwd torngat-platform` on the node shows
-  it): every one that has `torngat-tenant` does. Without it the controller program does not start: its log says that a step
-  before its start failed, with this user's name, and this controller is down. Install [the host
-  image](#updating-a-nodes-operating-system) first, and one controller at a time: see
-  [the order](#the-customers-api-runs-in-a-program-of-its-own-breaking), below.
-- It starts, stops and restarts with the controller program: do not enable or start it yourself. Its log is
-  `journalctl -u torngat-controller-platform`.
+**Before you update a controller:**
+
+- **Let image uploads and imports end on every controller**, not only on the one that leads. A platform image, or one of a project of `system`, that
+  you uploaded and that is not `ready` yet is lost when that controller is updated: its import fails, and you upload it
+  again. Images that are `ready`, and images given by a URL, are not affected.
+- **If you moved the operators' API with `--platform-api` or `--platform-api-tls`**, look at the drop-in of
+  `torngat-controller-serve.service`: these two options belong to `torngat-controller-platform.service` now. Write them in a
+  drop-in there, as in [this example](install.md#the-api), on the line `ExecStart=/usr/bin/torngatd platform ...`, **after the
+  host image and just before the extension**, and take them out of the other right after the extension. Written earlier, they
+  stop the operators' program of a version that has it and does not know them: it is started again every 2 seconds, and the
+  host image's trial boot is not marked good. Until they are out of the other, the serving program of
+  this version refuses to start and says so in its log, and the nodes' connections of that controller are down. Until they are in
+  the new one, the operators' API listens on [its default addresses](install.md#the-api).
+- **If a disk is mounted on `/var/lib/torngat-controller-serve/uploads`**, move the mount to
+  `/var/lib/torngat-controller-platform/uploads` first, with the directory it is mounted on owned by `torngat-platform`.
+  A disk left at the old place is emptied as far as it can be and not used any more; the serving program logs that it is there, and runs.
+
+**The node needs a host image that has the user `torngat-platform`** (`getent passwd torngat-platform` on the node shows
+it): every one that has `torngat-tenant` does, and nothing else of the host image is new. Without it the controller program does not start: its log
+says that a step before its start failed, with this user's name, and this controller is down. Install [the host
+image](#updating-a-nodes-operating-system) first, and one controller at a time: see
+[the order](#the-customers-api-runs-in-a-program-of-its-own-breaking), below.
+
+What else changes:
+
+- It starts, stops and restarts with the controller program: do not enable or start it yourself. What the operators' API logs is in
+  `journalctl -u torngat-controller-platform`, no longer in that of `torngat-controller-serve`: change the alerts you have on
+  those lines.
+- While it does not run on the controller that leads, commands for the platform fail; nodes, instances, scheduling and the
+  customers' API go on. No other controller takes the lead for it, and no node's status shows it.
+- A request of an operator and one of a customer no longer wait for each other inside one program.
+- The certificate of the operators' API and its key (`tls/platform-api.pem`, `tls/platform-api.key`) are made anew in the program's own
+  directory, signed by the same authority for the same name: clients notice nothing. The serving program removes the pair
+  and the uploads it had, on a standby controller too. A copy that someone took of the old key can answer as the operators' API until its
+  certificate ends (at most a year).
 - A later host update's trial boot is marked good on a controller or a standby controller only when this program, too,
   has run for 30 seconds without restarting.
-- When a node's membership ends, and at `torngatd member reset`, its directory is emptied too, if it is there.
-- To go back to the previous version, nothing needs to be done: that version does not start this program and leaves its
-  directory, which is empty.
+- When a machine runs out of memory, this program is stopped after the customers' program, as the serving program.
+- When a node's membership ends, and at `torngatd member reset`, its directory is emptied too, if it is there. A disk that you
+  mounted on `uploads` in it, or in the customers' or the serving program's directory, is emptied with it: every file on it is deleted, and it stays mounted. Files that were written
+  to `uploads` before the disk was mounted over them are hidden by it and stay: unmount it and delete them by hand.
+- Consoles of instances of `system`'s projects have a limit now: 64 sessions and 16 console outputs at once on a controller, one more is
+  refused. Which node such a console is on is in the log of the serving program only.
+- To go back to the previous version, move the two options back to `torngat-controller-serve.service`, and a disk that you moved to
+  `/var/lib/torngat-controller-platform/uploads` back to where it was. Uploads that are not `ready` are
+  lost again, and the operators' API can be away for about 30 seconds while the programs change places. This program's directory
+  holds the key of a certificate that is valid for up to a year and perhaps uploads. A version from before the operators' program
+  (one without a unit `torngat-controller-platform.service`) does not know it: it does not hide it from its other
+  programs and does not empty it when the node's membership ends. Once the previous version runs, check that the program has ended, then empty the directory by
+  hand. The first command must print nothing; if it prints a process, wait until it has ended:
+
+  ```sh
+  pgrep -af '[t]orngatd platform'
+  find /var/lib/torngat-controller-platform -mindepth 1 -delete
+  ```
 
 ## The customers' API runs in a program of its own (breaking)
 
@@ -342,7 +385,7 @@ as the user `torngat-tenant`, with its data in `/var/lib/torngat-controller-tena
 
 **Before you update a controller:**
 
-- **Let image uploads and imports end on the controller that leads.** An image that a customer uploaded and that is not
+- **Let image uploads and imports end on every controller**, not only on the one that leads. An image that a customer uploaded and that is not
   `ready` yet is lost when that controller is updated: its import fails, and the customer uploads it again. Images that are
   `ready`, and images given by a URL, are not affected.
 - **If you moved the customers' API with `--api` or `--api-tls`**, look at the drop-in of
@@ -351,7 +394,7 @@ as the user `torngat-tenant`, with its data in `/var/lib/torngat-controller-tena
   take them out of the other right after the extension. Written earlier, they stop the customers' program of the version
   before, which does not know them: it is started again every 2 seconds, and the host image's trial boot is not marked
   good. Until they are out of the other, the serving program of this version refuses to start and says so in its log,
-  and the operators' API and the nodes' connections of that controller are down.
+  and the nodes' connections of that controller are down.
 - **If you moved the control endpoint with `--control`** and gave no `--api-tls`: the customers' API followed that address
   before, and is now on every IPv4 address of the controller. To keep it on one, give `--api-tls` in the drop-in and at the
   moment of the point above: after the host image and just before the extension.
@@ -363,14 +406,14 @@ the five programs of this one are `active`, as [there](#updating-the-platform).
 
 - **With the extension installed first, that controller is down** until it runs the new host image: a host image without the
   user `torngat-tenant` has no `torngat-platform` either, and the controller program
-  [does not start without it](#a-program-for-the-operators-api-which-serves-nothing-yet). Its instances run on; the other
+  [does not start without it](#the-operators-api-runs-in-a-program-of-its-own-breaking). Its instances run on; the other
   controllers go on while more than half of all of them are up. With a single controller, both APIs are down, and the
   host image cannot be staged any more, as `stage` asks a controller: see [Troubleshooting](troubleshooting.md).
 - **If `systemctl cat torngat-controller-schedule` finds no such unit on the node**, the new host image alone would wait at its
   first start for [the scheduling program](#the-scheduling-runs-in-a-program-of-its-own-breaking), which only the extension
   has. There, in this order: `torngatd host-update stage` of the new host image, without restarting the node; then the
   extension, with which that controller goes down; then `systemctl reboot` at once. It is back once the node has started.
-- The host image makes the program's user, and that of [the operators' program](#a-program-for-the-operators-api-which-serves-nothing-yet), `torngat-platform` (`getent passwd
+- The host image makes the program's user, and that of [the operators' program](#the-operators-api-runs-in-a-program-of-its-own-breaking), `torngat-platform` (`getent passwd
   torngat-tenant torngat-platform` on the node shows both).
 - A later host update's trial boot is marked good on a controller or a standby controller only when this program, too,
   has run for 30 seconds without restarting.
@@ -1163,7 +1206,7 @@ of its reads, lists, creates and changes:
 - **It says that the request was allowed, not that it changed anything**: the request can still have failed, for example
   because the object was not there.
 - Read them on the controller that led at the time: `journalctl -u torngat-controller-tenant` for customers' requests,
-  `journalctl -u torngat-controller-serve` for operators'.
+  `journalctl -u torngat-controller-platform` for operators'.
 - The log grows by one line of about 300 bytes for each such request. One that only reads adds none. An image
   that is uploaded adds one line for each of its parts, 10,000 at most.
 - A create that names in its query what it makes has the path of that as `new=`. A `?` stands for text that is not a name.
@@ -1177,7 +1220,7 @@ of its reads, lists, creates and changes:
   `torngat admin-key list`: a node's target host version, its roles (`roles changed`, with the roles before and after)
   or its placement changed; its role `compute` taken away or given back; a role removal forced, cancelled or
   forgotten; and a node update that the server undid, whole or in part (`node update undone`, `node update partly
-  undone`). Read them with `journalctl -u torngat-controller-serve` on the controller that led at the time.
+  undone`). Read them with `journalctl -u torngat-controller-platform` on the controller that led at the time.
 - When the server undoes an update that changed `compute`, its line for `compute` put back has no `by_name=`; the
   `node update undone` line after it has.
 

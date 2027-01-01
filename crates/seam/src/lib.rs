@@ -172,8 +172,7 @@ pub enum Caller {
     Scheduling,
     /// The customers' API (`torngatd tenant`, user `torngat-tenant`; #571).
     Tenant,
-    /// The operators' program (`torngatd platform`, user `torngat-platform`; #571), which serves
-    /// nothing yet: until it does, the operators' API is the serving program's work.
+    /// The operators' API (`torngatd platform`, user `torngat-platform`; #571).
     Platform,
 }
 
@@ -213,7 +212,7 @@ impl Caller {
             Caller::Tenant => true,
             // Volumes of instances and images that were let in, and what becomes of them.
             Caller::Scheduling => false,
-            // The nodes' reports, and the operators' API until it has a program.
+            // The nodes' reports.
             Caller::Serving => false,
             // Of the organizations it writes in the platform's own alone, which has no limit.
             Caller::Platform => false,
@@ -231,8 +230,8 @@ impl Caller {
     }
 
     /// The server certificates it may ask for ([`Seam::server_certificate`]): those of the
-    /// listeners its program has. The serving program has the node-facing endpoints and, until the
-    /// operators' API has a program, its listeners (#571).
+    /// listeners its program has. The serving program has the node-facing endpoints; the operators'
+    /// API's, which it no longer serves, goes with the rest of that API from its lists (#571).
     pub fn server_roles(self) -> &'static [ServerRole] {
         match self {
             Caller::Serving => &[ServerRole::Controller, ServerRole::Platform],
@@ -682,15 +681,15 @@ pub struct Placed {
 
 /// The instances on some nodes, by the node's name, a node without any left out; `None`: whoever keeps
 /// them cannot tell now.
-type Told = Option<std::collections::BTreeMap<torngat_api::Name, Vec<Placed>>>;
+pub(crate) type Told = Option<std::collections::BTreeMap<torngat_api::Name, Vec<Placed>>>;
 type Tells = dyn Fn(Vec<torngat_api::Name>) -> std::pin::Pin<Box<dyn Future<Output = Told> + Send>>
     + Send
     + Sync;
 
 /// Asks the serving program's node index which instances are on a node, for what the API shows of a
 /// removal of `compute`: memory only, no list of the store's instances. Nobody answers until the control
-/// service that keeps the index runs ([`InstancesByNode::told_by`]), nor in a program without one.
-/// Clones share it.
+/// service that keeps the index runs ([`InstancesByNode::told_by`]), nor in a program without one; the
+/// operators' program asks the serving program ([`channel::on_nodes`]). Clones share it.
 #[derive(Clone, Default)]
 pub struct InstancesByNode(std::sync::Arc<std::sync::OnceLock<Box<Tells>>>);
 

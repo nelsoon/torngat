@@ -35,10 +35,10 @@ the [controller program](#controller-program). See [The programs of a node](node
 **Controller program**: the program `torngatd controller` (the unit `torngat-controller.service`) that the agent
 starts, as a user of its own, on a node that holds a copy of the store (a controller or a standby controller). It
 holds the store and the cluster's keys; the serving program (`torngatd serve`, the unit
-`torngat-controller-serve.service`) serves the operators' API and the endpoints, and the scheduling program (`torngatd schedule`,
+`torngat-controller-serve.service`) serves the endpoints that nodes connect to, and the scheduling program (`torngatd schedule`,
 the unit `torngat-controller-schedule.service`) places instances; the customers' program (`torngatd tenant`, the unit
 `torngat-controller-tenant.service`) serves the customers' API; the operators' program (`torngatd platform`, the unit
-`torngat-controller-platform.service`) serves nothing yet; all four start and stop with it. It is a program; the [controller role](#controller-role) is
+`torngat-controller-platform.service`) serves the operators' API; all four start and stop with it. It is a program; the [controller role](#controller-role) is
 what an administrator gives a node. See [The programs of a node](nodes.md#the-programs-of-a-node).
 
 **Instance**: a virtual machine that the cluster runs. It is placed on a node with the compute role and runs there as
@@ -135,7 +135,7 @@ a node and `torngat member list` show it. Its states:
 See [Standby controllers](nodes.md#standby-controllers).
 
 **Membership held, cleared, clearing**: what a node reports of its own membership, in `status.membership`. `held`: it
-is a member. `cleared`: its membership ended and the directories of the controller program and the serving program were
+is a member. `cleared`: its membership ended and the directories of the controller's programs were
 emptied. `clearing`: it ended and one of them is not emptied yet, with a reason. `{}`: it never held one. It is the node's word, not proof that the
 keys are gone. See [A node reports what it holds](changes.md#a-node-reports-what-it-holds-of-the-stores-membership).
 

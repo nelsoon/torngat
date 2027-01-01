@@ -1,7 +1,7 @@
-//! The local channel's protocol (`proto/console.proto`, #571 AS-4): consoles, from the customers'
-//! program to the node-facing one, and finished uploads, from the node-facing program to an API
-//! program, each over a Unix socket. Its version rule, its bounds and what it carries are said in
-//! the file's header.
+//! The local channel's protocol (`proto/console.proto`, #571 AS-4): consoles and the
+//! instances on a node, which an API program asks of the node-facing one, and finished uploads, which
+//! the node-facing program asks of an API program, over Unix sockets. Its version rule, its bounds and
+//! what it carries are said in the file's header.
 //!
 //! Every message has a bound ([`max_bytes`]), checked on its encoded bytes before it is decoded,
 //! by the codec of its services ([`ConsoleCodec`]). A message type without one is refused whole.
@@ -20,8 +20,8 @@ use crate::codec::BoundedDecoder;
 /// change of `console.proto` (`console.proto.hashes`) and by a change of meaning without one. Its
 /// own, shared with no other protocol of Torngat.
 ///
-/// 1: the first (#571 AS-4).
-pub const CONSOLE_PROTOCOL: u32 = 1;
+/// 1: the first (#571 AS-4). 2: the service `Nodes` (#571 AS-5b).
+pub const CONSOLE_PROTOCOL: u32 = 2;
 
 /// The metadata key a call carries [`CONSOLE_PROTOCOL`] in, as decimal text.
 pub const CONSOLE_PROTOCOL_HEADER: &str = "torngat-console-protocol";
@@ -37,6 +37,18 @@ pub const MAX_OUTPUT: u32 = 1 << 20;
 
 /// The size of every chunk of an upload but the last of the file.
 pub const UPLOAD_CHUNK: usize = 1 << 20;
+
+/// Most nodes one `InstancesOn` names.
+pub const MAX_NODES: usize = 1024;
+
+/// Most instances in one piece of its answer.
+pub const PLACED: usize = 32;
+
+/// Most bytes of a name, with its tag and its length.
+const NAME: usize = 63 + 2;
+
+/// Most bytes of an instance in an answer: a store key is at most 1,024, and its tags and lengths.
+const PLACED_INSTANCE: usize = 1024 + 8;
 
 /// Most bytes of a request that names an instance or an image: three names of 63 characters and
 /// an id, or an id and an offset, with room to spare.
@@ -64,6 +76,8 @@ bounds! {
     OutputPart => CHUNK + 3,
     Typed => CHUNK + 3,
     Shown => CHUNK + 3,
+    InstancesOnRequest => MAX_NODES * NAME,
+    InstancesOnPart => NAME + PLACED * PLACED_INSTANCE + 8,
     FinishedRequest => REQUEST,
     // The tag and the length of 1 MiB (4).
     FinishedPart => UPLOAD_CHUNK + 4,
@@ -107,6 +121,36 @@ pub mod v1 {
 impl fmt::Debug for v1::Instance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Instance(<not shown>)")
+    }
+}
+
+impl fmt::Debug for v1::InstancesOnRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "InstancesOnRequest({} nodes)", self.nodes.len())
+    }
+}
+
+impl fmt::Debug for v1::InstancesOnPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use v1::instances_on_part::Part;
+        match &self.part {
+            Some(Part::Total(n)) => write!(f, "InstancesOnPart({n})"),
+            Some(Part::Unknown(_)) => f.write_str("InstancesOnPart(unknown)"),
+            Some(Part::Placed(p)) => write!(f, "InstancesOnPart({p:?})"),
+            None => f.write_str("InstancesOnPart(unset)"),
+        }
+    }
+}
+
+impl fmt::Debug for v1::Placed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Placed({} instances)", self.instances.len())
+    }
+}
+
+impl fmt::Debug for v1::PlacedInstance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PlacedInstance(<not shown>)")
     }
 }
 
@@ -219,6 +263,21 @@ mod tests {
             max_bytes: u32::MAX,
         };
         assert!(output.encoded_len() <= bound(max_bytes::<v1::OutputRequest>()));
+        let nodes = v1::InstancesOnRequest {
+            nodes: vec!["a".repeat(63); MAX_NODES],
+        };
+        assert!(nodes.encoded_len() <= bound(max_bytes::<v1::InstancesOnRequest>()));
+        let one = v1::PlacedInstance {
+            key: "a".repeat(1024),
+            has_disks: true,
+        };
+        let placed = v1::InstancesOnPart {
+            part: Some(v1::instances_on_part::Part::Placed(v1::Placed {
+                node: "a".repeat(63),
+                instances: vec![one; PLACED],
+            })),
+        };
+        assert!(placed.encoded_len() <= bound(max_bytes::<v1::InstancesOnPart>()));
         assert_eq!(max_bytes::<v1::Unit>(), None);
     }
 
@@ -233,7 +292,24 @@ mod tests {
             uid: None,
         };
         let data = SECRET.as_bytes().to_vec();
+        let placed = v1::PlacedInstance {
+            key: SECRET.into(),
+            has_disks: true,
+        };
+        let on = v1::Placed {
+            node: SECRET.into(),
+            instances: vec![placed.clone()],
+        };
+        let nodes = vec![SECRET.into()];
         for d in [
+            format!("{placed:?} {on:?}"),
+            format!("{:?}", v1::InstancesOnRequest { nodes }),
+            format!(
+                "{:?}",
+                v1::InstancesOnPart {
+                    part: Some(v1::instances_on_part::Part::Placed(on))
+                }
+            ),
             format!(
                 "{:?}",
                 v1::OutputRequest {

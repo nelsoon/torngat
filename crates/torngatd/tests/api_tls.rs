@@ -1,6 +1,6 @@
 //! The API's listeners, both TLS only, with the real programs: a controller without an API
 //! certificate (as `init` leaves it since #144 S2-6e) gets one at start and serves it;
-//! half a pair stops the customers' program, which has them (#571), and no other.
+//! half a pair stops the program whose it is (#571), and no other.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -239,8 +239,10 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     let pki = common::ctl(&a).join("pki");
     let tls = common::tenant(&a).join("tls");
     let servings = common::serving(&a).join("tls");
-    // `init` makes none: they are the customers' program's (#144 S2-6e, #571).
+    let operators = common::platform(&a).join("tls");
+    // `init` makes none: they are the programs' own (#144 S2-6e, #571).
     assert!(!tls.exists() && !servings.exists() && !pki.join("api.pem").exists());
+    assert!(!operators.exists());
     // The certificate a leader issued this node before it ran the services goes at the first
     // "serving" the controller program hears: what shows below that it heard none.
     let issued = common::ctl(&a).join("member/controller.pem");
@@ -285,6 +287,8 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     }
     assert!(tls.join("api.pem").exists() && tls.join("api.key").exists());
     assert!(!servings.join("api.pem").exists() && !servings.join("api.key").exists());
+    assert!(operators.join("platform-api.pem").exists());
+    assert!(!servings.join("platform-api.key").exists());
     let end = Instant::now() + Duration::from_secs(20);
     while issued.exists() {
         assert!(Instant::now() < end, "never taken as serving");
@@ -295,10 +299,11 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     // Half a pair: refused, naming both files, and nothing served to customers. (#144 S2-6e, #571:
     // the customers' program refuses and ends with a failure, for its unit to start it again; the
     // agent and the other programs run on. The programs are run here as their units run them, beside
-    // an agent that leaves them to the test.) The same of the serving program's pair for the
-    // operators' API: its controller program never takes it as serving then.
+    // an agent that leaves them to the test.) The same of the operators' program's pair, and of the
+    // serving program's for nodes: its controller program never takes it as serving then.
     std::fs::remove_file(tls.join("api.key")).unwrap();
-    std::fs::remove_file(servings.join("platform-api.key")).unwrap();
+    std::fs::remove_file(operators.join("platform-api.key")).unwrap();
+    std::fs::remove_file(servings.join("controller.key")).unwrap();
     std::fs::write(&issued, "issued by a leader").unwrap();
     let log = dir.path().join("controller.log");
     let (api_tls, control, platform_api) = (free(), free(), free());
@@ -368,18 +373,16 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         "tls/api.pem is there without tls/api.key",
     );
     refused(
-        &[
-            "serve",
-            "--control",
-            &control,
-            "--join",
-            &free(),
-            "--platform-api",
-            &platform_api,
-        ],
-        &common::serving(&a),
-        &[&platform_api, &control],
+        &["platform", "--platform-api", &platform_api],
+        &common::platform(&a),
+        &[&platform_api],
         "tls/platform-api.pem is there without tls/platform-api.key",
+    );
+    refused(
+        &["serve", "--control", &control, "--join", &free()],
+        &common::serving(&a),
+        &[&control],
+        "tls/controller.pem is there without tls/controller.key",
     );
     assert!(
         agent.0.try_wait().unwrap().is_none(),
@@ -387,9 +390,10 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     );
     assert!(
         controller.0.try_wait().unwrap().is_none(),
-        "the controller program ended with one of the two"
+        "the controller program ended with one of the three"
     );
-    assert!(!tls.join("api.key").exists() && !servings.join("platform-api.key").exists());
+    assert!(!tls.join("api.key").exists() && !operators.join("platform-api.key").exists());
+    assert!(!servings.join("controller.key").exists());
     // The state's call ended with its program: what it said has come by now.
     std::thread::sleep(Duration::from_millis(500));
     assert!(issued.exists(), "taken as serving with half a pair");
@@ -459,7 +463,7 @@ fn a_platform_path_on_the_customers_listener_is_an_unknown_path() {
     // Each key in the directory of the program that serves with it.
     let read = |of: std::path::PathBuf, f| std::fs::read(of.join("tls").join(f)).unwrap();
     let customers = read(common::tenant(&a), "api.key");
-    assert_ne!(customers, read(common::serving(&a), "platform-api.key"));
+    assert_ne!(customers, read(common::platform(&a), "platform-api.key"));
 }
 
 /// The listeners are the right way round: the customers' one, `--api-tls`, is a network listener, which

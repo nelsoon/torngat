@@ -55,6 +55,17 @@ fn the_operators_program_never_runs_as_root() {
     }
 }
 
+/// #571: it asks the serving program's node index which instances are on a node, on the socket of its
+/// consoles, in place of a read of every instance; the serving program tells it and no other.
+#[test]
+fn the_operators_program_asks_the_node_index() {
+    let asks = "on_nodes: on_nodes::Client::beside(&consoles).tells(),";
+    assert!(include_str!("../platform.rs").contains(asks));
+    let serve = include_str!("../serve.rs");
+    let tells = "Side::Operators => server.with_on_nodes(on_nodes.clone()),";
+    assert!(serve.contains(tells) && serve.contains("Side::Customers => server,"));
+}
+
 /// #571: its unit runs it as its own user, with no capability, no root step, a directory of its own
 /// and none it may write in but that, its uploads' socket's and its private `/tmp`. The directories
 /// and sockets of the other programs, the agent's socket and the node's state are hidden from it, and

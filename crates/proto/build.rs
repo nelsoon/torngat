@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_client(true)
         .codec_path("crate::heard::HeardCodec")
         .compile_protos(&["proto/heard.proto"], &["proto"])?;
-    // The local channel (#571 AS-4), between the customers' and the node-facing program: a bound
+    // The local channel (#571 AS-4), between a program of the API and the node-facing one: a bound
     // per message type (`src/console.rs`). Content and names are never shown.
     tonic_prost_build::configure()
         .build_server(true)
@@ -87,6 +87,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "torngat.console.v1.Typed.message",
             "torngat.console.v1.Shown",
             "torngat.console.v1.Shown.message",
+            "torngat.console.v1.InstancesOnRequest",
+            "torngat.console.v1.InstancesOnPart",
+            "torngat.console.v1.InstancesOnPart.part",
+            "torngat.console.v1.Placed",
+            "torngat.console.v1.PlacedInstance",
             "torngat.console.v1.FinishedPart",
             "torngat.console.v1.FinishedPart.part",
         ])

@@ -98,8 +98,8 @@ which organizations need before they can record an identity provider. Each answe
   customers' with `--api-tls`. With several controllers, leave both on the peer address (or on every address): the
   client is given the address of each controller, and only the one that leads does the work.
 - A listener of the operators' API that cannot be opened (its port is taken, or its address is not on the machine)
-  does not stop the rest: it is tried again every 30 seconds, and the log of the serving program says `the operators' API
-  does not listen here` with the reason. `torngat node get` does not show it.
+  does not stop the rest: it is tried again every 30 seconds, and the log of the operators' program
+  (`journalctl -u torngat-controller-platform`) says `the operators' API does not listen here` with the reason. `torngat node get` does not show it.
 
 **Where an organization has an [identity provider](identity-providers.md), every controller must reach it**: port 443 of its public address,
 outward, and a name server that knows its name. The controllers fetch its signing keys themselves; where they cannot, a
@@ -112,7 +112,7 @@ sends the client to the network address (port 8444) of the controller that leads
 work. That address is the IP address the controllers know the leader by (its peer address, which `torngat member
 list` shows) at that port, whatever `--api-tls` and `--platform-api-tls` say: so with several controllers, keep each one's
 network listeners on its peer address, at ports 8443 and 8444 (or on every address). The customers' program logs a warning
-at start when `--api-tls` does not take that address, and the serving program when `--platform-api-tls` does not (the warning counts `[::]` as covering IPv4 addresses too, as it does on a host
+at start when `--api-tls` does not take that address, and the operators' program when `--platform-api-tls` does not (the warning counts `[::]` as covering IPv4 addresses too, as it does on a host
 with the usual `net.ipv6.bindv6only=0`; it does not check that setting, so on a host that sets it to 1, give the
 IPv4 address itself). The machine you administer from must reach port 8444 of every controller, not only of the one you give it.
 Give the client the address of every controller ([several addresses](cli.md#connect)). An SSH tunnel to the loopback
@@ -259,20 +259,21 @@ Good to know:
 - What an organization's administrator sets up at the identity provider for these pages is in
   [its own part](identity-providers.md#for-the-web-interface).
 
-The other listeners are the serving program's: `--platform-api-tls`, `--platform-api`,
-`--control` and `--join` go in a drop-in of `torngat-controller-serve.service`, on the line
-`ExecStart=/usr/bin/torngatd serve ...`; that program refuses to start with `--api-tls`. If you set `--control`,
+The operators' API's listeners are the operators' program's: `--platform-api-tls` and `--platform-api` go in a drop-in
+of `torngat-controller-platform.service`, on the line `ExecStart=/usr/bin/torngatd platform ...`. What nodes reach is the
+serving program's: `--control` and `--join` go in a drop-in of `torngat-controller-serve.service`, on the line
+`ExecStart=/usr/bin/torngatd serve ...`; that program refuses to start with the options of either API. If you set `--control`,
 set the same one on the controller program too (`ExecStart=/usr/bin/torngatd controller --control ...`, in a drop-in
 of `torngat-controller.service`): a controller whose vote was taken away by a recovery answers nodes there itself.
 
 The controller's store and keys are in the controller program (`torngat-controller.service`, as the user
-`torngat-controller`, its data in `/var/lib/torngat-controller`); its operators' API, control and join endpoints are in the serving
+`torngat-controller`, its data in `/var/lib/torngat-controller`); its control and join endpoints, which nodes reach, are in the serving
 program (`torngat-controller-serve.service`, as the user `torngat-serving`, its data in
 `/var/lib/torngat-controller-serve`). The scheduling program (`torngat-controller-schedule.service`, as the user
 `torngat-scheduling`, with no data and no network) places instances. The customers' program
 (`torngat-controller-tenant.service`, as the user `torngat-tenant`, its data in `/var/lib/torngat-controller-tenant`)
 answers the customers' API. The operators' program (`torngat-controller-platform.service`, as the user
-`torngat-platform`, its directory `/var/lib/torngat-controller-platform`) serves nothing yet. The five run apart from the node's agent
+`torngat-platform`, its data in `/var/lib/torngat-controller-platform`) answers the operators' API. The five run apart from the node's agent
 (`torngatd.service`, `torngatd run`). The agent starts, stops and restarts the controller program as the node's
 membership asks, and the other four follow it: do not enable or start any of them yourself. Their logs are
 `journalctl -u torngat-controller -u torngat-controller-serve -u torngat-controller-schedule -u torngat-controller-platform -u torngat-controller-tenant`.
@@ -287,7 +288,7 @@ The control and join ports are exposed in the same way.
 
 The network listener of the customers' API presents its certificate, `/var/lib/torngat-controller-tenant/tls/api.pem` (for
 `tls/api.key`), issued for the name `api.torngat`; those of the operators' API present
-`/var/lib/torngat-controller-serve/tls/platform-api.pem` (for `tls/platform-api.key`), issued for `platform.torngat`. The
+`/var/lib/torngat-controller-platform/tls/platform-api.pem` (for `tls/platform-api.key`), issued for `platform.torngat`. The
 cluster's CA signs each at its program's first start.
 Clients check the name whatever address they connect to: the certificate of one API is refused where the other is
 expected. The controller renews it like its other certificates ([certificates](nodes.md#certificates)). A key without

@@ -181,9 +181,9 @@ fn beside(data: &Path, end: &str) -> PathBuf {
 impl Child {
     /// The five programs of `exe`: the controller program on `data` and the agent's `socket`, the
     /// serving program with `listeners`, of which the controller program is given `--control`, the
-    /// scheduling program with no more than where the others' sockets are, the operators' program
-    /// with its directory, and the customers' program with its directory and the listener that is
-    /// its own ([`crate::tenant::FLAG`]).
+    /// scheduling program with no more than where the others' sockets are, the operators' and
+    /// the customers' program each with its directory and the listeners that are its own
+    /// ([`crate::platform::FLAGS`], [`crate::tenant::FLAG`]).
     pub(crate) fn new(
         exe: PathBuf,
         data: PathBuf,
@@ -206,15 +206,19 @@ impl Child {
         if let Some(i) = listeners.iter().position(|f| f == "--control") {
             controller.extend(listeners.iter().skip(i).take(2).cloned());
         }
-        let (customers, others): (Vec<_>, Vec<_>) =
-            (listeners.chunks(2)).partition(|f| f[0] == crate::tenant::FLAG);
-        serving.extend(others.concat());
         let scheduling = common("schedule");
         let mut platform = common("platform");
         platform.extend(["--data".into(), platform_dir(&data).into()]);
         let mut tenant = common("tenant");
         tenant.extend(["--data".into(), tenant_dir(&data).into()]);
-        tenant.extend(customers.concat());
+        for flag in listeners.chunks(2) {
+            let program = match flag[0].to_str() {
+                Some(crate::tenant::FLAG) => &mut tenant,
+                Some(f) if crate::platform::FLAGS.contains(&f) => &mut platform,
+                _ => &mut serving,
+            };
+            program.extend_from_slice(flag);
+        }
         let at = [
             "--data".into(),
             data.into(),
@@ -1449,8 +1453,6 @@ mod tests {
                 "/x/a-controller-serve",
                 "--control",
                 "127.0.0.1:7443",
-                "--platform-api",
-                "127.0.0.1:8081",
             ]
         );
         assert_eq!(
@@ -1471,6 +1473,8 @@ mod tests {
                 "/x/a-controller.seam",
                 "--data",
                 "/x/a-controller-platform",
+                "--platform-api",
+                "127.0.0.1:8081",
             ]
         );
         assert_eq!(

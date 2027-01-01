@@ -154,8 +154,9 @@ EOF
   while read -r owner d f <&3; do
     [ "$(guest stat -c '%U:%G %a' "$d")" = "$owner:$owner 700" ] || fail "$d is not $owner:$owner 0700"
     as_user "$owner" "ls $d" >/dev/null || fail "$owner cannot list $d (the control)"
-    # Only a member without the controller's services may lack the CA's key, and the customers' API's.
-    if { [ "$f" = "$ca_key" ] || [ "$f" = "$ten/tls/api.key" ]; } && [ "$services" = 0 ] && ! guest test -e "$f"; then
+    # Only a member without the controller's services may lack the CA's key, the control endpoint's and the
+    # customers' API's.
+    if [ "$f" != "$plat/tls/platform-api.key" ] && [ "$services" = 0 ] && ! guest test -e "$f"; then
       note "no $f: a member without the controller's services (7443 does not listen)"
       f=
     else
@@ -170,10 +171,13 @@ EOF
     done
   done 3<<EOF
 torngat-controller $ctl $ca_key
-torngat-serving $srv $srv/tls/platform-api.key
+torngat-serving $srv $srv/tls/controller.key
+torngat-platform $plat $plat/tls/platform-api.key
 torngat-tenant $ten $ten/tls/api.key
 EOF
-  ! guest test -e $srv/tls/api.key || fail "the serving program still has a key of the customers' API (#571)"
+  for f in tls/api.key tls/platform-api.key uploads; do
+    ! guest test -e "$srv/$f" || fail "the serving program still has $f of the API (#571)"
+  done
   # The scheduling program: a network namespace of its own, the loopback alone in it, nobody
   # listening.
   got=$(guest readlink "/proc/$pid/ns/net")
@@ -194,7 +198,16 @@ EOF
   owner=$(awk -v p="pid=$pid," 'index($0, p) { sub(/.*:/, "", $4); print $4 }' <<<"$got" | sort | xargs)
   [ "$owner" = "$([ "$services" = 0 ] || echo 8443)" ] || fail "torngat-controller-tenant listens on ports '$owner': $got"
   [ "$(awk '$4 ~ /:(8080|8443)$/' <<<"$got" | wc -l)" = "$services" ] || fail "another program has a port of the customers' API: $got"
-  ok "the five programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program; the customers' listener the customers' program's alone"
+  # The operators' API's two (the default ports) are the operators' program's, on every member, and its only
+  # ones; what nodes reach is the serving program's, which has no other.
+  pid=$(guest systemctl show -P MainPID torngat-controller-platform.service)
+  owner=$(awk -v p="pid=$pid," 'index($0, p) { sub(/.*:/, "", $4); print $4 }' <<<"$got" | sort | xargs)
+  [ "$owner" = "8081 8444" ] || fail "torngat-controller-platform listens on ports '$owner': $got"
+  [ "$(awk '$4 ~ /:(8081|8444)$/' <<<"$got" | wc -l)" = 2 ] || fail "another program has a port of the operators' API: $got"
+  pid=$(guest systemctl show -P MainPID torngat-controller-serve.service)
+  owner=$(awk -v p="pid=$pid," 'index($0, p) { sub(/.*:/, "", $4); print $4 }' <<<"$got" | sort | xargs)
+  [ "$owner" = "$([ "$services" = 0 ] || echo "7443 7444")" ] || fail "torngat-controller-serve listens on ports '$owner': $got"
+  ok "the five programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program; each side of the API its own program's listeners alone, and the nodes' the serving program's"
 }
 
 # The formula program (#561), where the extension has it, in each of its two units (UNIT; OTHER, #559):
@@ -313,7 +326,7 @@ scenario_unit() {
     fail "/run/torngat-controller is not root:root 0755"
   listens=$(guest "ss -Hltn 'sport = :7443'") || fail "cannot read the node's listening ports"
   if [ -n "$listens" ]; then services=1; else services=0; fi
-  # The local channel's two directories (#571), each its server's, for its client's group.
+  # The local channel's four directories (#571), each its server's, for its client's group.
   local owner
   while read -r d owner group <&3; do
     [ "$(guest stat -c '%U:%G %a' "/run/torngat-controller/$d")" = "$owner:$group 2750" ] ||
@@ -322,7 +335,9 @@ scenario_unit() {
     [ "$got" = "$([ "$services" = 0 ] || echo "socket $owner:$group 660")" ] ||
       fail "the sockets of /run/torngat-controller/$d: '$got'"
   done 3<<EOF
+console-platform torngat-serving torngat-platform
 console torngat-serving torngat-tenant
+uploads-platform torngat-platform torngat-serving
 uploads-tenant torngat-tenant torngat-serving
 EOF
   for d in serve schedule platform tenant; do

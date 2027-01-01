@@ -1,15 +1,15 @@
 [Unit]
-# The operators' API in a process of its own (#571), which serves nothing yet: what does an
+# The operators' API in a process of its own (#571), on every member of the store: what does an
 # administrator's operations holds no link to a node and no volume key, and what nodes reach does
 # none of them. Started and stopped by systemd with the controller program (its unit's Wants= starts
 # this one, PartOf= below stops and restarts it): no [Install] section, nothing enables it, and the
 # agent never names it.
 Description=Torngat operators' API
 Documentation=https://github.com/nelsoon/torngat
-# After=: started after the controller and the serving program, so stopped before them (nothing is
-# asked of the serving program yet); at the same time as the scheduling and the customers' program,
-# none waiting for another (the_stop_fits_in_the_units_stop_timeout). No Requires= or BindsTo= (N11), and no PartOf= the
-# serving program.
+# After=: started after the controller and the serving program, so stopped before them (the serving
+# program holds the consoles it asks for); at the same time as the scheduling and the customers'
+# program, none waiting for another (the_stop_fits_in_the_units_stop_timeout). No Requires= or
+# BindsTo= (N11), and no PartOf= the serving program, whose end an administrator has to see here.
 After=torngat-controller.service torngat-controller-serve.service network-online.target systemd-sysext.service
 PartOf=torngat-controller.service
 # It lives as long as one run of the controller program and ends with a failure when that run
@@ -21,8 +21,8 @@ StartLimitIntervalSec=0
 # image.
 User=torngat-platform
 Group=torngat-platform
-# Its directory, its own, which holds nothing yet: the operators' API's key and certificate (tls/)
-# and the platform's image uploads (uploads/) are the serving program's until that API moves here.
+# Its directory, its own: the operators' API's key and certificate (tls/), and the image uploads of the
+# platform and of its own organization (uploads/).
 StateDirectory=torngat-controller-platform
 StateDirectoryMode=0700
 ExecStart=/usr/bin/torngatd platform
@@ -37,8 +37,9 @@ OOMScoreAdjust=-500
 CPUWeight=100
 TasksMax=1024
 LimitCORE=0
-# Open files (soft and hard), as the serving program's, for the operators' API's listeners to come;
-# today it has its one connection to the controller program.
+# Open files (soft and hard): more than the bounds of its two listeners, 256 TLS handshakes in progress
+# and 1024 open connections on each, so that silent connections cannot use up the descriptors the rest
+# needs.
 LimitNOFILE=65536
 MemorySwapMax=0
 UMask=0077
@@ -55,7 +56,7 @@ ProtectSystem=strict
 # ProtectKernelTunables= or ProtectControlGroups= below each mount /run writable again
 # (systemd 257). Connecting to its socket needs no writable mount.
 ReadOnlyPaths=/run
-# Where it is to bind the socket of its finished uploads, for the serving program: made by a root step of
+# Where it binds the socket of its finished uploads, for the serving program: made by a root step of
 # the controller program's unit (After= above), which says why not here.
 ReadWritePaths=-/run/torngat-controller/uploads-platform
 ProtectHome=yes

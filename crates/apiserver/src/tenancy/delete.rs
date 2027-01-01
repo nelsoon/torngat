@@ -89,7 +89,7 @@ const RESUMED: &str = "ended";
 /// providers, the role bindings on it and in it, the names of its deleted providers, and its super
 /// admin with the code. And of a project and an organization, of a keyspace of their own, the limits of
 /// the quota. It keeps no object from being deleted, and goes after it, before the rows of [`LEFT`].
-/// Written out for the scan of what the serving program touches (`crates/torngatd/tests/store_sides.rs`).
+/// Written out for the scan of what the API touches (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Node) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let org = match of {
         Node::Organization { org } => org,

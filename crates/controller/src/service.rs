@@ -1136,53 +1136,17 @@ impl Control for ControlService {
         let image = image
             .filter(may)
             .ok_or_else(|| Status::permission_denied("the image is not imported by this node"))?;
-        let elsewhere = self.ctl.project_uploads.as_ref();
-        if let Some(from) = elsewhere.filter(|from| from.keeps(&scope)) {
-            let limits = images::settings(&self.ctl.seam).await.map_err(internal)?;
-            let most = limits.max_image_gib.saturating_mul(1 << 30);
-            // Answered at once: the wait for a turn is the stream's, which no limit of the call
-            // cuts.
-            let reading = from.read(me.uid, &scope, &image, r.offset, most);
-            return Ok(Response::new(Box::pin(
-                reading.map_err(upload_unread)?.map(|part| {
-                    let chunk = part.map(|data| UploadChunk { data });
-                    chunk.map_err(upload_unread)
-                }),
-            )));
-        }
-        let uploads = self
-            .ctl
-            .uploads
-            .clone()
+        let uploads = (self.ctl.uploads.as_ref())
             .ok_or_else(|| Status::unavailable("this controller keeps no uploads"))?;
-        let mut file = uploads.open(uid, r.offset).await.map_err(|e| {
-            tracing::warn!(image = %uid, error = %e, "cannot open an upload");
-            Status::failed_precondition("the upload is not there")
-        })?;
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                match file.read(&mut buf).await {
-                    Ok(0) => return,
-                    Ok(n) => {
-                        let chunk = UploadChunk {
-                            data: buf[..n].to_vec(),
-                        };
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(internal(e))).await;
-                        return;
-                    }
-                }
-            }
-        });
+        let limits = images::settings(&self.ctl.seam).await.map_err(internal)?;
+        let most = limits.max_image_gib.saturating_mul(1 << 30);
+        // Answered at once: the wait for a turn is the stream's, which no limit of the call cuts.
+        let reading = uploads.read(me.uid, &scope, &image, r.offset, most);
         Ok(Response::new(Box::pin(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
+            reading.map_err(upload_unread)?.map(|part| {
+                let chunk = part.map(|data| UploadChunk { data });
+                chunk.map_err(upload_unread)
+            }),
         )))
     }
 

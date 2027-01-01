@@ -7,6 +7,8 @@
 //!   an API program, each on a socket of its own. The server is told an instance's names and nothing of its node: what
 //!   it serves ([`consoles::Consoles`]) reads the records itself. A session ends on both sides when
 //!   either ends it, stops or is gone.
+//! - **The instances on a node** ([`on_nodes`]): the node-facing program tells the operators' program
+//!   what its node index holds, on that program's socket of the consoles.
 //! - **Finished uploads** ([`uploads`]): an API program serves its own, on [`UPLOADS_SOCKET`], to
 //!   the node-facing one, whose reader goes on at its offset after a break and never gives a part
 //!   of a file as the whole.
@@ -20,6 +22,7 @@
 //! nobody reads does not stop the others.
 
 pub mod consoles;
+pub mod on_nodes;
 pub mod uploads;
 
 #[cfg(test)]

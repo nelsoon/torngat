@@ -216,8 +216,10 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/torngatd/src/promotion.rs", &[Controller]),
     ("crates/torngatd/src/recover.rs", &[Controller]),
     ("crates/torngatd/src/reset.rs", &[Controller]),
-    // The serving program's start (#144 S2-6e).
-    ("crates/torngatd/src/serve.rs", &[Serving]),
+    // The operators' program's start, and the member records that it and the serving program read
+    // (#571).
+    ("crates/torngatd/src/known_members.rs", &[Serving]),
+    ("crates/torngatd/src/platform.rs", &[Serving]),
     ("crates/controller/src/boot.rs", &[Controller]),
     ("crates/controller/src/controller_keys.rs", &[Controller]),
     ("crates/controller/src/deletes.rs", &[Scheduling]),
@@ -2489,7 +2491,11 @@ const SERVING_FILES_WITHOUT_SITES: &[&str] = &[
     // The serving code's own value (#144 S2-6a): what the control service and the clean-up of
     // uploads are given, in place of the controller.
     "crates/controller/src/serving.rs",
-    // A member without the services: its API and that API's certificate (#144 S2-6e).
+    // The serving program's start (#144 S2-6e).
+    "crates/torngatd/src/serve.rs",
+    // What the operators' program shares with the customers' (#571) and, on a member without the
+    // services, its API's certificate (#144 S2-6e).
+    "crates/torngatd/src/api_program.rs",
     "crates/torngatd/src/standby_api.rs",
 ];
 
@@ -2878,12 +2884,12 @@ fn the_scheduling_program_names_no_listener_no_upload_and_no_tcp() {
         })
         .collect();
     assert!(found.is_empty(), "{found:?}");
-    // The matcher sees them, in the serving program's start and as written.
-    let serve = files
+    // The matcher sees them, where the programs of the API open their uploads and as written.
+    let api = files
         .iter()
-        .find(|f| f.path == "crates/torngatd/src/serve.rs")
+        .find(|f| f.path == "crates/torngatd/src/api_program.rs")
         .unwrap();
-    assert!(names_a_listener_tcp_or_an_upload(&serve.toks).contains("Uploads"));
+    assert!(names_a_listener_tcp_or_an_upload(&api.toks).contains("Uploads"));
     let seen = names_a_listener_tcp_or_an_upload(&lex(
         "tokio::net::TcpListener::bind(a); x.unbind(); \"TcpStream\"; upload(1)",
     ));
@@ -3035,9 +3041,9 @@ const CUSTOMERS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
         "bind_beside",
         &["bind_named"],
     ),
-    // Their directory, opened as the serving program opens its own.
+    // Their directory, opened as the operators' program opens its own.
     (
-        "crates/torngatd/src/serve.rs",
+        "crates/torngatd/src/api_program.rs",
         "uploads",
         &["Uploads", "torngat_uploads"],
     ),
@@ -3070,7 +3076,7 @@ const CALLERS: &[&str] = &["Platform", "Scheduling", "Serving"];
 
 /// The words of `t` that name what the nodes' side of the serving program has: the links to nodes and
 /// when they were heard, their index, the control and the join endpoint, the boot attestations' relay, the
-/// liveness stream, what that program says of itself, and another caller than the customers'.
+/// liveness stream, what that program says of itself, and a caller but the customers'.
 fn names_a_link_or_an_endpoint(t: &[Tok]) -> BTreeSet<&str> {
     const WORDS: &[&str] = &[
         "Links",
@@ -3137,10 +3143,96 @@ fn the_customers_program_names_no_link_and_no_endpoint() {
         assert!(seen.contains(w), "{w}: {seen:?}");
     }
 
-    let mut found: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
-    let mut links: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    let (links, found, ways) = named_in_what_runs(&files, path);
+    assert_eq!(links, pins(NAMED_AND_NOT_GIVEN));
+    assert_eq!(found, pins(CUSTOMERS_PROGRAM_NAMES), "found by:\n{ways}");
+}
+
+/// What the functions of the operators' program name beside what [`CUSTOMERS_PROGRAM_NAMES`] and
+/// [`NAMED_AND_NOT_GIVEN`] have: (file, function, words).
+const OPERATORS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
+    // The clean-up of its uploads, and their directory in its state.
+    ("crates/controller/src/uploads.rs", "run", &["Uploads"]),
+    ("crates/torngatd/src/platform.rs", "state", &["Uploads"]),
+    // What each caller has, by the caller: this program connects as `Caller::Platform`.
+    ("crates/seam/src/lib.rs", "server_roles", CALLERS),
+    ("crates/torngatd/src/platform.rs", "start", &["Platform"]),
+];
+
+/// #571: the operators' program names no link to a node, no control or join endpoint and no other
+/// caller of the controller program than its own; in the functions it runs, what does is what the
+/// customers' program's pins have, and [`OPERATORS_PROGRAM_NAMES`]. With what that scan does not see.
+#[test]
+fn the_operators_program_names_no_link_and_no_endpoint() {
+    let files = read_files(&root());
+    let path = "crates/torngatd/src/platform.rs";
+    let program = files.iter().find(|f| f.path == path).expect(path);
+    let found = names_a_link_or_an_endpoint(&program.toks);
+    assert_eq!(found, ["Platform"].into());
+
+    let (links, mut found, ways) = named_in_what_runs(&files, path);
+    found.extend(links);
+    let known = [NAMED_AND_NOT_GIVEN, CUSTOMERS_PROGRAM_NAMES].map(pins);
+    found.retain(|of, words| !known.iter().any(|k| k.get(of) == Some(words)));
+    assert_eq!(found, pins(OPERATORS_PROGRAM_NAMES), "found by:\n{ways}");
+}
+
+/// #571: no program but those of the API serves a side of it: its state, its router and its listeners are
+/// named in their files alone (and one listener's in the pages' program, which has no API); and the
+/// serving program's start names no upload of its own.
+#[test]
+fn only_the_programs_of_the_api_serve_it() {
+    const WORDS: [&str; 5] = [
+        "serve_tls_until",
+        "serve_customers_until",
+        "api_incoming_of",
+        "api_listener",
+        "AppState",
+    ];
+    let files = read_files(&root());
+    let named = |f: &File| {
+        f.toks
+            .iter()
+            .any(|t| matches!(t, Tok::Ident(w) if WORDS.contains(&w.as_str())))
+    };
+    let daemon = "crates/torngatd/src/";
+    let found: BTreeSet<_> = files
+        .iter()
+        .filter(|f| named(f))
+        .filter_map(|f| f.path.strip_prefix(daemon))
+        .collect();
+    let of = [
+        "api_program.rs",
+        "platform.rs",
+        "standby_api.rs",
+        "tenant.rs",
+        "tenant/browsers.rs",
+        "web.rs",
+    ];
+    assert_eq!(found, of.into());
+    let serve = "crates/torngatd/src/serve.rs";
+    let serve = files.iter().find(|f| f.path == serve).expect(serve);
+    let found = names_a_listener_tcp_or_an_upload(&serve.toks);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// The words of a file's function: (file, function) to the words.
+type Named<'a> = BTreeMap<(&'a str, &'a str), BTreeSet<&'a str>>;
+
+/// A pinned list of (file, function, words) as [`Named`].
+fn pins(of: &[(&'static str, &'static str, &[&'static str])]) -> Named<'static> {
+    of.iter()
+        .map(|(f, g, w)| ((*f, *g), w.iter().copied().collect()))
+        .collect()
+}
+
+/// In the functions that [`reached_from`] the program's file `path`: the words of
+/// [`names_a_link_or_an_endpoint`], those of [`names_a_listener_tcp_or_an_upload`], and how each of the
+/// latter's functions was reached.
+fn named_in_what_runs<'a>(files: &'a [File], path: &str) -> (Named<'a>, Named<'a>, String) {
+    let (mut links, mut found) = (Named::new(), Named::new());
     let mut ways = String::new();
-    let reached = reached_from(&files, path);
+    let reached = reached_from(files, path);
     for (i, k) in reached.keys().copied() {
         let (f, g) = (&files[i], &files[i].funcs[k]);
         let words = names_a_link_or_an_endpoint(&f.toks[g.sig..g.body.1]);
@@ -3159,13 +3251,7 @@ fn the_customers_program_names_no_link_and_no_endpoint() {
             ways += "its own file\n";
         }
     }
-    let pins = |of: &[(&'static str, &'static str, &[&'static str])]| -> BTreeMap<_, _> {
-        of.iter()
-            .map(|(f, g, w)| ((*f, *g), w.iter().copied().collect()))
-            .collect()
-    };
-    assert_eq!(links, pins(NAMED_AND_NOT_GIVEN));
-    assert_eq!(found, pins(CUSTOMERS_PROGRAM_NAMES), "found by:\n{ways}");
+    (links, found, ways)
 }
 
 /// The words of `t` (code without comments and tests) that name a key, the CA or a link: the

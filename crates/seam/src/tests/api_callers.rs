@@ -278,8 +278,8 @@ fn the_tenant_caller_s_operations_are_a_pinned_list_of_one() {
 /// certificate alone in both; each side of the API has the end of its own projects (#553), and reads
 /// what a quota counts (#145). The
 /// three sides' together are the serving program's, so an
-/// operation added there is given a side here. The serving program itself holds them all until each
-/// side of the API is a program of its own (#571).
+/// operation added there is given a side here. The serving program itself still holds them all: what is
+/// the API's goes from its lists now that each side of the API is a program of its own (#571).
 #[test]
 fn the_node_facing_caller_holds_no_administrator_operation() {
     let node = BTreeSet::from(NODE_FACING);
@@ -458,9 +458,9 @@ async fn each_side_of_the_api_ends_only_its_own_projects() {
 }
 
 /// Each side of the API is given the certificate of its own name alone, in both forms: another's is
-/// refused before the operation is asked. Of the other two, the serving program, which has the
-/// operators' listeners and the nodes' endpoints, is given those two and not the customers' API's, and
-/// the scheduling program none.
+/// refused before the operation is asked. Of the other two, the serving program is given the nodes'
+/// endpoints' and still the operators' API's, which it had before #571, not the customers' API's, and the
+/// scheduling program none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_caller_gets_only_its_own_server_name() {
     const ROLES: [ServerRole; 3] = [

@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod on_nodes;
 mod uploads;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

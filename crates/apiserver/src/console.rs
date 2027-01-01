@@ -6,7 +6,6 @@
 //! binary messages.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use torngat_api::{Name, Scope};
 pub use torngat_seam::channel::consoles::Session;
-use torngat_seam::channel::consoles::{Client, InstancePath, Refused};
+use torngat_seam::channel::consoles::{Client, InstancePath, MAX_OUTPUTS, MAX_SESSIONS, Refused};
 use uuid::Uuid;
 
 use crate::answer::{Stream, Upgrade};
@@ -52,8 +51,11 @@ pub enum ConsoleError {
     Failed(String),
 }
 
-type Boxed<T> = Pin<Box<dyn Future<Output = Result<T, ConsoleError>> + Send>>;
+#[cfg(any(test, feature = "test-util"))]
+type Boxed<T> = std::pin::Pin<Box<dyn Future<Output = Result<T, ConsoleError>> + Send>>;
+#[cfg(any(test, feature = "test-util"))]
 type Read = dyn Fn(ConsoleNode, Uuid, u32) -> Boxed<Vec<u8>> + Send + Sync;
+#[cfg(any(test, feature = "test-util"))]
 type Open = dyn Fn(ConsoleNode, Uuid, bool) -> Boxed<Session> + Send + Sync;
 
 /// The node a console is asked of: its id says which node's link is asked (#181: never another
@@ -64,9 +66,9 @@ pub struct ConsoleNode {
     pub uid: Uuid,
 }
 
-/// Reaches instances' consoles on their nodes, one of two ways: the program that holds the links to
-/// the nodes finds the node itself ([`Consoles::new`]); the customers' program asks that one, and
-/// reads nothing of a node ([`Consoles::by_channel`], #571).
+/// Reaches instances' consoles on their nodes: a program of the API asks the node-facing program,
+/// which finds the node, and reads nothing of a node ([`Consoles::by_channel`], #571). For tests, a
+/// node can be asked here ([`Consoles::new`]).
 #[derive(Clone)]
 pub struct Consoles {
     way: Way,
@@ -79,8 +81,9 @@ type Ended = dyn Fn(&'static str) + Send + Sync;
 
 #[derive(Clone)]
 enum Way {
-    /// Reads the end of a console log `(node, instance uid, max bytes)`, and opens a session
+    /// Tests only. Reads the end of a console log `(node, instance uid, max bytes)`, and opens a session
     /// `(node, instance uid, may type)`. The node is asked by its id ([`ConsoleNode`]).
+    #[cfg(any(test, feature = "test-util"))]
     Nodes { read: Arc<Read>, open: Arc<Open> },
     /// Names the instance to the node-facing program, which finds its node. All customers share what it
     /// serves at once, each organization its share of the sessions and of the outputs.
@@ -124,8 +127,9 @@ impl std::fmt::Debug for Consoles {
 }
 
 impl Consoles {
-    /// The consoles of the nodes this program reaches: the node is found in the records, on the
+    /// Tests only: consoles that these closures give. The node is found in the records, on the
     /// request's own handle.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn new<R, O>(
         read: impl Fn(ConsoleNode, Uuid, u32) -> R + Send + Sync + 'static,
         open: impl Fn(ConsoleNode, Uuid, bool) -> O + Send + Sync + 'static,
@@ -143,10 +147,20 @@ impl Consoles {
     /// The consoles that the node-facing program serves on the local channel. It is told the
     /// instance's names and id; no record of a node is read here.
     pub fn by_channel(client: Client) -> Self {
+        Self::channel(client, CONSOLES_OF_ONE, OUTPUTS_OF_ONE)
+    }
+
+    /// The same on the operators' socket, which no customer shares: the platform's own organization
+    /// may have all that it serves at once.
+    pub fn of_operators(client: Client) -> Self {
+        Self::channel(client, MAX_SESSIONS as u32, MAX_OUTPUTS as u32)
+    }
+
+    fn channel(client: Client, sessions_of_one: u32, outputs_of_one: u32) -> Self {
         Self::of(Way::Channel {
             client: Arc::new(client),
-            sessions: Shares::new(Place::Console, CONSOLES_OF_ONE),
-            outputs: Shares::new(Place::ConsoleOutput, OUTPUTS_OF_ONE),
+            sessions: Shares::new(Place::Console, sessions_of_one),
+            outputs: Shares::new(Place::ConsoleOutput, outputs_of_one),
         })
     }
 
@@ -174,6 +188,7 @@ impl Consoles {
     /// The end of the console log of the instance `at`, at most `bytes`.
     async fn output(&self, st: &AppState, at: &Names, bytes: u32) -> Result<Vec<u8>, ApiError> {
         match &self.way {
+            #[cfg(any(test, feature = "test-util"))]
             Way::Nodes { read, .. } => {
                 let (node, uid) = placed(st, at).await?;
                 read(node, uid, bytes).await.map_err(api_error)
@@ -192,6 +207,7 @@ impl Consoles {
     /// A session on the instance `at`.
     async fn open(&self, st: &AppState, at: &Names, may_type: bool) -> Result<Opened, ApiError> {
         match &self.way {
+            #[cfg(any(test, feature = "test-util"))]
             Way::Nodes { open, .. } => {
                 let (node, uid) = placed(st, at).await?;
                 let name = node.name.clone();
@@ -341,6 +357,7 @@ async fn named(st: &AppState, at: &Names) -> Result<InstancePath, ApiError> {
 /// The node an instance is on (its name and id), and the instance's uid: only while the node
 /// record of that name holds the instance's `node_uid` (#181). The node's link is then asked by
 /// that id, so that a console is never asked of another node of the name.
+#[cfg(any(test, feature = "test-util"))]
 async fn placed(st: &AppState, at: &Names) -> Result<(ConsoleNode, Uuid), ApiError> {
     let (org, project, instance) = at;
     let inst = load_instance(st, org, project, instance).await?;

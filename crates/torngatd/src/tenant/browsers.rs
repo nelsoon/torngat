@@ -14,7 +14,7 @@ use torngat_apiserver::{AppState, CustomersApi};
 use torngat_controller::Stop;
 use torngat_members::leader::{Current, Lead};
 
-use crate::serve::{Serves, api_listener};
+use crate::api_program::{Serves, api_listener};
 use crate::sites::Certificate;
 
 /// How often it looks whether this controller leads.

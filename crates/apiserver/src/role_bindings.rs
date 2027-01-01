@@ -67,7 +67,7 @@ impl From<RoleBindingError> for ApiError {
     }
 }
 
-/// Written out for the scan of what the serving program touches
+/// Written out for the scan of what the API touches
 /// (`crates/torngatd/tests/store_sides.rs`).
 pub(crate) fn binding_key(of: &Node, id: &str) -> Result<Key, ApiError> {
     match of {
