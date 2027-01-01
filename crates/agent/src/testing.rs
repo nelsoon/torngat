@@ -1,4 +1,5 @@
-//! A controller played in the unit tests: a service on one connection like the control endpoint's.
+//! What the unit tests share: a controller played as a service on one connection like the control
+//! endpoint's, an instance on a fake runtime, and a node certificate in a file.
 
 #![allow(clippy::unwrap_used)]
 
@@ -6,8 +7,12 @@ use std::future::Future;
 use std::time::Duration;
 
 use tonic::transport::Channel;
+use torngat_api::compute::Instance;
 use torngat_proto::v1::HeartbeatRequest;
 use torngat_proto::v1::control_client::ControlClient;
+use uuid::Uuid;
+
+use crate::{AgentConfig, FakeRuntime, NodeKey, Runtime, backoff, replace_private};
 
 pub(crate) type HttpRequest = tonic::codegen::http::Request<tonic::body::Body>;
 
@@ -101,4 +106,80 @@ pub(crate) async fn beats(client: &ControlClient<Channel>) -> bool {
     let beat = client.heartbeat(HeartbeatRequest::default());
     let answered = tokio::time::timeout(Duration::from_secs(5), beat).await;
     matches!(answered, Ok(Err(s)) if s.code() == tonic::Code::Aborted)
+}
+
+/// An instance for the tests of the guest paths, started on `runtime`.
+pub(crate) async fn started(runtime: &FakeRuntime) -> Instance {
+    let inst: Instance = serde_json::from_value(serde_json::json!({
+        "metadata": {"name": "vm-1", "uid": Uuid::now_v7(), "generation": 1,
+            "scope": {"kind": "project", "org": "acme", "project": "web"}},
+        "spec": {"vcpus": 1, "memory_mib": 256},
+    }))
+    .unwrap();
+    runtime.start(&inst, &[]).await.unwrap();
+    inst
+}
+
+/// A node with its certificate in a file, and the certificates its CA would renew it with.
+pub(crate) struct Renewing {
+    pub(crate) cfg: AgentConfig,
+    pub(crate) path: std::path::PathBuf,
+    ca: torngat_pki::Ca,
+    pub(crate) csr: Vec<u8>,
+    pub(crate) now: time::OffsetDateTime,
+    _dir: tempfile::TempDir,
+}
+
+impl Renewing {
+    pub(crate) fn new() -> Self {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let csr = torngat_pki::ca::node_csr(&key).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.pem");
+        let mut r = Self {
+            cfg: AgentConfig {
+                controller_url: "https://127.0.0.1:1".into(),
+                controller_name: "controller.torngat".into(),
+                ca_pem: ca.cert_pem().as_bytes().to_vec(),
+                cert_pem: vec![],
+                key: NodeKey::File(key.serialize_pem().into_bytes()),
+                cert_path: Some(path.clone()),
+                reconnect: backoff::Policy::AGENT,
+                member: None,
+                follow: None,
+            },
+            path,
+            ca,
+            csr,
+            now: time::OffsetDateTime::now_utc(),
+            _dir: dir,
+        };
+        r.cfg.cert_pem = r.issued(0);
+        replace_private(&r.path, &r.cfg.cert_pem).unwrap();
+        r
+    }
+
+    /// Issued `secs` seconds from now: a later one expires later.
+    pub(crate) fn issued(&self, secs: i64) -> Vec<u8> {
+        let n1 = torngat_api::Name::new("n1").unwrap();
+        let v = torngat_pki::Validity::starting(
+            self.now + time::Duration::seconds(secs),
+            torngat_pki::LEAF_LIFETIME,
+        );
+        self.ca
+            .sign_node_csr_with(&self.csr, &n1, v)
+            .unwrap()
+            .chain_pem
+            .into_bytes()
+    }
+
+    /// Writes `pem` to the file as the renewal does, after `after`.
+    pub(crate) fn write_after(&self, after: Duration, pem: Vec<u8>) -> tokio::task::JoinHandle<()> {
+        let path = self.path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            replace_private(&path, &pem).unwrap();
+        })
+    }
 }
