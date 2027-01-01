@@ -173,14 +173,15 @@ identity, which the controller keeps for good. Backups record their cluster's id
 
 The certificates of the API and of the controller's endpoints, and their private keys, are not in the backup. On a
 new machine the controller makes new ones when it first starts. In place it keeps those of the machine, with their
-keys: those of the operators' API and of the nodes' endpoints in `/var/lib/torngat-controller-serve/tls`, that of the
-customers' API in `/var/lib/torngat-controller-tenant/tls`. To replace them (if someone may have read them, for
+keys: that of the nodes' endpoints in `/var/lib/torngat-controller-serve/tls`, that of the operators' API in
+`/var/lib/torngat-controller-platform/tls`, that of the customers' API in `/var/lib/torngat-controller-tenant/tls`. To replace them (if someone may have read them, for
 example), remove them while the controller is stopped; it makes new ones when it starts, and clients and nodes notice
 nothing:
 
 ```sh
 systemctl stop torngatd torngat-controller
-rm /var/lib/torngat-controller-serve/tls/{platform-api,controller}.{pem,key}
+rm /var/lib/torngat-controller-serve/tls/controller.{pem,key}
+rm /var/lib/torngat-controller-platform/tls/platform-api.{pem,key}
 rm /var/lib/torngat-controller-tenant/tls/api.{pem,key}
 systemctl start torngatd
 ```
