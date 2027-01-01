@@ -139,14 +139,15 @@ async fn stop_suspended<R: Runtime>(
 /// Brings the runtime in line with the assigned set and reports changes. An instance starts once
 /// `disks` has them all, and a running one gets those added or grown since; one being deleted
 /// (`metadata.delete_time`) is stopped as a stopped one is, never started. While `held` (the
-/// node's `compute` is being removed: [`Kept::holds_starts`]), asked right before each start, none
-/// is started, each reported failed with [`crate::runtime::COMPUTE_BEING_REMOVED`], while running
-/// ones are still managed, stopped and reported. `standing` says whether an instance's project may
-/// run by the operator's suspensions ([`holds`]), asked at each instance's turn, never once for the
-/// pass: a suspended one is stopped as one wanted stopped is, reported with [`holds::SUSPENDED`]
-/// (at the first one's turn all are stopped together, [`stop_suspended`]), and none is started unless
-/// it is [`holds::Standing::Free`]. Each start begins only through `begin`, which holds it in the
-/// same way or counts it in flight ([`Kept::begin_start`]) until it ends.
+/// node's `compute` is being removed: [`Kept::holds_starts`](crate::Kept::holds_starts)), asked
+/// right before each start, none is started, each reported failed with
+/// [`crate::runtime::COMPUTE_BEING_REMOVED`], while running ones are still managed, stopped and
+/// reported. `standing` says whether an instance's project may run by the operator's suspensions
+/// ([`holds`]), asked at each instance's turn, never once for the pass: a suspended one is stopped
+/// as one wanted stopped is, reported with [`holds::SUSPENDED`] (at the first one's turn all are
+/// stopped together, [`stop_suspended`]), and none is started unless it is
+/// [`holds::Standing::Free`]. Each start begins only through `begin`, which holds it in the same
+/// way or counts it in flight ([`Kept::begin_start`](crate::Kept::begin_start)) until it ends.
 ///
 /// Two instances whose uids end alike have the same names for their interfaces
 /// ([`net::same_ports`]): one that runs keeps them, assigned or not, and the other is not started
@@ -159,9 +160,10 @@ async fn stop_suspended<R: Runtime>(
 ///
 /// `runs` is left with those that run and are to run, and those that ended and wait for their
 /// start. One of them that no longer runs at the next pass, of this session or a later one
-/// ([`KeptState::runs`]), is started again, after a hold from its last start that doubles while it
-/// keeps ending ([`Run`]), and reported `starting` with [`crate::runtime::PROCESS_ENDED`] until it
-/// has run for the next hold: one that ends again and again costs no report each time.
+/// ([`KeptState::runs`](crate::kept::KeptState::runs)), is started again, after a hold from its
+/// last start that doubles while it keeps ending ([`Run`]), and reported `starting` with
+/// [`crate::runtime::PROCESS_ENDED`] until it has run for the next hold: one that ends again and
+/// again costs no report each time.
 ///
 /// While the runtime cannot list what runs ([`Runtime::unlisted_for`]), any instance may run: none
 /// is started, and that is not told as a state of one that is to run ([`last_known`]).

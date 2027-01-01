@@ -53,7 +53,7 @@ pub(crate) struct KeptState {
     /// What the node holds from the controller. Held by the one session that runs.
     pub(crate) synced: tokio::sync::Mutex<Synced>,
     /// The `Sync` streams this run of the agent opened, counted across its sessions: a view
-    /// ([`View::stream`]) says from which it comes.
+    /// ([`View::stream`](crate::session::View::stream)) says from which it comes.
     streams: std::sync::atomic::AtomicU64,
     /// What the node keeps of its controllers ([`controllers`]).
     controllers: std::sync::Mutex<Followed>,
@@ -73,7 +73,8 @@ pub(crate) struct KeptState {
 
 /// The instances whose ports the switch may hold, across sessions: each that ran since the last
 /// pass of the datapath that was done, and whether it still runs. One that ends leaves its ports'
-/// records to that pass: until then no other starts with their names ([`reconcile`]).
+/// records to that pass: until then no other starts with their names
+/// ([`reconcile`](fn@crate::reconcile)).
 pub(crate) type Ports = BTreeMap<Uuid, bool>;
 
 /// What the node keeps of its roles across sessions.
@@ -94,7 +95,7 @@ struct KeptRoles {
     /// node keeps state of (`None`: it cannot tell), and whether the agent runs its guest paths.
     found: Option<(Option<usize>, bool)>,
     /// The instance network's tables could not be emptied for a restart that drops the guest
-    /// paths ([`left`]); cleared once no such restart waits.
+    /// paths ([`left`](crate::session::left)); cleared once no such restart waits.
     tables: bool,
 }
 
@@ -419,7 +420,8 @@ impl Kept {
         }
     }
 
-    /// Notes whether the instance network's tables could be emptied for a restart ([`left`]).
+    /// Notes whether the instance network's tables could be emptied for a restart
+    /// ([`left`](crate::session::left)).
     pub(crate) fn tables_left(&self, emptied: bool) {
         let mut kept = self.roles();
         if kept.tables == emptied {

@@ -26,7 +26,8 @@ use torngat_proto::v1::*;
 const FIRST_HOST_WAIT: Duration = Duration::from_secs(5);
 
 /// What the controller wants on this node, as the session's reader publishes it for its worker
-/// (#503): built whole from one [`Synced::lists`] at each publication, never patched.
+/// (#503): built whole from one [`Synced::lists`](crate::Synced::lists) at each publication, never
+/// patched.
 #[derive(Debug)]
 pub(crate) struct View {
     /// The stream it comes from, numbered across the agent's run ([`Kept::stream_opened`]): a
@@ -75,7 +76,7 @@ enum Wake {
     StepDone,
     /// Reports held back may go again ([`budget`]).
     HoldOver,
-    /// A forced sweep ended ([`sweep`]).
+    /// A forced sweep ended ([`sweep`](crate::sweep)).
     SweepEnded,
     /// The reader ended: no other pass begins.
     Ended,

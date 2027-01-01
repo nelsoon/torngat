@@ -3032,8 +3032,6 @@ fn reached_from(files: &[File], path: &str) -> BTreeMap<(usize, usize), (usize, 
 /// words). The customers' API's listeners, its uploads' directory and the local socket on which it
 /// gives them to the serving program.
 const CUSTOMERS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
-    // Not run: a method `open`, found by its name for the opening of a file.
-    ("crates/agent/src/connect.rs", "dial", &["TcpStream"]),
     // The API's two listeners: opened with the controller's TLS, served by the API server's router.
     ("crates/apiserver/src/error.rs", "into_response", &["axum"]),
     ("crates/apiserver/src/lib.rs", "serve", &["axum", "hyper"]),
