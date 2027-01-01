@@ -25,9 +25,8 @@ use crate::{InstancesByNode, Placed, Told, record};
 /// Answers at once on the socket; one more waits for its place.
 const MAX_ANSWERS: usize = 4;
 
-/// An answer, its wait for a place with it, is there within this: more than the node index may take to
-/// catch up with the store.
-const WITHIN: Duration = Duration::from_secs(10);
+/// An answer, its wait for a place with it, is there within this; the store is read after it.
+const WITHIN: Duration = Duration::from_secs(3);
 
 /// The service, telling what `on_nodes` does, behind the gate of its socket's server.
 pub(super) fn service(

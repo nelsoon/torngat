@@ -164,6 +164,11 @@ pub(crate) async fn live(start: impl Future<Output = Res<Running>>, program: &st
 
 /// Waits for its controller program, then starts what that program's run is for.
 pub(crate) async fn start(a: Args) -> Res<Running> {
+    forget_the_api(&a.data)?;
+    // Beside the start, which does not wait for it, nor a stop: they can be many GB, and a member
+    // without the controller's services never gets past the next step.
+    let data = a.data.clone();
+    tokio::task::spawn_blocking(move || forget_the_uploads(&data));
     let reach = Reach::of(a.seam_dir.clone())?;
     let client = reach
         .connect(SERVE, Caller::Serving, WAIT_SAID_EVERY)
@@ -423,13 +428,43 @@ async fn serve_consoles(
     "a consoles' socket stopped".into()
 }
 
-/// Where the uploads of customers' projects are read from: the customers' program's socket. Those of
-/// the platform's images, and of `system`'s projects, are this program's own (#571).
-fn projects_uploads(test: Option<&Path>) -> Res<local_channel::FinishedUploads> {
-    let name = channel::UPLOADS_SOCKET;
-    let config = crate::seam_sockets::channel(test, TENANT_UPLOADS, name, TENANT_USER)?;
-    let customers = channel::uploads::Reader::new(&config);
-    Ok(local_channel::FinishedUploads::new(customers, None))
+/// Removes from `data` the keys of the two certificates this program had there before the API moved
+/// into programs of its own (#571), with which nothing serves here any more. Before its controller
+/// program answers, as on a member without the controller's services none does.
+fn forget_the_api(data: &Path) -> Res<()> {
+    for role in [ServerRole::Api, ServerRole::Platform] {
+        certs::remove(&data.join(TLS_DIR), role)?;
+    }
+    Ok(())
+}
+
+/// Removes from `data` the image uploads of that time, which nothing reads, as far as they can be.
+/// What cannot (a disk mounted there) is said, and stops nothing.
+fn forget_the_uploads(data: &Path) {
+    let uploads = data.join(UPLOADS_DIR);
+    if !crate::may_exist(&uploads) {
+        return;
+    }
+    match crate::serve_wipe::remove_what_can(&uploads) {
+        Ok(()) => tracing::info!(dir = %uploads.display(),
+            "the image uploads are removed: the programs of the API have their own"),
+        Err(e) => tracing::warn!(error = %e, dir = %uploads.display(),
+            "the image uploads of the version before are not removed whole: nothing reads them (a \
+             disk mounted there has to be unmounted)"),
+    }
+}
+
+/// Where the uploads of images are read from: the sockets of the two programs of the API.
+fn finished_uploads(test: Option<&Path>) -> Res<FinishedUploads> {
+    let of = |dir, user| {
+        let config = crate::seam_sockets::channel(test, dir, channel::UPLOADS_SOCKET, user)?;
+        Res::Ok(channel::uploads::Reader::new(&config))
+    };
+    let customers = of(TENANT_UPLOADS, TENANT_USER)?;
+    Ok(FinishedUploads::new(
+        customers,
+        of(PLATFORM_UPLOADS, PLATFORM_USER)?,
+    ))
 }
 
 /// Follows the leader for as long as the program runs: a read index of it each second while this
@@ -569,20 +604,92 @@ mod tests {
     /// `a_standby_serves_the_api_with_a_certificate_the_leader_issued`.)
     #[test]
     fn the_serving_program_removes_the_old_api_key() {
-        let ca = torngat_pki::Ca::generate().unwrap();
-        for old in [&["api.key", "api.pem"][..], &["api.key"], &["api.pem"], &[]] {
+        // The last two: a key's write that was cut.
+        let all = [
+            "api.key",
+            "api.pem",
+            "platform-api.key",
+            "platform-api.pem",
+            "api.key.tmp",
+            "platform-api.key.tmp",
+        ];
+        let alone = all.chunks(1);
+        for old in alone.chain([&all[..], &[]]) {
             let data = tempfile::tempdir().unwrap();
             let dir = data.path().join(TLS_DIR);
             std::fs::create_dir(&dir).unwrap();
             for f in ["platform-api.key", "controller.key"].iter().chain(old) {
                 std::fs::write(dir.join(f), "a key").unwrap();
             }
-            assert_eq!(tls(data.path(), ca.cert_der()).unwrap(), dir);
+            let uploads = data.path().join(UPLOADS_DIR);
+            if !old.is_empty() {
+                std::fs::create_dir_all(uploads.join("an-image")).unwrap();
+                std::fs::write(uploads.join("an-image/part"), "bytes").unwrap();
+            }
+            forget_the_api(data.path()).unwrap();
+            forget_the_uploads(data.path());
             let left = std::fs::read_dir(&dir).unwrap();
             let mut left: Vec<_> = left.map(|f| f.unwrap().file_name()).collect();
             left.sort();
             assert_eq!(left, ["controller.key", "platform-api.key"], "{old:?}");
         }
+        // A first start, with nothing there yet: nothing is made either.
+        let data = tempfile::tempdir().unwrap();
+        forget_the_api(data.path()).unwrap();
+        forget_the_uploads(data.path());
+        assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
+    }
+
+    /// #571: the removal of the uploads, which can be many GB, is off the program's threads and is
+    /// waited for by nothing, and begins before the program waits for its controller program. A scan
+    /// of the source.
+    #[test]
+    fn the_old_uploads_hold_up_neither_the_start_nor_the_stop() {
+        let code = include_str!("serve.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let at = |s: &str| code.find(s).expect(s);
+        let removes = at("    tokio::task::spawn_blocking(move || forget_the_uploads(&data));");
+        assert!(at("    forget_the_api(&a.data)?;") < removes && removes < at(".connect(SERVE,"));
+        assert_eq!(code.matches("forget_the_uploads(").count(), 2);
+    }
+
+    /// #571: uploads that cannot be removed, as those of a disk mounted there, do not keep this
+    /// program from starting: nodes need it. The old keys are gone all the same, and the uploads that
+    /// can be (fails first: the first that could not ended it).
+    #[test]
+    fn uploads_that_cannot_be_removed_stop_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let (tls, uploads) = (data.path().join(TLS_DIR), data.path().join(UPLOADS_DIR));
+        for d in [&tls, &uploads] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let key = tls.join("platform-api.key");
+        std::fs::write(&key, "a key").unwrap();
+        std::fs::write(uploads.join("a-file"), "bytes").unwrap();
+        let mode = |d: &Path, m| std::fs::set_permissions(d, std::fs::Permissions::from_mode(m));
+        mode(&uploads, 0o500).unwrap();
+        forget_the_api(data.path()).unwrap();
+        forget_the_uploads(data.path());
+        mode(&uploads, 0o700).unwrap();
+        assert!(uploads.join("a-file").exists() && !key.exists());
+
+        // One that stays among others, and one that cannot be read but is empty.
+        for d in ["a", "kept", "z", "lost+found"] {
+            std::fs::create_dir(uploads.join(d)).unwrap();
+        }
+        for d in ["a", "kept", "z"] {
+            std::fs::write(uploads.join(d).join("part"), "bytes").unwrap();
+        }
+        mode(&uploads.join("kept"), 0o500).unwrap();
+        mode(&uploads.join("lost+found"), 0).unwrap();
+        forget_the_uploads(data.path());
+        mode(&uploads.join("kept"), 0o700).unwrap();
+        let left = std::fs::read_dir(&uploads).unwrap();
+        let left: Vec<_> = left.map(|f| f.unwrap().file_name()).collect();
+        assert_eq!(left, ["kept"]);
     }
 
     /// A store of one replica that leads.

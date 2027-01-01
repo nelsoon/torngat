@@ -93,9 +93,13 @@ pub(crate) fn drop_other_clusters(dir: &Path, cluster_der: &[u8]) -> Res<()> {
 /// goes first: a removal cut between the two is finished at the next start.
 pub(crate) fn remove(dir: &Path, role: ServerRole) -> Res<()> {
     let (chain, key) = files(role);
-    let key = crate::remove_if_any(&dir.join(key))?;
-    let chain = crate::remove_if_any(&dir.join(chain))?;
-    if key || chain {
+    let mut any = false;
+    for f in [key, chain] {
+        any |= crate::remove_if_any(&dir.join(f))?;
+        // A write cut in the middle.
+        any |= crate::remove_if_any(&dir.join(format!("{f}.tmp")))?;
+    }
+    if any {
         std::fs::File::open(dir)?.sync_all()?;
         tracing::info!(dir = %dir.display(),
             "the {} certificate and its key are removed: another program has its own", label(role));

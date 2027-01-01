@@ -743,7 +743,7 @@ answers `torngat version` itself and sends every other request to the controller
 follows), or answers `503` with `Retry-After` when it knows of none or does not yet hold the administrator
 keys. It never does the work itself, never takes part in a vote, and runs no control or join endpoint: the nodes
 still use the controllers. Its certificate for the operators' API is renewed by the controller that leads,
-as its member certificate is. Under a controller of an earlier release it answers no API, and the log of its serving
+as its member certificate is. Under a controller of an earlier release it answers no API, and the log of its operators'
 program says so once a minute (`the leader is of an earlier release: this member serves no operators' API until the
 leader is updated`):
 update the controllers (see [Updates and changes](changes.md#standbys-answer-the-api)).

@@ -323,13 +323,15 @@ before. Addresses and ports stay as they are. The serving program keeps what nod
 
 **Before you update a controller:**
 
-- **Let image uploads and imports end on the controller that leads.** A platform image, or one of a project of `system`, that
+- **Let image uploads and imports end on every controller**, not only on the one that leads. A platform image, or one of a project of `system`, that
   you uploaded and that is not `ready` yet is lost when that controller is updated: its import fails, and you upload it
   again. Images that are `ready`, and images given by a URL, are not affected.
 - **If you moved the operators' API with `--platform-api` or `--platform-api-tls`**, look at the drop-in of
   `torngat-controller-serve.service`: these two options belong to `torngat-controller-platform.service` now. Write them in a
-  drop-in there before the update, as in [this example](install.md#the-api), on the line
-  `ExecStart=/usr/bin/torngatd platform ...`, and take them out of the other right after the extension. Until they are out of the other, the serving program of
+  drop-in there, as in [this example](install.md#the-api), on the line `ExecStart=/usr/bin/torngatd platform ...`, **after the
+  host image and just before the extension**, and take them out of the other right after the extension. Written earlier, they
+  stop the operators' program of a version that has it and does not know them: it is started again every 2 seconds, and the
+  host image's trial boot is not marked good. Until they are out of the other, the serving program of
   this version refuses to start and says so in its log, and the nodes' connections of that controller are down. Until they are in
   the new one, the operators' API listens on [its default addresses](install.md#the-api).
 - **If a disk is mounted on `/var/lib/torngat-controller-serve/uploads`**, move the mount to
@@ -357,13 +359,20 @@ What else changes:
 - A later host update's trial boot is marked good on a controller or a standby controller only when this program, too,
   has run for 30 seconds without restarting.
 - When a machine runs out of memory, this program is stopped after the customers' program, as the serving program.
-- When a node's membership ends, and at `torngatd member reset`, its directory is emptied too, if it is there.
-- To go back to the previous version, move the two options back to `torngat-controller-serve.service`. Uploads that are not `ready` are
-  lost again. That version does not know this program's directory, which holds the key of a certificate that is valid for up to a year and
-  perhaps uploads: it does not hide it from its other programs and does not empty it when the node's membership ends. Empty it by
-  hand once the previous version runs:
+- When a node's membership ends, and at `torngatd member reset`, its directory is emptied too, if it is there. A disk that you
+  mounted on `uploads` in it, or in the customers' or the serving program's directory, is emptied with it: every file on it is deleted, and it stays mounted.
+- Consoles of instances of `system`'s projects have a limit now: 64 sessions and 16 console outputs at once on a controller, one more is
+  refused. Which node such a console is on is in the log of the serving program only.
+- To go back to the previous version, move the two options back to `torngat-controller-serve.service`, and a disk that you moved to
+  `/var/lib/torngat-controller-platform/uploads` back to where it was. Uploads that are not `ready` are
+  lost again, and the operators' API can be away for about 30 seconds while the programs change places. This program's directory
+  holds the key of a certificate that is valid for up to a year and perhaps uploads. A version from before the operators' program
+  (one without a unit `torngat-controller-platform.service`) does not know it: it does not hide it from its other
+  programs and does not empty it when the node's membership ends. Once the previous version runs, check that the program has ended, then empty the directory by
+  hand. The first command must print nothing; if it prints a process, wait until it has ended:
 
   ```sh
+  pgrep -af 'torngatd platform'
   find /var/lib/torngat-controller-platform -mindepth 1 -delete
   ```
 
@@ -375,7 +384,7 @@ as the user `torngat-tenant`, with its data in `/var/lib/torngat-controller-tena
 
 **Before you update a controller:**
 
-- **Let image uploads and imports end on the controller that leads.** An image that a customer uploaded and that is not
+- **Let image uploads and imports end on every controller**, not only on the one that leads. An image that a customer uploaded and that is not
   `ready` yet is lost when that controller is updated: its import fails, and the customer uploads it again. Images that are
   `ready`, and images given by a URL, are not affected.
 - **If you moved the customers' API with `--api` or `--api-tls`**, look at the drop-in of

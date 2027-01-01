@@ -122,6 +122,58 @@ fn a_serving_wipe_that_cannot_remove_a_part_fails() {
     assert!(data.join("tls/api.key").exists());
 }
 
+/// #571 (fails first: the membership was never `cleared`): a disk mounted on the uploads is emptied,
+/// and its mount point, which cannot be removed, does not fail the wipe. Anything else that is left
+/// does: an empty directory that is no mount point, a mount point with a file left in it, a file. No
+/// mount can be made here: the directory above lets nothing go, and the test says what is mounted.
+#[test]
+fn an_emptied_mount_point_of_the_uploads_does_not_fail_the_wipe() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let data = filled(dir.path());
+    let uploads = data.join("uploads");
+    let mode = |d: &Path, m| {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(&data, 0o500);
+    let kept = uploads.join("0b");
+    mode(&kept, 0o500);
+    let not_empty = remove_or_empty_mount(&uploads, |_| true);
+    mode(&kept, 0o700);
+    assert!(not_empty.is_err() && kept.join("part").exists());
+
+    let no_mount = remove_or_empty_mount(&uploads, |_| false);
+    assert!(no_mount.is_err());
+    assert_eq!(entries(&uploads), 0);
+    remove_or_empty_mount(&uploads, |p| p == uploads).unwrap();
+    assert!(remove_or_empty_mount(&data.join("tls/api.key"), |_| true).is_ok());
+
+    mode(&data, 0o700);
+    std::fs::remove_dir(&uploads).unwrap();
+    std::fs::write(&uploads, "x").unwrap();
+    mode(&data, 0o500);
+    let a_file = remove_or_empty_mount(&uploads, |_| true);
+    mode(&data, 0o700);
+    assert!(a_file.is_err());
+}
+
+/// What the kernel says is mounted, and not a directory in it, a link to it or nothing.
+#[test]
+fn a_mount_point_is_known_by_the_kernel_s_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink("/proc", &link).unwrap();
+    assert!(is_mount_point(Path::new("/proc")));
+    for not in [
+        Path::new("/proc/self"),
+        dir.path(),
+        &link,
+        &dir.path().join("none"),
+    ] {
+        assert!(!is_mount_point(not), "{}", not.display());
+    }
+}
+
 /// The settings of `unit`, in order.
 pub(crate) fn settings(unit: &str) -> Vec<(&str, &str)> {
     unit.lines()

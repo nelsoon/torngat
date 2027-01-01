@@ -1497,7 +1497,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   address; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
   same path and query, and a server verified by the cluster CA as the side's name (`api.torngat`,
   or `platform.torngat` for `/v1/platform/...`). `torngatd tenant` warns when `--api-tls` does not
-  take the peer address at port 8443, and `torngatd serve` when a `--platform-api-tls` given does not at 8444. Reads served by a
+  take the peer address at port 8443, and `torngatd platform` when a `--platform-api-tls` given does not at 8444. Reads served by a
   controller from its own copy come later, group by group, from the same table. A console session
   is sent to the leader in the same way, before the upgrade; a session ends, with close code 1012,
   once its controller no longer leads (`AppState.leader` not `Me`, or `AppState.current` lost after

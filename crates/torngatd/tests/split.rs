@@ -1168,8 +1168,8 @@ fn the_serving_program_ends_when_its_controller_program_is_another_run() {
 
 /// #144 S2-6e, review round 1: a program that serves the API told to stop refuses new connections at
 /// once, answers the API's requests under way, then ends with 0; one that never comes to its end holds
-/// the stop no longer than the servers' grace. Both do so: the operators' program (the serving program
-/// before #571) and the customers'.
+/// the stop no longer than the servers' grace. Both do so: the operators' program (the test's name is
+/// from before #571, when the serving program had this API) and the customers'.
 #[test]
 fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
     let dir = tempfile::tempdir().unwrap();
@@ -1372,7 +1372,8 @@ fn a_serving_program_that_cannot_bind_the_liveness_socket_fails() {
 /// is served: the handshake ends and the request sent with it is answered, on each of the API's
 /// listeners (it was dropped before). Then the program ends with 0. The time given is short
 /// (`STOP_HANDSHAKES`) and a loaded machine may be late: one of several rounds must be answered. So
-/// for the operators' program (the serving program before #571) and for the customers'.
+/// for the operators' program (the test's name is from before #571, when the serving program had this
+/// API) and for the customers'.
 #[test]
 fn the_serving_program_serves_a_handshake_under_way_at_its_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -2887,16 +2888,23 @@ struct Console {
 impl Console {
     /// The session, or why there is none: the answer, or how the connection ended.
     fn open(n: &Node, ca: &[u8], mode: &str) -> Result<Self, String> {
-        let tcp = TcpStream::connect(&n.api.customers).map_err(|e| e.to_string())?;
+        let at = (&n.api.customers, torngat_pki::API_NAME);
+        Self::open_at(at, ca, n.customer.get().map(String::as_str), VM, mode)
+    }
+
+    /// The same of the instance `vm`, at a listener, with the name its server has, and a key.
+    fn open_at(
+        (api, name): (&String, &'static str),
+        ca: &[u8],
+        key: Option<&str>,
+        vm: &str,
+        mode: &str,
+    ) -> Result<Self, String> {
+        let tcp = TcpStream::connect(api).map_err(|e| e.to_string())?;
         tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        let mut ws = common::tls_over(
-            tcp,
-            torngat_pki::API_NAME,
-            ca,
-            n.customer.get().map(String::as_str),
-        );
+        let mut ws = common::tls_over(tcp, name, ca, key);
         let ask = format!(
-            "GET {VM}/console?mode={mode} HTTP/1.1\r\nHost: x\r\n\
+            "GET {vm}/console?mode={mode} HTTP/1.1\r\nHost: x\r\n\
              Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
         );
@@ -3085,6 +3093,48 @@ fn a_console_crosses_the_two_programs() {
     let end = console.end();
     let again = end.as_ref().is_none_or(|(code, _)| *code == 1012);
     assert!(again, "{end:?}");
+}
+
+/// #571: the console of an instance of `system`, asked of the operators' program by an administrator,
+/// crosses to the serving program and its node too: the output, and a session both ways.
+#[test]
+fn a_console_of_the_platform_s_organization_crosses_the_two_programs() {
+    const WEB: &str = "/v1/orgs/system/projects/web/instances";
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let mut serving = n.serve();
+    let _scheduling = n.schedule();
+    n.wait_nodes(&mut serving);
+    let mut operators = n.operators();
+    n.wait_operators(&mut operators);
+    let _worker = Worker::join(&rt, dir.path(), &n, "w1");
+    make(
+        &n,
+        "/v1/orgs/system/projects?project_id=web",
+        serde_json::json!({}),
+    );
+    make_instance(&n, WEB, "vm-0");
+    let vm = format!("{WEB}/vm-0");
+    let got = eventually(&n, &vm, "running", |i| i["status"]["phase"] == "running");
+    let says = format!("console of {}", got["metadata"]["uid"].as_str().unwrap());
+
+    let ask = format!("GET {vm}/consoleOutput HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let got = String::from_utf8_lossy(&n.exchange(ask.as_bytes())).into_owned();
+    assert!(
+        got.starts_with("HTTP/1.1 200 OK") && got.contains(&says),
+        "{got}"
+    );
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    let at = n.operators_apis()[0];
+    let console = Console::open_at(at, &ca, Some(&KEY.0), &vm, "interactive");
+    let mut console = console.unwrap_or_else(|e| panic!("{e}"));
+    console.until_shown(&says);
+    console.types("uname\r");
+    console.until_shown("uname");
 }
 
 /// #571 (fails first: the start failed): a consoles' socket that cannot be bound is said, and the
