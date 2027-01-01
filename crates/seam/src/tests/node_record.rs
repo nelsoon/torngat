@@ -1,5 +1,6 @@
-//! What the serving caller writes of a node's record (#571): on its revision, the status that the node
-//! reports, and nothing else. Both forms of the handle.
+//! What the serving and the scheduling callers write of a node's record (#571): on its revision, the
+//! status that the node reports, or whether the leader hears it, and nothing else. Both forms of the
+//! handle. The write pinned to a lead is with the scheduling caller's tests (`scheduling.rs`).
 
 use std::collections::BTreeSet;
 
@@ -132,9 +133,38 @@ fn status_fields() -> Vec<(&'static str, Value)> {
 /// is refused until somebody names it in the rule, and then here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_serving_caller_writes_these_fields_of_a_node_and_no_other() {
+    let allowed = [
+        "agent_version",
+        "compute",
+        "compute_since",
+        "control_address",
+        "control_protocol",
+        "controller_keys",
+        "controller_refusal",
+        "held_certificate_expire_time",
+        HOST,
+        "inventory",
+        "member_fault",
+        "member_fault_since",
+        "membership",
+        "membership_time",
+        "peer_protocol",
+        "reachability",
+        "runs_controller",
+    ];
+    writes_these_fields_and_no_other(Caller::Serving, &allowed).await;
+}
+
+/// The same of the scheduling caller, whose passes write whether the leader hears the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_scheduling_caller_writes_only_the_reachability_of_a_node() {
+    writes_these_fields_and_no_other(Caller::Scheduling, &["reachability"]).await;
+}
+
+async fn writes_these_fields_and_no_other(caller: Caller, allowed: &[&'static str]) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let (here, over) = forms(&store, Caller::Serving, &Default::default()).await;
+    let (here, over) = forms(&store, caller, &Default::default()).await;
     let was = node("active");
     for seam in [&here, &over.seam] {
         let mut written = BTreeSet::new();
@@ -146,26 +176,7 @@ async fn the_serving_caller_writes_these_fields_of_a_node_and_no_other() {
                 written.insert(field);
             }
         }
-        let allowed = [
-            "agent_version",
-            "compute",
-            "compute_since",
-            "control_address",
-            "control_protocol",
-            "controller_keys",
-            "controller_refusal",
-            "held_certificate_expire_time",
-            HOST,
-            "inventory",
-            "member_fault",
-            "member_fault_since",
-            "membership",
-            "membership_time",
-            "peer_protocol",
-            "reachability",
-            "runs_controller",
-        ];
-        assert_eq!(written, BTreeSet::from(allowed));
+        assert_eq!(written, allowed.iter().copied().collect());
         // A field that this release does not know.
         for part in ["metadata", "spec", "status"] {
             let mut now = was.clone();
@@ -188,9 +199,19 @@ async fn the_serving_caller_writes_these_fields_of_a_node_and_no_other() {
 /// changes any of it, or the node's metadata, is refused. So is one that is no node's record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_serving_caller_changes_nothing_that_an_operator_set_of_a_node() {
+    changes_nothing_that_an_operator_set(Caller::Serving).await;
+}
+
+/// The same of the scheduling caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_scheduling_caller_changes_nothing_that_an_operator_set_of_a_node() {
+    changes_nothing_that_an_operator_set(Caller::Scheduling).await;
+}
+
+async fn changes_nothing_that_an_operator_set(caller: Caller) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let (here, over) = forms(&store, Caller::Serving, &Default::default()).await;
+    let (here, over) = forms(&store, caller, &Default::default()).await;
     let was = node("active");
     let of_spec = [
         json!({"roles": ["compute", "controller"]}),
@@ -232,23 +253,26 @@ async fn the_serving_caller_changes_nothing_that_an_operator_set_of_a_node() {
     store.shutdown().await.unwrap();
 }
 
-/// A node that reports for the first time becomes active, and its phase changes in no other way.
+/// A node that reports for the first time becomes active, and its phase changes in no other way. The
+/// scheduling caller changes it in none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_serving_caller_only_makes_a_node_active() {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let (here, over) = forms(&store, Caller::Serving, &Default::default()).await;
     let phases = ["provisioning", "joining", "active", "decommissioned"];
-    for seam in [&here, &over.seam] {
-        for from in phases {
-            for to in phases {
-                let first = ["provisioning", "joining"].contains(&from) && to == "active";
-                let wrote = may(&store, seam, &node(from), &encoded(&node(to))).await;
-                assert_eq!(wrote, first || from == to, "{from} to {to}");
+    for caller in [Caller::Serving, Caller::Scheduling] {
+        let (here, over) = forms(&store, caller, &Default::default()).await;
+        for seam in [&here, &over.seam] {
+            for from in phases {
+                for to in phases {
+                    let first = ["provisioning", "joining"].contains(&from) && to == "active";
+                    let first = first && caller == Caller::Serving;
+                    let wrote = may(&store, seam, &node(from), &encoded(&node(to))).await;
+                    assert_eq!(wrote, first || from == to, "{caller:?}: {from} to {to}");
+                }
             }
         }
     }
-    drop(over);
     store.shutdown().await.unwrap();
 }
 
@@ -256,9 +280,19 @@ async fn the_serving_caller_only_makes_a_node_active() {
 /// at another one the answer is the store's, and nothing is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_serving_caller_makes_and_removes_no_node() {
+    makes_and_removes_no_node(Caller::Serving).await;
+}
+
+/// The same of the scheduling caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_scheduling_caller_makes_and_removes_no_node() {
+    makes_and_removes_no_node(Caller::Scheduling).await;
+}
+
+async fn makes_and_removes_no_node(caller: Caller) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let (here, over) = forms(&store, Caller::Serving, &Default::default()).await;
+    let (here, over) = forms(&store, caller, &Default::default()).await;
     let value = encoded(&node("active"));
     for seam in [&here, &over.seam] {
         let revision = stored(&store, &node("active")).await;

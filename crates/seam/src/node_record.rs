@@ -1,20 +1,21 @@
-//! The rule on what the serving program ([`Caller::Serving`]) writes of a node's record (#571),
-//! checked by the controller program beside the caller's lists.
+//! The rule on what the serving program ([`Caller::Serving`]) and the scheduling program
+//! ([`Caller::Scheduling`]) write of a node's record (#571), checked by the controller program beside
+//! the caller's lists.
 //!
-//! The members of the store follow the roles and the peer address in that record, and the serving
-//! program is the one that the nodes reach. So it writes of a node what the node reports of itself,
-//! and no more: it makes and removes no node, writes one again only on the revision that it read, and
-//! the record it writes is the one stored with the fields of [`reported`] taken over and a new
-//! `update_time`, byte for byte as this release writes it. The roles, the address, the labels, the
-//! target version and the mark of a removal are the operators' API's.
+//! The members of the store follow the roles and the peer address in that record. So neither makes or
+//! removes a node; each writes one again only on the revision that it read, and the record it writes is
+//! the one stored with a new `update_time` and the fields of the status that are the caller's, byte for
+//! byte as this release writes it: for the serving program what the node reports of itself
+//! ([`reported`]), for the scheduling program whether the leader hears it ([`heard`]). The roles, the
+//! address, the labels, the target version and the mark of a removal are the operators' API's.
 //!
 //! What a node reports is the serving program's word: whether the node said it is not checked here.
 
 use torngat_api::node::{Node, NodePhase, NodeStatus};
 use torngat_store::{Store, StoreError};
 
-use crate::List;
 use crate::customers_write::{On, Written, held};
+use crate::{Caller, List};
 
 /// The nodes' records.
 const NODES: List = List {
@@ -22,14 +23,24 @@ const NODES: List = List {
     but: &[],
 };
 
-/// Checks each of `writes` that is of a node's record, on what is stored at the revision it names: at
-/// another one the answer is that the condition failed, and nothing is sent.
-pub(crate) async fn check(store: &Store, writes: &[Written<'_>]) -> Result<(), StoreError> {
+/// Checks each of `caller`'s `writes` that is of a node's record, on what is stored at the revision it
+/// names: at another one the answer is that the condition failed, and nothing is sent.
+pub(crate) async fn check(
+    caller: Caller,
+    store: &Store,
+    writes: &[Written<'_>],
+) -> Result<(), StoreError> {
+    let status: fn(&NodeStatus, NodeStatus) -> NodeStatus = match caller {
+        Caller::Serving => reported,
+        Caller::Scheduling => heard,
+        // The one writes none (its list), the other all of them.
+        Caller::Tenant | Caller::Platform => return Ok(()),
+    };
     for w in writes.iter().filter(|w| NODES.holds_key(w.key.as_str())) {
         let key = w.key.as_str();
         let refused = |why: &str| {
-            tracing::warn!(key, why, "a write of the serving program was refused");
-            StoreError::Refused(format!("the serving program may not write {key} so: {why}"))
+            tracing::warn!(?caller, key, why, "a write of a node's record was refused");
+            StoreError::Refused(format!("{caller:?} may not write {key} so: {why}"))
         };
         let (Some(value), Some(On::Revision(revision, position))) = (w.value, &w.on) else {
             return Err(refused("condition"));
@@ -38,9 +49,9 @@ pub(crate) async fn check(store: &Store, writes: &[Written<'_>]) -> Result<(), S
         let node = |bytes| serde_json::from_slice::<Node>(bytes).map_err(|_| refused("record"));
         let (mut node, new) = (node(&stored.value)?, node(value)?);
         node.metadata.update_time = new.metadata.update_time;
-        node.status = reported(&node.status, new.status);
+        node.status = status(&node.status, new.status);
         if !serde_json::to_vec(&node).is_ok_and(|may| may == value) {
-            return Err(refused("not what a node reports"));
+            return Err(refused("more than the caller's fields"));
         }
     }
     Ok(())
@@ -87,5 +98,13 @@ fn reported(was: &NodeStatus, now: NodeStatus) -> NodeStatus {
         role_removals: Vec::new(),
         roles: Vec::new(),
         scheduler: None,
+    }
+}
+
+/// The same for the scheduling program: whether the leader hears the node.
+fn heard(was: &NodeStatus, now: NodeStatus) -> NodeStatus {
+    NodeStatus {
+        reachability: now.reachability,
+        ..was.clone()
     }
 }

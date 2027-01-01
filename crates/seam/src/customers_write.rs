@@ -337,16 +337,14 @@ pub(crate) async fn held(
 
 impl Seam {
     /// Checks `writes`, whose keys are on the caller's lists, against the caller's rule: this one for the
-    /// customers' API, [`node_record`]'s for the serving program. The uids of the records they make are
+    /// customers' API, [`node_record`]'s for the serving and the scheduling programs. The uids of the records they make are
     /// spent from here on: the write's answer goes to [`crate::issued::Issued::settle`].
     pub(crate) async fn may_write_records(
         &self,
         h: &Here,
         writes: Vec<Written<'_>>,
     ) -> Result<Spent, StoreError> {
-        if self.caller == Caller::Serving {
-            node_record::check(&h.store, &writes).await?;
-        }
+        node_record::check(self.caller, &h.store, &writes).await?;
         let is_record = |w: &Written<'_>| RECORDS.holds_key(w.key.as_str());
         if self.caller != Caller::Tenant || !writes.iter().any(is_record) {
             return Ok(Spent::default());

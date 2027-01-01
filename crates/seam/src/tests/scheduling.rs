@@ -169,6 +169,37 @@ async fn the_scheduling_caller_reads_and_writes_only_its_lists_in(form: Form) {
     let seam = form.scheduling(&store).await;
     assert_eq!(seam.caller(), Caller::Scheduling);
     for k in under(SCHEDULING_WRITES.allowed) {
+        // A node's record is on the list, and under a rule of its own (#571, `node_record.rs`): written
+        // again as it is, on its revision, and neither made nor removed.
+        if k.as_str().starts_with("platform/nodes/") {
+            let record = serde_json::json!({
+                "metadata": {"name": "x", "scope": Scope::Platform, "uid": Uuid::from_u128(1)},
+                "spec": {"roles": []},
+                "status": {"phase": "active"},
+            });
+            let record: torngat_api::node::Node = serde_json::from_value(record).unwrap();
+            let record = serde_json::to_vec(&record).unwrap();
+            let made = seam.put(k.clone(), record.clone(), Precondition::None);
+            assert!(refused(made.await), "make {k}");
+            let on = store.put(k.clone(), record.clone(), Precondition::None);
+            let on = on.await.unwrap();
+            let on = seam.put(k.clone(), record.clone(), Precondition::Revision(on));
+            let revision = on.await.unwrap_or_else(|e| panic!("put {k}: {e}"));
+            let on = Condition::Revision {
+                key: k.clone(),
+                revision,
+            };
+            let put = Operation::Put {
+                key: k.clone(),
+                value: record,
+            };
+            seam.transact(Transaction::new(vec![on], vec![put]))
+                .await
+                .unwrap_or_else(|e| panic!("transact {k}: {e}"));
+            assert!(refused(seam.delete(k.clone(), Precondition::None).await));
+            store.delete(k.clone(), Precondition::None).await.unwrap();
+            continue;
+        }
         let rev = seam
             .put(k.clone(), b"1".to_vec(), Precondition::None)
             .await
@@ -288,6 +319,71 @@ async fn the_serving_caller_has_no_lead_no_barrier_and_no_pinned_write() {
     assert_eq!(store.get(&placed("s")).await.unwrap(), None);
     drop(over);
     store.shutdown().await.unwrap();
+}
+
+/// A write pinned to the lead is under the rule of a node's record too (#571; `node_record.rs`): of a
+/// node it writes whether the leader hears it, on the record's revision, and no role; it makes and
+/// removes none. Nothing of a refused one is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pinned_write_of_a_node_is_only_of_its_reachability() {
+    let at = || key("platform/nodes/n1");
+    let node = |roles: &[&str], reachability: serde_json::Value| {
+        let node = serde_json::json!({
+            "metadata": {"name": "n1", "scope": Scope::Platform, "uid": Uuid::from_u128(1)},
+            "spec": {"roles": roles},
+            "status": {"phase": "active", "reachability": reachability},
+        });
+        let node: torngat_api::node::Node = serde_json::from_value(node).unwrap();
+        serde_json::to_vec(&node).unwrap()
+    };
+    let none = serde_json::Value::Null;
+    let heard = serde_json::json!({"state": "online", "since": "2026-01-01T00:00:00Z"});
+    for form in [Form::Here, Form::There] {
+        let dir = TempDir::new().unwrap();
+        let store = open(dir.path()).await;
+        let seam = form.scheduling(&store).await;
+        let fence = Fence {
+            run: Run::new(),
+            view: 1,
+        };
+        seam.barrier(fence).await.unwrap();
+        let lead = lead(&seam).await;
+        let was = node(&["compute"], none.clone());
+        let was = store.put(at(), was, Precondition::None).await.unwrap();
+        let on = |revision| Condition::Revision {
+            key: at(),
+            revision,
+        };
+        let put = |value| Operation::Put { key: at(), value };
+        let other = || Operation::Put {
+            key: placed("a"),
+            value: b"1".to_vec(),
+        };
+        let writes = store.op_counts().1;
+        let reached = || put(node(&["compute"], heard.clone()));
+        for (conditions, write) in [
+            (vec![on(was)], put(node(&[], none.clone()))),
+            (
+                vec![on(was)],
+                put(node(&["compute", "controller"], heard.clone())),
+            ),
+            (vec![on(was)], Operation::Delete { key: at() }),
+            (vec![], reached()),
+        ] {
+            let txn = Transaction::new(conditions, vec![other(), write.clone()]);
+            let wrote = seam.transact_in(&lead, fence, txn).await;
+            assert!(refused(wrote), "{form:?}: {write:?}");
+        }
+        assert_eq!(store.op_counts().1, writes, "nothing sent");
+        let txn = Transaction::new(vec![on(was)], vec![other(), reached()]);
+        seam.transact_in(&lead, fence, txn).await.unwrap();
+        // A node that is only a condition, as of a placement, is no write of it.
+        let now = store.get(&at()).await.unwrap().unwrap().revision;
+        let txn = Transaction::new(vec![on(now)], vec![other()]);
+        seam.transact_in(&lead, fence, txn).await.unwrap();
+        drop(seam);
+        store.shutdown().await.unwrap();
+    }
 }
 
 /// Spec test 3 (fails first): a pinned write of view 1, its apply stalled, is in flight when the
