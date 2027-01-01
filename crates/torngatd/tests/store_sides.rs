@@ -216,11 +216,10 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/torngatd/src/promotion.rs", &[Controller]),
     ("crates/torngatd/src/recover.rs", &[Controller]),
     ("crates/torngatd/src/reset.rs", &[Controller]),
-    // The serving program's start (#144 S2-6e), the operators' program's, and the member records that
-    // both read (#571).
+    // The operators' program's start, and the member records that it and the serving program read
+    // (#571).
     ("crates/torngatd/src/known_members.rs", &[Serving]),
     ("crates/torngatd/src/platform.rs", &[Serving]),
-    ("crates/torngatd/src/serve.rs", &[Serving]),
     ("crates/controller/src/boot.rs", &[Controller]),
     ("crates/controller/src/controller_keys.rs", &[Controller]),
     ("crates/controller/src/deletes.rs", &[Scheduling]),
@@ -2492,6 +2491,8 @@ const SERVING_FILES_WITHOUT_SITES: &[&str] = &[
     // The serving code's own value (#144 S2-6a): what the control service and the clean-up of
     // uploads are given, in place of the controller.
     "crates/controller/src/serving.rs",
+    // The serving program's start (#144 S2-6e).
+    "crates/torngatd/src/serve.rs",
     // What the operators' program shares with the customers' (#571) and, on a member without the
     // services, its API's certificate (#144 S2-6e).
     "crates/torngatd/src/api_program.rs",
