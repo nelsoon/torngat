@@ -114,7 +114,8 @@ async fn kept_use(dir: &Path, name: &str) -> Option<VolumeUse> {
 /// Whether the kernel refuses writes to the block device `dev`.
 pub(super) async fn kernel_read_only(dev: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    // Held open meanwhile: a zvol takes its property when it is first opened.
+    // Held open meanwhile: a zvol takes its mode from its property when it is first opened, and keeps
+    // it while it is open.
     let f = tokio::fs::File::open(dev).await?;
     let n = f.metadata().await?.rdev();
     let (major, minor) = (rustix::fs::major(n), rustix::fs::minor(n));

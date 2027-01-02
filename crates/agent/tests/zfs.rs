@@ -526,3 +526,52 @@ async fn a_reader_s_device_is_read_only() {
         .await
         .unwrap();
 }
+
+/// The same while something else opens the pool's devices for a moment again and again, as udev does
+/// after each write and each change of mode: an opening while the mode is being set puts the last one
+/// back until it is closed.
+#[tokio::test]
+#[ignore = "needs root and ZFS"]
+async fn a_device_keeps_to_its_mode_while_others_look_at_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    /// Ends the looking also when the test fails, before the pool goes.
+    struct Looking(
+        std::sync::Arc<AtomicBool>,
+        Option<std::thread::JoinHandle<()>>,
+    );
+    impl Drop for Looking {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            let _ = self.1.take().map(|t| t.join());
+        }
+    }
+
+    let z = Zpool::new();
+    let d = ZfsDriver::new(z.search.path());
+    let p = pool(&z.name, Uuid::now_v7(), Uuid::now_v7());
+    let claim = ClaimPoolRequest { pool: p.clone() };
+    d.claim_pool(claim).await.unwrap();
+    let (end, devices) = (
+        std::sync::Arc::new(AtomicBool::new(false)),
+        format!("/dev/zvol/{}", z.name),
+    );
+    let ended = end.clone();
+    let look = std::thread::spawn(move || {
+        while !ended.load(Ordering::Relaxed) {
+            let open: Vec<_> = std::fs::read_dir(&devices)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| std::fs::File::open(e.path()).ok())
+                .collect();
+            std::thread::sleep(Duration::from_millis(3));
+            drop(open);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    });
+    let _looking = Looking(end, Some(look));
+    for _ in 0..5 {
+        modes::an_attach_keeps_to_its_mode(&d, &p).await;
+    }
+}
