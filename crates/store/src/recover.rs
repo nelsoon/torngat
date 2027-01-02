@@ -242,14 +242,8 @@ impl Opened {
             // Released at once: the log and the database take the same locks when they open.
             Ok(_held) => {}
         }
-        let log_dir = log_dir.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "data directory path is not valid UTF-8",
-            )
-        })?;
         Ok(Self {
-            log: WalLogStore::open(log_dir)?,
+            log: crate::open_log(dir)?,
             sm: StateMachine::open(sm_dir)?,
         })
     }

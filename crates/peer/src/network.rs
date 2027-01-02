@@ -149,7 +149,8 @@ impl PeerConn {
                 | Call::RenewPeer
                 | Call::ControllerKeys
                 | Call::ApiCertificate
-                | Call::Leader => Err(tonic::Status::internal("not a unary Raft call")),
+                | Call::Leader
+                | Call::Customers => Err(tonic::Status::internal("not a unary Raft call")),
             }
         })
         .await

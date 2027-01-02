@@ -176,6 +176,9 @@ const SIDES: &[(&str, &[Side])] = &[
     // The seam's server (S2-5b): the controller program's side of the socket; every store call
     // it makes is a call of the handle it is given (`the_server_holds_no_list_and_no_rule`).
     ("crates/seam/src/server/", &[Controller]),
+    // The calls that another controller passes on, answered as the server does: each store call is one
+    // of the customers' handle (#571).
+    ("crates/seam/src/passed_on.rs", &[Controller]),
     ("crates/seam/src/on_node.rs", &[Api, Op("Node.Remove")]),
     // The write that removes an instance's record (#602): the API's for one on no node, the
     // delete pass's for the others.

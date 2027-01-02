@@ -181,6 +181,34 @@ pub mod peer {
             }
         }
 
+        // Stored values, and the client secret of an identity provider: never shown.
+        impl std::fmt::Debug for CustomersRequest {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("CustomersRequest(<redacted>)")
+            }
+        }
+
+        impl customers_request::Call {
+            /// Its gRPC path on the customers' socket of the seam.
+            pub fn path(&self) -> &'static str {
+                match self {
+                    Self::Put(_) => "/torngat.seam.v1.Store/Put",
+                    Self::Delete(_) => "/torngat.seam.v1.Store/Delete",
+                    Self::Transact(_) => "/torngat.seam.v1.Store/Transact",
+                    Self::UidNew(_) => "/torngat.seam.v1.Operations/UidNew",
+                    Self::ProjectEnd(_) => "/torngat.seam.v1.Operations/ProjectEnd",
+                    Self::QuotaUse(_) => "/torngat.seam.v1.Operations/QuotaUse",
+                    Self::ProviderSealSecret(_) => "/torngat.seam.v1.Operations/ProviderSealSecret",
+                }
+            }
+        }
+
+        impl std::fmt::Debug for customers_request::Call {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Call(<redacted>)")
+            }
+        }
+
         // Zeroed when dropped: the leader builds the message from them last, the member takes
         // them out at once (`std::mem::take`), and what is left of either copy is erased here.
         // (The transport's own buffers and TLS records are not: see docs/SECURITY-NOTES.md.)

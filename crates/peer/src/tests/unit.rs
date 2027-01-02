@@ -296,6 +296,7 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
             Call::ApiCertificate,
         ),
         ("/torngat.peer.v1.Cluster/Leader", Call::Leader),
+        ("/torngat.peer.v1.Customers/PassOn", Call::Customers),
     ] {
         assert_eq!(Call::from_path(path), Some(call));
     }
@@ -314,7 +315,7 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
         .lines()
         .filter(|l| l.trim_start().starts_with("rpc "))
         .count();
-    assert_eq!(rpcs, 11);
+    assert_eq!(rpcs, 12);
 }
 
 /// #144 8c: the API certificate is asked by any member of this replica's membership, voter or

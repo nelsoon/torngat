@@ -28,9 +28,10 @@ this log store.
 Two pieces of glue sit between the two crates.
 
 `raft-log` reads and writes every value through the `codeq::Codec` trait, which openraft types do
-not implement. `src/codec.rs` adds that impl with two wrappers: `MsgPack<T>` for any serde type, and
+not implement. `src/codec.rs` adds that impl with three wrappers: `MsgPack<T>` for any serde type,
+`Payload<T>` for an entry, which remembers its encoded length for the payload cache, and
 `MsgPackVote<C>` for the vote, which additionally needs the `PartialOrd` that `raft_log::Types::Vote`
-requires. Both encode with MessagePack, because a decoder has to stop at the end of one value in a
+requires. All encode with MessagePack, because a decoder has to stop at the end of one value in a
 stream that holds more records after it.
 
 `raft-log` hands a flush to a background worker and returns before the data reaches disk. The worker

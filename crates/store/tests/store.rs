@@ -2450,8 +2450,12 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 53] = [
+    const ALLOWED: [&str; 55] = [
         "crates/store/src/lib.rs",
+        // A customer's transaction that another controller passed on, made on the customers' handle
+        // (#571), and its tests.
+        "crates/seam/src/passed_on.rs",
+        "crates/seam/src/tests/passed_on.rs",
         // What the serving program writes of a node (#571).
         "crates/seam/src/tests/node_record.rs",
         // A session that its browser binds to a key (#558), on the condition that it is as read.
@@ -2605,6 +2609,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/seam/src/tests/api_callers.rs"
             || f == "crates/seam/src/tests/organization_state.rs"
             || f == "crates/seam/src/tests/customers_write.rs"
+            // A customer's transaction that another controller passed on (#571): the tests alone make one.
+            || f == "crates/seam/src/tests/passed_on.rs"
             // What the serving program writes of a node (#571).
             || f == "crates/seam/src/tests/node_record.rs"
             // A put that a quota lets in, on the condition that it had (#145).

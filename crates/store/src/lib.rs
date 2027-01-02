@@ -209,6 +209,41 @@ pub fn default_config() -> Config {
     }
 }
 
+/// Most bytes and records of one file of the log: one that is full is closed, and the purge deletes
+/// a closed file once every entry in it is purged. The entries of the file being written cannot
+/// leave the cache, even once purged, so these bound the memory of the log too. Smaller files cost
+/// one more sync of the directory each, made while the log is locked. A log written with other
+/// limits opens; its last file is closed at the next write if it is over these.
+const LOG_FILE_BYTES: usize = 64 << 20;
+const LOG_FILE_RECORDS: usize = 16 * 1024;
+/// Most bytes (as encoded) and entries of the log kept in memory, those of the file being written
+/// included: only that file's own may go over them. The cache serves what is read just after it is
+/// written: the entries to apply, and those of a follower that keeps up. An entry that left it is
+/// read from its file, as for a follower that is far behind. More entries than Raft keeps after a
+/// snapshot (about 6000 at the next one), and few enough to go through at each write, which a write
+/// of a large entry after many small ones does, with the log locked.
+const LOG_CACHE_BYTES: usize = 64 << 20;
+const LOG_CACHE_ENTRIES: usize = 8 * 1024;
+
+/// Opens (or creates) the log of the replica stored in `dir`, with the limits above.
+fn open_log(dir: &Path) -> std::io::Result<WalLogStore<TypeConfig>> {
+    let dir = dir.join("log");
+    // Both stores must open the same directory: refuse paths that are not valid UTF-8 rather
+    // than letting a lossy conversion point the log somewhere else.
+    let dir = dir.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "data directory path is not valid UTF-8",
+        )
+    })?;
+    let mut config = openraft_log_wal::Config::new(dir);
+    config.wal.chunk_max_size = Some(LOG_FILE_BYTES);
+    config.wal.chunk_max_records = Some(LOG_FILE_RECORDS);
+    config.log_cache_capacity = Some(LOG_CACHE_BYTES);
+    config.log_cache_max_items = Some(LOG_CACHE_ENTRIES);
+    WalLogStore::open_with_config(config)
+}
+
 /// [`default_config`] for a store opened by an offline command that refuses before it writes
 /// (`torngatd set-admin-key`, `new-recovery-code`): leader restore off, so that opening a store
 /// whose vote is this node's, committed (it was the leader of several voters), saves no vote of
@@ -543,16 +578,7 @@ impl Store {
                 .validate()
                 .map_err(|e| StoreError::Raft(e.to_string()))?,
         );
-        // Both stores must open the same directory: refuse paths that are not valid UTF-8 rather
-        // than letting a lossy conversion point the log somewhere else.
-        let log_dir = dir.join("log");
-        let log_dir = log_dir.to_str().ok_or_else(|| {
-            StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "data directory path is not valid UTF-8",
-            ))
-        })?;
-        let log = WalLogStore::<TypeConfig>::open(log_dir)?;
+        let log = open_log(dir)?;
         let sm = sm::StateMachine::open(dir.join("sm"))?;
         let released = Released {
             held: vec![sm.closing(), log.closing()],
@@ -2180,6 +2206,142 @@ mod tests {
         // The bound an append can reach, which the peer transport's message limit must take.
         let max_entry = MAX_VALUE_LEN + key::MAX_KEY_LEN;
         assert!(c.max_payload_entries as usize * max_entry <= 17 * 1024 * 1024);
+    }
+
+    type Entry = openraft::alias::EntryOf<TypeConfig>;
+
+    fn blank(term: u64, index: u64) -> Entry {
+        Entry {
+            log_id: openraft::testing::log_id::<TypeConfig>(term, 1, index),
+            payload: openraft::EntryPayload::Blank,
+        }
+    }
+
+    fn blanks(indexes: std::ops::Range<u64>) -> Vec<Entry> {
+        indexes.map(|i| blank(1, i)).collect()
+    }
+
+    /// Appends `entries` and waits until they are on disk.
+    async fn append(log: &mut WalLogStore<TypeConfig>, entries: Vec<Entry>) {
+        use openraft::storage::{IOFlushed, RaftLogStorage};
+        use openraft::type_config::TypeConfigExt;
+        let (tx, rx) = TypeConfig::oneshot();
+        log.append(entries, IOFlushed::signal(tx)).await.unwrap();
+        rx.await.unwrap().unwrap();
+    }
+
+    async fn close(log: WalLogStore<TypeConfig>) {
+        let released = log.released();
+        drop(log);
+        let _ = released.await;
+    }
+
+    /// `log`, in `dir`, holds `expected` and nothing else, now and once it is opened again.
+    async fn holds(dir: &Path, mut log: WalLogStore<TypeConfig>, expected: Vec<Entry>) {
+        use openraft::RaftLogReader;
+        assert!(log.try_get_log_entries(..).await.unwrap() == expected);
+        close(log).await;
+        let mut log = open_log(dir).unwrap();
+        assert!(log.try_get_log_entries(..).await.unwrap() == expected);
+        close(log).await;
+    }
+
+    fn log_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir.join("log"))
+            .unwrap()
+            .filter(|f| f.as_ref().unwrap().path().extension() == Some("wal".as_ref()))
+            .count()
+    }
+
+    /// More blank entries than one file of the log takes.
+    const MORE_THAN_A_FILE: u64 = LOG_FILE_RECORDS as u64 + 100;
+
+    /// A log written with one large file opens with this store's limits: the file is closed at the
+    /// next write, the log goes on in files of at most [`LOG_FILE_RECORDS`], and every entry reads
+    /// back, those that left the cache from their file.
+    #[tokio::test]
+    async fn a_log_of_one_large_file_opens_and_goes_on_in_smaller_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let large = MORE_THAN_A_FILE;
+        let mut log = WalLogStore::open(dir.join("log").to_str().unwrap()).unwrap();
+        append(&mut log, blanks(0..large)).await;
+        close(log).await;
+        assert_eq!(log_files(dir), 1);
+
+        let mut log = open_log(dir).unwrap();
+        append(&mut log, blanks(large..large + 1)).await;
+        assert_eq!(log_files(dir), 2);
+        append(&mut log, blanks(large + 1..2 * large)).await;
+        assert_eq!(log_files(dir), 3);
+        holds(dir, log, blanks(0..2 * large)).await;
+    }
+
+    /// The log keeps no more in memory than [`LOG_CACHE_ENTRIES`] and [`LOG_CACHE_BYTES`], once
+    /// the files of the older entries are closed.
+    #[tokio::test]
+    async fn the_log_keeps_to_its_limits_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open_log(dir.path()).unwrap();
+        append(&mut log, blanks(0..MORE_THAN_A_FILE)).await;
+        append(&mut log, vec![blank(1, MORE_THAN_A_FILE)]).await;
+        let kept = log.cached_entries().await;
+        assert!(kept <= LOG_CACHE_ENTRIES as u64, "{kept} small entries");
+
+        // Entries of 1 MiB: of an address, as a text is encoded much faster than a value.
+        const MIB: usize = 1 << 20;
+        let large = |index| {
+            let node = Node::new("x".repeat(MIB));
+            let voters = vec![std::collections::BTreeSet::from([1])];
+            let membership =
+                openraft::Membership::new(voters, BTreeMap::from([(1, node)])).unwrap();
+            Entry {
+                payload: openraft::EntryPayload::Membership(membership),
+                ..blank(1, index)
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open_log(dir.path()).unwrap();
+        let limit = (LOG_CACHE_BYTES / MIB) as u64;
+        for i in 0..2 * limit + 2 {
+            append(&mut log, vec![large(i)]).await;
+        }
+        let kept = log.cached_entries().await;
+        assert!(kept <= limit, "{kept} entries of 1 MiB");
+    }
+
+    /// A purge past the first file deletes it, and the log opens without it.
+    #[tokio::test]
+    async fn a_log_opens_after_a_purge_deleted_a_file() {
+        use openraft::storage::RaftLogStorage;
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (purged, end) = (LOG_FILE_RECORDS as u64 + 10, MORE_THAN_A_FILE);
+        let mut log = open_log(dir).unwrap();
+        append(&mut log, blanks(0..end)).await;
+        assert_eq!(log_files(dir), 2);
+        log.purge(blank(1, purged).log_id).await.unwrap();
+        holds(dir, log, blanks(purged + 1..end)).await;
+        assert_eq!(log_files(dir), 1);
+        let state = open_log(dir).unwrap().get_log_state().await.unwrap();
+        assert_eq!(state.last_purged_log_id, Some(blank(1, purged).log_id));
+        assert_eq!(state.last_log_id, Some(blank(1, end - 1).log_id));
+    }
+
+    /// A truncation back into a closed file, then entries of a later term in the place of those
+    /// dropped: the log holds the later ones, also once it is opened again.
+    #[tokio::test]
+    async fn a_log_opens_after_a_truncation_into_a_closed_file() {
+        use openraft::storage::RaftLogStorage;
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut log = open_log(dir).unwrap();
+        append(&mut log, blanks(0..MORE_THAN_A_FILE)).await;
+        assert_eq!(log_files(dir), 2);
+        log.truncate_after(Some(blank(1, 99).log_id)).await.unwrap();
+        let later: Vec<_> = (100..300).map(|i| blank(2, i)).collect();
+        append(&mut log, later.clone()).await;
+        holds(dir, log, [blanks(0..100), later].concat()).await;
     }
 
     /// The offline settings are the replicas' with leader restore off, and no other change.

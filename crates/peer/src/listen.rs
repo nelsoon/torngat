@@ -1,5 +1,5 @@
-//! The peer listener: TLS 1.3 with the member's peer certificate, then the `Peer` and `Cluster`
-//! services behind the authorization of every call ([`crate::auth`]).
+//! The peer listener: TLS 1.3 with the member's peer certificate, then the Raft, `Cluster`
+//! and `Customers` services behind the authorization of every call ([`crate::auth`]).
 //!
 //! Before TLS: a connection is taken only from the address of a member that is not removed (the
 //! listener's key, the member key, a file, since #144 S1-3; a TPM key if #223 puts it back in
@@ -59,17 +59,19 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::server::TlsStream;
 use torngat_pki::PeerCert;
 use torngat_proto::peer::v1::cluster_server::ClusterServer;
+use torngat_proto::peer::v1::customers_server::CustomersServer;
 use torngat_proto::peer::v1::election_server::ElectionServer;
 use torngat_proto::peer::v1::replication_server::ReplicationServer;
 use torngat_proto::peer::v1::snapshot_server::SnapshotServer;
 
 use crate::auth::{Authority, Gate, Keeps, Refusal, Source};
 use crate::conn::{Connections, Counted};
+use crate::customers::CustomersService;
 use crate::service::{Answers, ClusterService, PeerService};
 use crate::{
     KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, Limits, LogLimit, MAX_CLUSTER_MESSAGE_BYTES,
-    MAX_ELECTION_MESSAGE_BYTES, MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS,
-    MAX_PENDING_ACCEPT_RESETS, MAX_REPLY_BYTES, SNAPSHOT_HEAD_ROOM, Who,
+    MAX_CUSTOMERS_MESSAGE_BYTES, MAX_ELECTION_MESSAGE_BYTES, MAX_HEADER_LIST_BYTES,
+    MAX_LOCAL_ERROR_RESETS, MAX_PENDING_ACCEPT_RESETS, MAX_REPLY_BYTES, SNAPSHOT_HEAD_ROOM, Who,
 };
 
 /// Resumable sessions the listener keeps: a few per member.
@@ -150,6 +152,7 @@ pub struct PeerListener {
     limits: Limits,
     stats: Arc<Stats>,
     answers: Answers,
+    customers: Option<crate::customers::Answerer>,
 }
 
 impl std::fmt::Debug for PeerListener {
@@ -163,6 +166,7 @@ impl std::fmt::Debug for PeerListener {
             .field("keys", &a.keys.is_some())
             .field("api", &a.api.is_some())
             .field("leader", &a.leader.is_some())
+            .field("customers", &self.customers.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -176,6 +180,7 @@ impl PeerListener {
             limits: Limits::DEFAULT,
             stats: Arc::default(),
             answers: Answers::default(),
+            customers: None,
         }
     }
 
@@ -211,6 +216,13 @@ impl PeerListener {
     /// without it the call is refused as unknown, which counts for no one.
     pub fn with_leader(mut self, naming: crate::leader::Naming) -> Self {
         self.answers.leader = Some(naming);
+        self
+    }
+
+    /// Answers the customers' calls that another controller passes on with `answerer` (a voter's
+    /// listener); without it the call is refused as unknown.
+    pub fn with_customers(mut self, answerer: crate::customers::Answerer) -> Self {
+        self.customers = Some(answerer);
         self
     }
 
@@ -253,6 +265,13 @@ impl PeerListener {
         ))
         .max_decoding_message_size(MAX_CLUSTER_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_REPLY_BYTES);
+        let customers = CustomersServer::new(CustomersService::new(
+            self.authority.clone(),
+            self.stats.clone(),
+            self.customers,
+        ))
+        .max_decoding_message_size(MAX_CUSTOMERS_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_REPLY_BYTES);
         // tonic closes gracefully at the age only when no grace is set, and with a grace only
         // forcefully, at the age and the grace (tonic 0.14.10, `connection_timeout_future`): the
         // graceful close is tonic's, the forced one this listener's check ([`check_connections`]).
@@ -260,7 +279,7 @@ impl PeerListener {
         let conns = incoming(listener, config, limits, age, self.authority, self.stats);
         http2_limits(tonic::transport::Server::builder())
             .max_connection_age(age)
-            .max_concurrent_streams(limits.streams_per_connection)
+            .max_concurrent_streams(limits.streams())
             .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
             .layer(gate)
@@ -268,6 +287,7 @@ impl PeerListener {
             .add_service(snapshot)
             .add_service(election)
             .add_service(cluster)
+            .add_service(customers)
             .serve_with_incoming_shutdown(conns, shutdown)
             .await?;
         Ok(())

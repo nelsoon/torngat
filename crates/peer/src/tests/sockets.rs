@@ -798,10 +798,41 @@ async fn a_snapshot_transfer_is_bounded_in_time() {
     );
 }
 
+/// A member's dialer makes at most as many calls at once on a connection as the other's listener
+/// takes of it: a ninth waits there until one of the eight ended, and is not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ninth_call_on_a_dialer_s_connection_waits() {
+    use torngat_proto::peer::v1::SnapshotChunk;
+    use torngat_proto::peer::v1::snapshot_client::SnapshotClient;
+    let mut c = solo(Limits::DEFAULT).await;
+    let ch = c.dialer(2).channel(1).unwrap();
+    let mut eight = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT_PER_MEMBER {
+        let mut client = SnapshotClient::new(ch.clone());
+        eight.push(tokio::spawn(async move {
+            let nothing = futures::stream::pending::<SnapshotChunk>();
+            client.install_snapshot(nothing).await
+        }));
+    }
+    let stats = c.stats(1);
+    let n = MAX_IN_FLIGHT_PER_MEMBER as u64;
+    until("the eight", || get(&stats.admitted_calls) == n).await;
+    let ninth = ask_read_index(ch, envelope(&c.uid, 2, 1));
+    tokio::pin!(ninth);
+    let waits = tokio::time::timeout(Duration::from_millis(500), &mut ninth).await;
+    assert!(waits.is_err(), "{waits:?}");
+    eight.pop().unwrap().abort();
+    let ninth = tokio::time::timeout(Duration::from_secs(10), ninth).await;
+    authorized(ninth.expect("it waits on"));
+    assert_eq!(get(&stats.refused_calls), 0);
+    eight.iter().for_each(|call| call.abort());
+}
+
 /// [`MAX_IN_FLIGHT_PER_MEMBER`] calls of one member are in progress at once over its
-/// connections (here eight snapshot transfers that send nothing, on one connection, whose own
-/// limit is as many streams); one more, on another connection, is refused; once they end, it is
-/// taken.
+/// connections (here eight snapshot transfers that send nothing, on one connection, which has
+/// streams for more: [`Limits::streams`]); one more, on another connection, is refused; once they
+/// end, it is taken. A member's dialer keeps a ninth on one connection to itself meanwhile
+/// (`a_ninth_call_on_a_dialer_s_connection_waits`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_in_progress_per_member_are_capped_at_n() {
     let c = solo(Limits::DEFAULT).await;
