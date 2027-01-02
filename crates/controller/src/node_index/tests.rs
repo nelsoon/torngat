@@ -1406,7 +1406,7 @@ pub(crate) fn record(allocations: &[(&str, Uuid)]) -> Vec<u8> {
 
 /// A change that leaves what nodes get as it was wakes no one: a network's or provider network's
 /// addresses given to instances (in the provider network's record; in its object, where they are
-/// no longer read), the same volume type or settings written again. A change of a provider
+/// no longer read), a network's labels, the same volume type or settings written again. A change of a provider
 /// network's record that gives or takes a node's own egress address wakes that node only; a
 /// change to what nodes get of the provider network wakes them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1476,6 +1476,12 @@ async fn changes_nodes_do_not_get_wake_no_one() {
     };
     put(nkey.clone(), net(uid(5))).await.unwrap();
     expect(&mut w, [false; 3], "a network's addresses").await;
+    let mut labelled: Value = serde_json::from_slice(&net(uid(5))).unwrap();
+    labelled["metadata"]["labels"] = json!({"team": "a"});
+    put(nkey.clone(), serde_json::to_vec(&labelled).unwrap())
+        .await
+        .unwrap();
+    expect(&mut w, [false; 3], "a network's labels").await;
     put(
         rkey.clone(),
         record(&[("203.0.113.10", uid(10)), ("203.0.113.11", uid(5))]),
