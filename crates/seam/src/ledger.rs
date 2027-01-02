@@ -63,7 +63,7 @@ const BUILD_WITHIN: Duration = Duration::from_secs(120);
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 
 /// The most questions of the customers' API at once.
-const CUSTOMERS: usize = 8;
+pub(crate) const CUSTOMERS: usize = 8;
 
 /// The questions queued for the task.
 const ASKED: usize = 256;

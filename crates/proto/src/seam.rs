@@ -291,8 +291,113 @@ where
     }
 }
 
+/// The entries of a list of conditions or of operations that are kept while it is decoded, but one
+/// (`torngat_store::MAX_CONDITIONS`, `MAX_OPERATIONS`; equal, tested in `torngat_seam`).
+pub const MAX_ENTRIES: usize = 16;
+
 pub mod v1 {
+    use prost::bytes::{Buf, BufMut};
+    use prost::encoding::{DecodeContext, WireType, message, skip_field, uint32};
+    use prost::{DecodeError, Message};
+
     tonic::include_proto!("torngat.seam.v1");
+
+    /// Takes one more entry of a list. An entry can be 2 bytes on the wire and some 50 in memory, so a
+    /// list is bounded while it is decoded: past [`super::MAX_ENTRIES`] and one it is read over. The
+    /// one too many is what has the whole refused, by the store's own rule or the seam's on a proof:
+    /// nothing is done with a list that was cut.
+    fn entry<M: Message + Default>(
+        entries: &mut Vec<M>,
+        (tag, wire_type): (u32, WireType),
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError> {
+        if entries.len() > super::MAX_ENTRIES {
+            return skip_field(wire_type, tag, buf, ctx);
+        }
+        message::merge_repeated(wire_type, entries, buf, ctx)
+    }
+
+    /// `Transaction` of `seam.proto`, its lists bounded while they are decoded ([`super::MAX_ENTRIES`]).
+    #[derive(Debug, Clone, PartialEq, Default)]
+    pub struct Transaction {
+        /// The store's transaction format version, as the caller made it.
+        pub version: u32,
+        pub conditions: Vec<Condition>,
+        pub operations: Vec<Operation>,
+    }
+
+    impl Message for Transaction {
+        fn encode_raw(&self, buf: &mut impl BufMut) {
+            if self.version != 0 {
+                uint32::encode(1, &self.version, buf);
+            }
+            message::encode_repeated(2, &self.conditions, buf);
+            message::encode_repeated(3, &self.operations, buf);
+        }
+
+        fn merge_field(
+            &mut self,
+            tag: u32,
+            wire_type: WireType,
+            buf: &mut impl Buf,
+            ctx: DecodeContext,
+        ) -> Result<(), DecodeError> {
+            match tag {
+                1 => uint32::merge(wire_type, &mut self.version, buf, ctx),
+                2 => entry(&mut self.conditions, (tag, wire_type), buf, ctx),
+                3 => entry(&mut self.operations, (tag, wire_type), buf, ctx),
+                _ => skip_field(wire_type, tag, buf, ctx),
+            }
+        }
+
+        fn encoded_len(&self) -> usize {
+            let version = match self.version {
+                0 => 0,
+                v => uint32::encoded_len(1, &v),
+            };
+            version
+                + message::encoded_len_repeated(2, &self.conditions)
+                + message::encoded_len_repeated(3, &self.operations)
+        }
+
+        fn clear(&mut self) {
+            *self = Self::default();
+        }
+    }
+
+    /// `Proof` of `seam.proto`, its list bounded likewise.
+    #[derive(Debug, Clone, PartialEq, Default)]
+    pub struct Proof {
+        pub conditions: Vec<Condition>,
+    }
+
+    impl Message for Proof {
+        fn encode_raw(&self, buf: &mut impl BufMut) {
+            message::encode_repeated(1, &self.conditions, buf);
+        }
+
+        fn merge_field(
+            &mut self,
+            tag: u32,
+            wire_type: WireType,
+            buf: &mut impl Buf,
+            ctx: DecodeContext,
+        ) -> Result<(), DecodeError> {
+            match tag {
+                1 => entry(&mut self.conditions, (tag, wire_type), buf, ctx),
+                _ => skip_field(wire_type, tag, buf, ctx),
+            }
+        }
+
+        fn encoded_len(&self) -> usize {
+            message::encoded_len_repeated(1, &self.conditions)
+        }
+
+        fn clear(&mut self) {
+            self.conditions.clear();
+        }
+    }
 
     /// Messages that carry a stored value, a secret a node sent, a TPM's challenge, a volume's
     /// key, a provider's client secret or a backup's bytes: their `Debug` shows their name only.

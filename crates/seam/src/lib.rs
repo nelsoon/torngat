@@ -66,6 +66,7 @@ mod node_record;
 mod on_node;
 pub mod operations;
 mod organization_state;
+pub mod passed_on;
 mod platform_images;
 pub mod project_key;
 pub mod provider_secret;
@@ -859,6 +860,17 @@ impl Seam {
             h.platform = None;
             h.backup = None;
             seam.caller = Caller::Tenant;
+        }
+        seam
+    }
+
+    /// [`Seam::for_customers`] for the calls that one other controller passes on ([`passed_on`]): with
+    /// uids of its own ([`issued`]), so that one given through a controller is good through it alone.
+    /// The quotas' counts are those of the handle this is made from: one for all.
+    fn for_customers_elsewhere(&self) -> Self {
+        let mut seam = self.for_customers();
+        if let Some(h) = seam.here_mut() {
+            h.issued = Arc::default();
         }
         seam
     }

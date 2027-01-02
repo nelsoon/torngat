@@ -1744,6 +1744,7 @@ async fn a_controller_member_removed_while_stopped_is_held_without_evidence_and_
     // Its replica's leaders watched for the leave guard, as `run_controller` does.
     guard.follow(opened.wired.clone());
     let reports = crate::program::Reports::default();
+    let passed_on = Default::default();
     let started = crate::start_services(
         d,
         &cfg.name,
@@ -1753,6 +1754,7 @@ async fn a_controller_member_removed_while_stopped_is_held_without_evidence_and_
         (
             &crate::seam_sockets::SeamAt::Test(d.join("seam")),
             torngat_seam::server::Program::new(torngat_seam::Mode::Services),
+            &passed_on,
         ),
     )
     .await;

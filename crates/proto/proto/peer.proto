@@ -15,6 +15,9 @@ syntax = "proto3";
 
 package torngat.peer.v1;
 
+// The calls of the customers' API, as the seam's socket takes them (`CustomersRequest` alone).
+import "seam.proto";
+
 // Who a message is from and for.
 message Envelope {
   // The peer protocol number of this message. A member supports its own number and the previous
@@ -240,4 +243,46 @@ service Cluster {
   rpc TakeControllerKeys(ControllerKeysRequest) returns (ControllerKeysReply);
   rpc IssueApiCertificate(ApiCertificateRequest) returns (ApiCertificateReply);
   rpc Leader(LeaderRequest) returns (LeaderReply);
+}
+
+// A call of the customers' API that only the leader can answer, passed on by a controller that
+// does not lead (#571). Only a voter whose record is a controller's may make it. The leader answers
+// it as it answers its own customers' socket: under the customers' caller's lists and rules, by the
+// same code. It passes nothing on: when it does not lead, the answer inside says so (`NotLeader`).
+// Added after protocol 1's first release, in the same number: a member that does not know it
+// refuses it as an unknown call (`UNIMPLEMENTED`), and nothing was done.
+//
+// Never logged whole: a call carries stored values, and one of them a client secret.
+message CustomersRequest {
+  Envelope envelope = 1;
+  // The seam's protocol number of the sender (`SEAM_PROTOCOL`), whose messages the call below is
+  // made of. Another than the receiver's is refused (`FAILED_PRECONDITION`): nothing was done.
+  uint32 seam_protocol = 2;
+  // The seven calls that are passed on, and no other.
+  oneof call {
+    torngat.seam.v1.PutRequest put = 3;
+    torngat.seam.v1.DeleteRequest delete = 4;
+    torngat.seam.v1.TransactRequest transact = 5;
+    torngat.seam.v1.UidNewRequest uid_new = 6;
+    torngat.seam.v1.ProjectEndRequest project_end = 7;
+    torngat.seam.v1.QuotaUseRequest quota_use = 8;
+    torngat.seam.v1.ProviderSealSecretRequest provider_seal_secret = 9;
+  }
+}
+message CustomersReply {
+  Envelope envelope = 1;
+  oneof answer {
+    // Of `put`, `delete` and `transact`.
+    torngat.seam.v1.WriteAnswer written = 2;
+    torngat.seam.v1.UidNewAnswer uid = 3;
+    // Of `project_end` and `provider_seal_secret`.
+    torngat.seam.v1.OpAnswer done = 4;
+    torngat.seam.v1.QuotaUseAnswer quota = 5;
+  }
+}
+
+// What a controller passes on to the leader for the customers' API: a service of its own, for its
+// own bound on the size of a message (a write is up to 1 MiB).
+service Customers {
+  rpc PassOn(CustomersRequest) returns (CustomersReply);
 }

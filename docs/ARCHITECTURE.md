@@ -2141,7 +2141,11 @@ instance's link cleared (one transaction).
   (`Replication`: appends; `Snapshot`: snapshots in chunks, with their length and SHA-256;
   `Election`: votes, pre-votes, leader hand-over), and the `Cluster` service gives a read index
   to a member that is not the leader and takes `Recovered`, the meeting rule's call (below), from a
-  recorded controller voter. Each message has an envelope (peer protocol number, cluster
+  recorded controller voter. A service of its own, `Customers`, takes `PassOn` from a recorded controller
+  voter: a call of the customers' API that only the leader can answer (#571, `crates/peer/src/customers.rs`).
+  It has its own places, 64 a member, and its sender a connection of its own; the sender sends one again once,
+  and only when nothing of it was done. The leader answers it as its own customers' socket does
+  (`crates/seam/src/passed_on.rs`). No program sends one yet. Each message has an envelope (peer protocol number, cluster
   uid, sender and receiver Raft ids); bodies are openraft's types in MessagePack. A member
   supports its own protocol number and the previous one, answers in the request's, and sends in
   the cluster's active number, which follows the cluster level (below). Before TLS the listener takes only
@@ -3238,6 +3242,10 @@ the scheduler's state, which are the operators'.
 - *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the others
   once the controller's services run, under the customers' lists (`Seam::for_customers`: `Caller::Tenant`, without the
   backup and `Volume.Key`). A member without the services has none, and the program waits for good.
+- *The calls that another controller passes on* (`Customers.PassOn`, #571) the controller program answers under the same
+  lists, by the same functions (`torngat_seam::passed_on::Answers`), while its services run (`Desk`): seven calls, the
+  writes and those that only the leader can answer, each other controller with a set of uids of its own. A member that does not
+  lead answers that it does not, and passes nothing on. Nothing sends such a call yet.
 - *Its finished uploads*, those of projects' images, it serves to the serving program (the local channel, above), and it removes from
   its own `uploads/` those that no project's image takes any more, as the operators' program does from its own
   (`uploads::run_for_projects` reads `images/orgs` alone: its list holds no platform image). The socket's directory

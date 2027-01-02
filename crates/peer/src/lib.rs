@@ -35,6 +35,9 @@
 //!   follow (`Cluster.Leader`), and takes one its records do not hold only when a majority of them
 //!   name it (#141); a joining member with no data asks only the leader it was named, and takes
 //!   the one that leader names for its first data (#404).
+//! - [`customers`]: a call of the customers' API that only the leader can answer, passed on to it by
+//!   a controller that votes (`Customers.PassOn`, #571): a class of its own on the gate
+//!   ([`MAX_CUSTOMERS_PER_MEMBER`]) and a connection of its own on the dialer.
 //!
 //! **Protocol numbers.** A member supports its own number and the previous one
 //! ([`Protocol`]): it accepts a request in either and answers in the request's number, and it
@@ -68,18 +71,23 @@
 //!   first message, at most [`MAX_SNAPSHOT_CHUNK_BYTES`] + 64 KiB, and its copy, and decodes its
 //!   head (a vote and a bounded membership) only once it holds the listener's one receiving slot.
 //!   With 3 appends, the other 5 add at most 5 × 2 × (1 MiB + 64 KiB), under 11 MiB.
+//! - Its customers' calls ([`MAX_CUSTOMERS_PER_MEMBER`], 64): a message of at most
+//!   [`MAX_CUSTOMERS_MESSAGE_BYTES`] and its copy each: 64 × 2 × 1.07 MiB, about 136 MiB. The copy
+//!   is no larger than the message but for some kilobytes: the lists of a transaction or a proof are
+//!   bounded while they are decoded ([`torngat_proto::seam::MAX_ENTRIES`]), and every other field is
+//!   text or bytes of the message's own size.
 //! - Its connections ([`MAX_CONNECTIONS_PER_MEMBER`], 8): HTTP/2 (hyper's defaults, which tonic
-//!   keeps) holds per connection at most its 1 MiB receive window, the headers of its 8 streams
-//!   ([`MAX_HEADER_LIST_BYTES`] each: 128 KiB) and its answers waiting to be sent (8 of at most
-//!   [`MAX_REPLY_BYTES`]: 512 KiB): about 1.7 MiB, 13 MiB for 8 connections.
-//! - So about 432 MiB per member, of which the connections' share counts against the listener's
-//!   [`MAX_CONNECTIONS`] (64 in all, about 105 MiB).
+//!   keeps) holds per connection at most its 1 MiB receive window, the headers of its 72 streams
+//!   ([`Limits::streams`]; [`MAX_HEADER_LIST_BYTES`] each: 1.1 MiB) and its answers waiting to be
+//!   sent (72 of at most [`MAX_REPLY_BYTES`]: 4.5 MiB): about 6.6 MiB, 53 MiB for 8 connections.
+//! - So about 608 MiB per member, of which the connections' share counts against the listener's
+//!   [`MAX_CONNECTIONS`] (64 in all, about 424 MiB).
 //! - One snapshot per listener ([`MAX_SNAPSHOTS_RECEIVING`]): its data, allocated once at its
 //!   declared length, at most [`MAX_SNAPSHOT_BYTES`] (256 MiB), and one chunk's message and copy
 //!   (about 2 MiB); then the store keeps these bytes (it saves them as its own snapshot) while it
 //!   decodes every key into a map: that map's size is not derived here.
-//! - So a listener with `m` members holds at most about `m` × 419 MiB, plus 1.7 MiB for each of
-//!   its connections (at most 105 MiB), plus 258 MiB, plus what the store builds from a snapshot.
+//! - So a listener with `m` members holds at most about `m` × 555 MiB, plus 6.6 MiB for each of
+//!   its connections (at most 424 MiB), plus 258 MiB, plus what the store builds from a snapshot.
 //!
 //! - [`wired::Wired`]: a member's store with this transport as its Raft network and its own
 //!   records as its member list, as `torngatd` runs it.
@@ -90,6 +98,7 @@ pub mod api_cert;
 pub mod append;
 pub mod auth;
 mod conn;
+pub mod customers;
 pub mod dial;
 pub mod keys;
 pub mod leader;
@@ -224,6 +233,9 @@ pub const MAX_ELECTION_MESSAGE_BYTES: usize = 64 << 10;
 /// The largest message the `Cluster` service decodes: a read index request is under 100 bytes, a
 /// CSR of a P-256 key (a peer renewal, an API certificate) a few hundred.
 pub const MAX_CLUSTER_MESSAGE_BYTES: usize = 4 << 10;
+/// The largest message the `Customers` service decodes: the seam's largest of the calls passed on (a
+/// write of the store's 1 MiB with its keys and framing), and room for the envelope.
+pub const MAX_CUSTOMERS_MESSAGE_BYTES: usize = (1 << 20) + (65 << 10);
 /// The largest answer a dialer decodes: Raft's answers and a read index are small (a vote, a log
 /// id, a conflict hint).
 pub const MAX_REPLY_BYTES: usize = 64 << 10;
@@ -260,15 +272,25 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Calls of one member in progress at once on this listener, over all its connections.
 pub const MAX_IN_FLIGHT_PER_MEMBER: usize = 8;
+/// Customers' calls of one member in progress at once on this listener, over all its connections and
+/// apart from [`MAX_IN_FLIGHT_PER_MEMBER`]; also how many a controller passes on at once. A starting
+/// judgement: a lab run sets it.
+pub const MAX_CUSTOMERS_PER_MEMBER: usize = 64;
+/// How long a customers' call passed on may take in all, its second sending too: as a write in the
+/// leader's own store.
+pub const PASS_ON_WITHIN: Duration = torngat_store::WRITE_TIMEOUT;
 /// Appends of one member in progress at once on this listener: a leader's replication stream and
 /// its heartbeats to one replica, which openraft runs side by side (each stream sends its appends
 /// one after the other), and one more for a stream replaced while its last append is answered.
 pub const MAX_APPENDS_PER_MEMBER: usize = 3;
-/// Established connections of one member on this listener (a dialer keeps one per member).
+/// Established connections of one member on this listener (a dialer keeps one per member, and one
+/// more for the customers' calls it passes on).
 pub const MAX_CONNECTIONS_PER_MEMBER: usize = 8;
 /// Established connections on this listener, all members together.
 pub const MAX_CONNECTIONS: usize = 64;
-/// HTTP/2 streams at once on one connection to the peer listener (design §2.9).
+/// HTTP/2 streams at once on one connection to the peer listener (design §2.9), beside those of
+/// customers' calls: a connection may open as many as both together
+/// ([`Limits::streams`]), as HTTP/2 has one number for all.
 pub const MAX_STREAMS_PER_CONNECTION: u32 = 8;
 /// HTTP/2's bounds on one connection, the same for the seam's server (`torngat_proto::http2`).
 pub use torngat_proto::http2::{
@@ -313,7 +335,10 @@ pub const CONNECTION_AGE_GRACE: Duration = Duration::from_secs(90);
 pub const REMOVED_GRACE: Duration = Duration::from_secs(60);
 /// TLS handshakes in progress at once on the peer listener from the address of a current member,
 /// which no other address can take: an honest member has at most a kept connection, its
-/// replacement, a probe and one meeting call in a handshake at once. In all, at most this for each
+/// replacement, a probe and one meeting call in a handshake at once. One that passes on customers'
+/// calls has a second kept connection, with its replacement. The fifth at once is closed, whichever it
+/// is, one for Raft's calls too, and is made again at the next call; a customers' call that it was for
+/// was not made, and is sent once more. In all, at most this for each
 /// current member's address and [`MAX_HANDSHAKES_SHARED`], each on a blocking thread (#205 item 8a,
 /// P205-Q7 a; 205-C, owner's decision Q476 b).
 pub const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
@@ -349,7 +374,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// nothing takes a call given up out of the queue, so its message stays in memory: these and the
 /// one waiting for the connection, 3 in all, whatever the handshake takes. Another call waits for
 /// a place, holding its own message, until its own limit. Once the connection is up the queue is
-/// emptied as it fills, those given up unsent, so a place is never waited for as long as an answer.
+/// emptied as it fills, those given up unsent, so a place is never waited for as long as an answer,
+/// but behind [`MAX_IN_FLIGHT_PER_MEMBER`] calls in progress on it: a further one waits for one of
+/// those to end.
 pub const MAX_CALLS_QUEUED: usize = 2;
 /// HTTP/2 keepalive of a connection between members, the same as the seam's
 /// (`torngat_proto::http2`): a dead member is noticed well within an election timeout.
@@ -368,6 +395,7 @@ pub struct Limits {
     pub request_timeout: Duration,
     pub in_flight_per_member: usize,
     pub appends_per_member: usize,
+    pub customers_per_member: usize,
     pub connections_per_member: usize,
     pub connections: usize,
     pub streams_per_connection: u32,
@@ -395,6 +423,7 @@ impl Limits {
         request_timeout: REQUEST_TIMEOUT,
         in_flight_per_member: MAX_IN_FLIGHT_PER_MEMBER,
         appends_per_member: MAX_APPENDS_PER_MEMBER,
+        customers_per_member: MAX_CUSTOMERS_PER_MEMBER,
         connections_per_member: MAX_CONNECTIONS_PER_MEMBER,
         connections: MAX_CONNECTIONS,
         streams_per_connection: MAX_STREAMS_PER_CONNECTION,
@@ -407,6 +436,13 @@ impl Limits {
         removed_grace: REMOVED_GRACE,
         term_jump: MAX_TERM_JUMP,
     };
+
+    /// The HTTP/2 streams one connection may open at once: room for every customers' call beside the
+    /// others', so that the gate refuses one too many at once instead of HTTP/2 holding back any.
+    pub fn streams(&self) -> u32 {
+        let customers = u32::try_from(self.customers_per_member).unwrap_or(u32::MAX);
+        self.streams_per_connection.saturating_add(customers)
+    }
 
     /// How long a snapshot transfer of `len` bytes may take in all.
     pub fn snapshot_time(&self, len: usize) -> Duration {

@@ -7,6 +7,7 @@
 mod api_cert;
 mod append;
 mod cluster;
+mod customers;
 mod hand_over;
 mod handshakes;
 mod keys;
@@ -287,6 +288,9 @@ pub(crate) struct Cluster {
     pub introductions: Arc<crate::leader::Introductions>,
     /// The answer to `Cluster.Leader` of the listeners started from now on (none: they refuse it).
     pub leader: Option<crate::leader::Naming>,
+    /// What each member's listener, started from now on, answers customers' calls with (without one
+    /// it refuses them).
+    pub customers: BTreeMap<NodeId, crate::customers::Answerer>,
 }
 
 impl Cluster {
@@ -311,6 +315,7 @@ impl Cluster {
             formers: false,
             introductions: Arc::default(),
             leader: None,
+            customers: BTreeMap::new(),
         }
     }
 
@@ -444,6 +449,9 @@ impl Cluster {
         }
         if let Some(n) = self.leader.clone() {
             listener = listener.with_leader(n);
+        }
+        if let Some(a) = self.customers.get(&id) {
+            listener = listener.with_customers(a.clone());
         }
         let stats = listener.stats();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

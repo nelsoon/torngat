@@ -14,7 +14,7 @@ use super::{code_of, key, n, open};
 use crate::{Caller, OpError, QuotaAsk, Seam};
 
 /// The limits of `acme`.
-fn at_most(networks: u64) -> Vec<u8> {
+pub(super) fn at_most(networks: u64) -> Vec<u8> {
     let limits = json!({"networks": networks});
     let record = json!({"v": 1, "of": Uuid::now_v7(), "limits": limits, "by": "operator",
         "time": "2026-01-01T00:00:00Z"});

@@ -92,20 +92,9 @@ impl v1::operations_server::Operations for Ops {
         &self,
         r: Request<v1::ProjectEndRequest>,
     ) -> Result<Response<v1::OpAnswer>, Status> {
-        let place = self.0.project_ends.clone().try_acquire_owned();
-        self.op(
-            r,
-            Wire::from_wire,
-            |seam, (scope, uid, marked): (Scope, Uuid, u64)| async move {
-                // Held until it ends, also when its caller went away.
-                let Ok(_place) = place else {
-                    let busy = OpError::Conflict(crate::operations::PROJECT_END_BUSY.into());
-                    return Err::<(), _>(busy).to_wire();
-                };
-                seam.end_project(&scope, uid, marked).await.to_wire()
-            },
-        )
-        .await
+        let place = self.0.project_ends.clone().try_acquire_owned().ok();
+        self.op(r, Wire::from_wire, |seam, of| project_end(seam, of, place))
+            .await
     }
 
     /// It writes nothing: it stops when its caller goes away.
@@ -114,12 +103,7 @@ impl v1::operations_server::Operations for Ops {
         r: Request<v1::UidNewRequest>,
     ) -> Result<Response<v1::UidNewAnswer>, Status> {
         let place = place(&conn(&r)?.calls, "calls")?;
-        use v1::uid_new_answer::Answer;
-        let answer = Some(match self.0.seam.issue_uid().await {
-            Ok(uid) => Answer::Uid(uid.to_wire()),
-            Err(e) => Answer::Failed(e.to_wire()),
-        });
-        Ok(holding(v1::UidNewAnswer { answer }, place))
+        Ok(holding(uid_new(&self.0.seam).await, place))
     }
 
     async fn node_renewal_token(
@@ -437,6 +421,31 @@ impl v1::operations_server::Operations for Ops {
             }
         });
         Ok(Response::new(parts))
+    }
+}
+
+/// `Project.End` on `seam`, with its `place` among those running, if there was one for it: held until
+/// it ends, also when its caller went away.
+pub(crate) async fn project_end(
+    seam: Seam,
+    (scope, uid, marked): (Scope, Uuid, u64),
+    place: Option<OwnedSemaphorePermit>,
+) -> v1::OpAnswer {
+    let Some(_place) = place else {
+        let busy = OpError::Conflict(crate::operations::PROJECT_END_BUSY.into());
+        return Err::<(), _>(busy).to_wire();
+    };
+    seam.end_project(&scope, uid, marked).await.to_wire()
+}
+
+/// `Uid.New` on `seam`.
+pub(crate) async fn uid_new(seam: &Seam) -> v1::UidNewAnswer {
+    use v1::uid_new_answer::Answer;
+    v1::UidNewAnswer {
+        answer: Some(match seam.issue_uid().await {
+            Ok(uid) => Answer::Uid(uid.to_wire()),
+            Err(e) => Answer::Failed(e.to_wire()),
+        }),
     }
 }
 
