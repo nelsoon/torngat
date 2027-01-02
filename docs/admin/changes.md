@@ -50,6 +50,17 @@ yet, and a node that is updated opens volumes only for an updated controller. Un
 - a volume whose instance is gone is not used again, nor deleted;
 - an import of an image does not wait: it fails after 15 minutes. Import no image until the nodes are updated.
 
+## `torngat image upload`
+
+`torngat image upload NAME FILE --type TYPE` makes an image from a file on your machine, also a platform image
+(`--platform`). It takes the file's checksum before anything is sent, creates the image with it, sends the parts and
+finishes the upload ([how](cli.md#images)). The API is unchanged.
+
+## The store's log is kept in several files
+
+A controller's `log/` holds several files of about 64 MiB instead of one of up to 1 GiB, and a write of a large object
+no longer makes the store pause for seconds. There is nothing to do: the existing log is taken over as it is.
+
 ## The scheduler's state comes from the controller program
 
 `status.scheduler` of the leading controller's node keeps its values and their meaning
