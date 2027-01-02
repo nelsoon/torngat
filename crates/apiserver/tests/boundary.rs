@@ -313,8 +313,7 @@ fn forge(mut body: Value) -> Value {
         "fill": {"image": FORGED_ID, "volume": FORGED_ID, "size_bytes": 99},
         "pool": {"name": "forged", "uid": FORGED_ID}, "epoch": 99,
         "grants": [{"node_uid": FORGED_ID, "mode": "writer", "epoch": 99,
-                    "for": {"instance": FORGED_ID}}],
-        "held": [{"node_uid": FORGED_ID, "mode": "writer", "epoch": 99}],
+                    "for": {"instance": FORGED_ID}, "open": true}],
     });
     for k in [
         "uid",

@@ -80,7 +80,8 @@ where
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::storage::testing::{exhausted, object};
+    use crate::storage::testing::{self, exhausted, object};
+    use torngat_api::storage::VolumeUse;
 
     /// What [`report`] does with a send that answers `answer`: its result, whether `send` was
     /// called, and whether the report is now marked as sent.
@@ -169,8 +170,10 @@ mod tests {
         let mut v: Volume = object(
             "v1",
             serde_json::json!({"volume_type": "fast", "size_gib": 1}),
-            serde_json::json!({"phase": "ready", "open": true}),
+            serde_json::json!({"phase": "ready"}),
         );
+        testing::grant(&mut v, VolumeUse::Instance(Uuid::from_u128(1)));
+        v.status.grants[0].open = true;
         let r = |deleted, open| VolumeReport {
             deleted,
             open,
@@ -179,7 +182,7 @@ mod tests {
         assert!(volume_gives_back(&v, &r(false, false)));
         assert!(!volume_gives_back(&v, &r(false, true)));
         assert!(volume_gives_back(&v, &r(true, false)));
-        v.status.open = false;
+        v.status.grants[0].open = false;
         assert!(!volume_gives_back(&v, &r(false, false)));
         assert!(!volume_gives_back(&v, &r(false, true)));
         assert!(volume_gives_back(&v, &r(true, false)));

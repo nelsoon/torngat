@@ -17,7 +17,7 @@ use torngat_api::compute::Instance;
 use torngat_api::image::Image;
 use torngat_api::network::Network;
 use torngat_api::node::NodeStatus;
-use torngat_api::storage::{StoragePool, Volume};
+use torngat_api::storage::{StoragePool, Volume, VolumeUse};
 use torngat_controller::keys;
 use torngat_proto::API_VERSION;
 use torngat_proto::storage::v1::{PoolHealth, Scan, pool_health, scan};
@@ -305,7 +305,7 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
         filled: true,
         format_started: true,
         epoch: 1,
-        used_for: INSTANCE.to_string(),
+        used_for: Some(common::said(VolumeUse::Instance(INSTANCE))),
         released: true,
     };
     let image = ImageReport {
@@ -403,7 +403,7 @@ async fn a_report_changes_only_what_a_node_sees_and_no_allocation() {
             "storage/orgs/acme/projects/web/volumes/vol:.status.format_started",
             "storage/orgs/acme/projects/web/volumes/vol:.status.formatted",
             "storage/orgs/acme/projects/web/volumes/vol:.status.message",
-            "storage/orgs/acme/projects/web/volumes/vol:.status.held",
+            "storage/orgs/acme/projects/web/volumes/vol:.status.grants",
             "storage/orgs/acme/projects/web/volumes/vol:.status.phase",
             "storage/orgs/acme/projects/web/volumes/vol:.status.size_bytes",
         ])

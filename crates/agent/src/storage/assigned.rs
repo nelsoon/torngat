@@ -29,6 +29,8 @@ pub struct Disks {
 /// What the controller assigned: decoded, or nothing at all.
 #[derive(Debug, Default, Clone)]
 pub struct Assigned {
+    /// This node, as the controller told it at the session's start. `None`: no volume is granted here.
+    pub node: Option<Uuid>,
     pub pools: Vec<StoragePool>,
     pub volumes: Vec<Volume>,
     /// The volumes' types: their disk limits.
@@ -84,12 +86,9 @@ pub struct Sent {
 }
 
 impl Assigned {
-    /// The grant of `v` to this node at its present epoch: the node that the volume's pool is on, as
-    /// the controller sends a node its own pools only.
+    /// The grant of `v` to this node at its present epoch.
     pub fn grant_of<'a>(&self, v: &'a Volume) -> Option<&'a Grant> {
-        let pool = v.status.pool.as_ref()?;
-        let pool = self.pools.iter().find(|p| p.metadata.uid == pool.uid)?;
-        v.status.grant_of(pool.status.node_uid?)
+        v.status.grant_of(self.node?)
     }
 
     /// The image being imported here that `v` holds or stages.
@@ -106,7 +105,11 @@ impl Assigned {
     }
 
     /// `None` if an entry does not decode (a newer controller): then storage is left alone.
-    pub fn decode(set: &Sent, instances: BTreeMap<Uuid, (Scope, BTreeSet<Name>)>) -> Option<Self> {
+    pub fn decode(
+        set: &Sent,
+        instances: BTreeMap<Uuid, (Scope, BTreeSet<Name>)>,
+        node: Option<Uuid>,
+    ) -> Option<Self> {
         let (pools, volumes) = (&set.pools_json, &set.volumes_json);
         let decode = |what: &str, e: serde_json::Error| {
             tracing::error!(error = %e, "undecodable {what}: storage is left as it is");
@@ -149,6 +152,7 @@ impl Assigned {
             ImageSettings::default()
         });
         Some(Self {
+            node,
             pools,
             volumes,
             volume_types,
@@ -163,7 +167,32 @@ impl Assigned {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::storage::testing::object;
+    use crate::storage::testing::{NODE, grant, here, object};
+    use torngat_api::storage::VolumeUse;
+
+    /// Which grant is this node's is told by the uid that the controller told it, and not by the pool:
+    /// one that several nodes reach names none of them.
+    #[test]
+    fn a_grant_is_this_node_s_by_its_own_uid() {
+        let mut v: Volume = object(
+            "v1",
+            serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            serde_json::json!({}),
+        );
+        grant(&mut v, VolumeUse::Instance(Uuid::from_u128(1)));
+        for (node, pools, its) in [
+            (Some(NODE), vec![], true),
+            (Some(Uuid::from_u128(2)), vec![here()], false),
+            (None, vec![here()], false),
+        ] {
+            let a = Assigned {
+                node,
+                pools,
+                ..Default::default()
+            };
+            assert_eq!(a.grant_of(&v).is_some(), its, "{node:?}");
+        }
+    }
 
     /// A pool, volume or image that does not decode (a newer controller) leaves nothing to act on:
     /// not the others without it. A volume type that does not decode is left out alone (the
@@ -196,7 +225,7 @@ mod tests {
             )],
             image_settings_json: Vec::new(),
         };
-        let decode = |s: &Sent| Assigned::decode(s, BTreeMap::new());
+        let decode = |s: &Sent| Assigned::decode(s, BTreeMap::new(), None);
         let a = decode(&good).unwrap();
         assert_eq!(
             (a.pools.len(), a.volumes.len(), a.volume_types.len()),

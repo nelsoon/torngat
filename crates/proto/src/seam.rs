@@ -59,7 +59,8 @@ use crate::codec::BoundedDecoder;
 /// 23: whose limits cannot be read, in the answer to a write (#145).
 /// 24: the serving caller has only the calls that nodes ask, and only the server certificate of the
 /// control endpoint (#571).
-pub const SEAM_PROTOCOL: u32 = 24;
+/// 25: the epoch of the volume's grant in the request for its key (R4).
+pub const SEAM_PROTOCOL: u32 = 25;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";

@@ -684,6 +684,20 @@ fn seam_quota_answers_encode_as_known_answers() {
     assert_eq!(bytes(Kind::QuotaBusy(busy)), [0x8a, 1, 0]);
 }
 
+/// Protocol 25 (R4): the epoch of the grant in the request for a volume's key. Added beside the vectors
+/// above, which are never edited.
+#[test]
+fn seam_volume_key_request_encodes_as_a_known_answer() {
+    let asked = v1::VolumeKeyRequest {
+        node: "n".into(),
+        caller: vec![7],
+        volume: None,
+        epoch: 3,
+    };
+    // node: "n", caller: [7], epoch: 3
+    assert_eq!(asked.encode_to_vec(), [0x0a, 1, b'n', 0x12, 1, 7, 0x20, 3]);
+}
+
 /// Protocol 23 (#145): whose limits cannot be read. Added beside the vectors above, which are never edited.
 #[test]
 fn seam_unreadable_quota_encodes_as_a_known_answer() {

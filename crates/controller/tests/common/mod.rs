@@ -466,6 +466,19 @@ pub fn grants(node: &str, user: Option<uuid::Uuid>) -> serde_json::Value {
     user.map(grant).into_iter().collect()
 }
 
+/// What a volume is granted for, as a node's report says it.
+#[allow(dead_code)]
+pub fn said(used_for: torngat_api::storage::VolumeUse) -> torngat_proto::v1::VolumeUse {
+    use torngat_api::storage::VolumeUse as Use;
+    use torngat_proto::v1::volume_use::For;
+    let of = match used_for {
+        Use::Instance(u) => For::Instance(u.to_string()),
+        Use::Import(u) => For::Import(u.to_string()),
+        Use::Read(u) => For::Read(u.to_string()),
+    };
+    torngat_proto::v1::VolumeUse { r#for: Some(of) }
+}
+
 /// `v` used by the instance `user` on `node`, or by none: attached, and with its [`grants`].
 #[allow(dead_code)]
 pub fn use_on(v: &mut torngat_api::storage::Volume, node: &str, user: Option<uuid::Uuid>) {

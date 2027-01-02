@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use torngat_api::compute::Instance;
+use torngat_api::storage::VolumeUse;
 use torngat_api::{Name, Scope};
 use torngat_store::{Precondition, Store};
 use uuid::Uuid;
@@ -107,8 +108,7 @@ async fn volume(store: &Store, pool: Uuid, deleting: bool) -> Uuid {
             "status": {"phase": if deleting { "deleting" } else { "ready" },
                        "pool": {"name": "p1", "uid": pool}, "granted_bytes": 1u64 << 30,
                        "size_bytes": 1u64 << 30, "epoch": 1,
-                       "grants": grants(node),
-                       "held": [{"node_uid": node, "mode": "writer", "epoch": 1}]},
+                       "grants": grants(node)},
         }),
     )
     .await;
@@ -118,9 +118,10 @@ async fn volume(store: &Store, pool: Uuid, deleting: bool) -> Uuid {
 /// The instance that the volumes here are granted for.
 const USER: Uuid = Uuid::from_u128(0xa);
 
-/// A volume's grant to the node `node`, for [`USER`] at epoch 1.
+/// A volume's grant to the node `node`, for [`USER`] at epoch 1, open there.
 fn grants(node: Uuid) -> serde_json::Value {
-    json!([{"node_uid": node, "mode": "writer", "epoch": 1, "for": {"instance": USER}}])
+    json!([{"node_uid": node, "mode": "writer", "epoch": 1, "for": {"instance": USER},
+            "open": true}])
 }
 
 fn volume_state(uid: Uuid, open: bool, deleted: bool) -> VolumeState {
@@ -135,7 +136,7 @@ fn volume_state(uid: Uuid, open: bool, deleted: bool) -> VolumeState {
         filled: false,
         message: None,
         epoch: 1,
-        used_for: Some(USER),
+        used_for: Some(VolumeUse::Instance(USER)),
         released: false,
     }
 }

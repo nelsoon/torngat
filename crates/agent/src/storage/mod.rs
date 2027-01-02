@@ -95,6 +95,7 @@ mod testing {
             mode: used_for.mode(),
             epoch: 1,
             used_for,
+            open: false,
             ending: false,
         }
     }

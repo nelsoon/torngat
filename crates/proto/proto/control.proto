@@ -141,6 +141,8 @@ message RegisterResponse {
   // numbers.
   uint32 protocol = 1;
   uint32 protocol_oldest = 2;
+  // The caller's node uid: what the grants of volumes name it by.
+  string node_uid = 3;
 }
 
 message HeartbeatRequest {
@@ -346,14 +348,23 @@ message VolumeReport {
   // The node saw its first 16 MiB zero and is about to format it for the first time: it formats
   // only once it reads this back from status.format_started. Never cleared.
   bool format_started = 12;
-  // The grant (status.grants) that the node read before it did what it reports: its epoch and the
-  // uid of the instance or the image it is for. 0 and empty: the node read none. `open` and
-  // `released` of another grant than the volume's present one say nothing of it and are ignored.
+  // The grant (status.grants) that the node read before it did what it reports: its epoch and what it
+  // is for. 0 and unset: the node read none. `open` and `released` of another grant than the volume's
+  // present one say nothing of it and are ignored.
   uint64 epoch = 13;
-  string used_for = 14;
+  VolumeUse used_for = 14;
   // The node read that grant as ending, and holds nothing of the volume any more: it is closed and
   // detached. The grant is then removed.
   bool released = 15;
+}
+
+// What a volume is granted for, by uid (torngat_api::storage::VolumeUse).
+message VolumeUse {
+  oneof for {
+    string instance = 1;
+    string import = 2;
+    string read = 3;
+  }
 }
 
 // Empty org and project: the platform's.

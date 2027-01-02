@@ -781,8 +781,6 @@ impl From<VolumeStatus> for VolumeStatusView {
             attached_to,
             epoch: _,
             grants: _,
-            held: _,
-            open: _,
             owner,
             fill,
             filled,

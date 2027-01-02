@@ -4583,6 +4583,10 @@
             "description": "The node's unique id.",
             "format": "uuid",
             "type": "string"
+          },
+          "open": {
+            "description": "The node has the volume open under it, as it reported.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -15492,15 +15496,15 @@
             "type": "object"
           },
           {
-            "description": "Boot disks being filled from an image (its uid), which the volume holds.",
+            "description": "Reading the image (its uid) that the volume holds, whatever for: all who read it on a node share the node's one grant.",
             "properties": {
-              "fill": {
+              "read": {
                 "format": "uuid",
                 "type": "string"
               }
             },
             "required": [
-              "fill"
+              "read"
             ],
             "type": "object"
           },

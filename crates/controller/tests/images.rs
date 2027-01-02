@@ -931,7 +931,7 @@ async fn the_agent_imports_images() {
         of.filter_map(|(_, used)| used).collect()
     };
     let of_image = opened(target.metadata.uid);
-    let (import, fill) = (good.metadata.uid, VolumeUse::Fill(good.metadata.uid));
+    let (import, fill) = (good.metadata.uid, VolumeUse::Read(good.metadata.uid));
     assert_eq!(of_image.first(), Some(&(VolumeUse::Import(import), false)));
     assert_eq!(of_image.last(), Some(&(fill, true)));
     let user = VolumeUse::Instance(web.metadata.uid);
@@ -1105,7 +1105,7 @@ async fn an_image_volume_s_key_is_given_only_for_a_fill() {
         if let Some(g) = v.status.grants.iter().find(|g| g.ending) {
             let released = VolumeReport {
                 epoch: g.epoch,
-                used_for: g.used_for.uid().to_string(),
+                used_for: Some(common::said(g.used_for)),
                 released: true,
                 created: true,
                 ..volume_report(&v)

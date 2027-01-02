@@ -210,7 +210,8 @@ async fn a_node_that_announces_no_number_is_served_as_the_previous_release() {
         answer,
         RegisterResponse {
             protocol: 1,
-            protocol_oldest: 0
+            protocol_oldest: 0,
+            node_uid: e.uid("n1").await.to_string(),
         }
     );
     assert!(e.ctl.live.is_live(e.uid("n1").await));
@@ -679,7 +680,7 @@ impl tonic::server::UnaryService<RegisterRequest> for Answer {
     type Response = RegisterResponse;
     type Future = std::future::Ready<Result<tonic::Response<RegisterResponse>, tonic::Status>>;
     fn call(&mut self, _: tonic::Request<RegisterRequest>) -> Self::Future {
-        std::future::ready(Ok(tonic::Response::new(self.0)))
+        std::future::ready(Ok(tonic::Response::new(self.0.clone())))
     }
 }
 
@@ -723,7 +724,7 @@ impl tower::Service<Http<tonic::body::Body>> for Fake {
     fn call(&mut self, req: Http<tonic::body::Body>) -> Self::Future {
         let path = req.uri().path().to_owned();
         self.calls.lock().unwrap().push(path.clone());
-        let answer = self.answer;
+        let answer = self.answer.clone();
         let start = self.start.clone();
         Box::pin(async move {
             if path.ends_with("/Register") {
@@ -803,6 +804,7 @@ async fn a_session_with_a_controller_of_no_common_number_ends_before_its_first_h
             answer: RegisterResponse {
                 protocol: own,
                 protocol_oldest: oldest,
+                ..Default::default()
             },
             start: None,
             calls: Arc::default(),
@@ -842,6 +844,7 @@ async fn a_start_of_no_common_number_ends_the_session_and_is_said_once() {
         answer: RegisterResponse {
             protocol: 1,
             protocol_oldest: 0,
+            ..Default::default()
         },
         start: Some(Start {
             history: vec![7],

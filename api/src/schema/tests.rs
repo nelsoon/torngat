@@ -130,7 +130,7 @@ described! {
         DefaultNodeRolesSettings, ImageSettings;
     crate::storage: StorageDriver, StoragePoolSpec, StorageCapabilities, StoragePoolStatus,
         PoolHealthState, ScanKind, PoolScan, PoolHealth, VolumeTypeSpec, Limit, Burst, DiskLimits,
-        VolumeSpec, VolumePhase, VolumeOwner, Fill, PoolRef, VolumeMode, VolumeUse, Grant, Held,
+        VolumeSpec, VolumePhase, VolumeOwner, Fill, PoolRef, VolumeMode, VolumeUse, Grant,
         VolumeStatus, StoragePool,
         VolumeType, Volume;
     crate::tag: NewTagValue, CreateTagKeyRequest, CreateTagBindingRequest, TagKey, TagValue,

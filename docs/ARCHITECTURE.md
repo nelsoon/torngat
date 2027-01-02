@@ -810,7 +810,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   open until a later full pass. A volume is opened only under its **grant** (`status.grants`, made by the
   controller's disks and images passes, `crates/controller/src/grants.rs`): the grant is stored at the
   volume's next `epoch`; the node reads it, gets the key with that epoch, opens the volume and reports it
-  (`held`). To end, the grant is marked `ending`; the node reads that, closes, detaches and reports it, and
+  (`open`, in the grant). A node knows its grants by its node uid, which the answer to `Register` tells it. To
+  end, the grant is marked `ending`; the node reads that, closes, detaches and reports it, and
   only then is the grant removed and the volume free for another use. What the agent keeps of a volume between its steps (a key refusal
   and when to ask again, the mark of a format of this process, the last report) is one value, lent
   whole to the volume's step. The steps of all images importing on the node run at once, but at
@@ -2385,7 +2386,7 @@ program `Volume.DestroyKey` (S2-2), the two of S2-3a-1, the join's five of S2-3a
 (#571), the two others of S2-2, the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c). Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 24 since the serving program's calls were cut (#571; 19 is #558's client secrets, 18 is #555's pages, 17 is #571's, 12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
+(`crates/proto/proto/seam.proto`, protocol 25 since a volume's key is asked for with the epoch of its grant (R4; 24 cut the serving program's calls (#571), 19 is #558's client secrets, 18 is #555's pages, 17 is #571's, 12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e

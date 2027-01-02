@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde::Serialize;
 use torngat_api::storage::{
     MAX_VOLUMES_PER_POOL, PoolHealth, PoolHealthState, PoolRef, StorageCapabilities, StoragePool,
-    Volume, VolumePhase, VolumeType,
+    Volume, VolumePhase, VolumeStatus, VolumeType, VolumeUse,
 };
 use torngat_api::{Name, Scope};
 use torngat_seam::record::Record;
@@ -667,9 +667,9 @@ pub(crate) struct VolumeState {
     pub formatted: bool,
     /// The node is about to format it for the first time: never cleared.
     pub format_started: bool,
-    /// The grant that the node read: its epoch, and the uid of what it is for (0 and `None`: none).
+    /// The grant that the node read: its epoch, and what it is for (0 and `None`: none).
     pub epoch: u64,
-    pub used_for: Option<Uuid>,
+    pub used_for: Option<VolumeUse>,
     /// Open on the node under that grant.
     pub open: bool,
     /// The node read that grant as ending, and holds nothing of the volume.
@@ -773,8 +773,8 @@ pub(crate) async fn report_volume(
         }
         // A volume closed or given back: never refused (#158). Not repeatable for free: it must be
         // reported open again, or granted again, before that.
-        let gives_back =
-            (cur.status.held.len(), cur.status.grants.len()) > (new.held.len(), new.grants.len());
+        let held = |s: &VolumeStatus| (s.grants.iter().filter(|g| g.open).count(), s.grants.len());
+        let gives_back = held(&cur.status) > held(&new);
         if let Err(s) = spend.write(gives_back) {
             refusal = Some(s);
             return false;

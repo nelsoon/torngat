@@ -32,7 +32,7 @@ use torngat_store::{Condition, Kv, Operation, StoreError, Transaction};
 use uuid::Uuid;
 
 use crate::disks::{changed, create_volume, delete_volume, new_volume};
-use crate::grants::{Wanted, settle_volume};
+use crate::grants::{Settling, Wanted};
 use crate::one_uid::Unused;
 use crate::scheduler::{ScheduleError, list_all};
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, unreadable, usable};
@@ -121,7 +121,7 @@ pub async fn images_once(s: &Sched) -> Result<usize, ScheduleError> {
         .map(|(p, _)| (p.metadata.name.clone(), p))
         .collect();
     // Before the steps below: a record they make is for the next pass.
-    let mut count = grants(kv, &volumes, &images, &pools).await?;
+    let mut count = grants(Settling::new(kv), &volumes, &images, &pools).await?;
     // Those a new import may go to: on an open node, by its id (#181).
     pools.retain(|_, p| {
         let Reach::One { node, uid } = reach(p);
@@ -565,7 +565,7 @@ pub(crate) async fn assigned_images(
 /// image's two volumes are written while it is imported, on the node that imports it, and its volume
 /// is read while a volume on that node is to be filled from it. Returns how many it changed.
 async fn grants(
-    kv: &impl Kv,
+    mut settling: Settling<'_>,
     volumes: &[(Volume, torngat_store::Versioned)],
     images: &[(Image, torngat_store::Versioned)],
     pools: &BTreeMap<Name, StoragePool>,
@@ -620,11 +620,13 @@ async fn grants(
             })
         };
         let wanted = if image.metadata.delete_time.is_some() {
-            // No copy begins, and one that runs goes on to its end.
-            let runs = |g: &Grant| v.status.is_held_under(g) && to_fill();
-            match v.status.grants.first().filter(|g| runs(g)) {
-                Some(g) if g.used_for == VolumeUse::Fill(uid) => used_on(g.used_for),
-                _ => Wanted::Nothing,
+            // Granted no more. One that its node has open stays while a volume there is to be filled
+            // from it, so that a copy that runs is not cut; another may still begin under it.
+            let read = VolumeUse::Read(uid);
+            let open = |g: &Grant| g.open && g.used_for == read;
+            match v.status.grants.iter().any(open) && to_fill() {
+                true => used_on(read),
+                false => Wanted::Nothing,
             }
         } else {
             let imports = (image.status.node.as_ref())
@@ -632,11 +634,11 @@ async fn grants(
                 .is_some_and(|(name, id)| place.is_on(name, id));
             match image.status.phase {
                 ImagePhase::Importing if imports => used_on(VolumeUse::Import(uid)),
-                ImagePhase::Ready if holds_it && to_fill() => used_on(VolumeUse::Fill(uid)),
+                ImagePhase::Ready if holds_it && to_fill() => used_on(VolumeUse::Read(uid)),
                 _ => Wanted::Nothing,
             }
         };
-        count += settle_volume(kv, v, wanted).await?;
+        count += settling.settle(v, wanted).await?;
     }
     Ok(count)
 }

@@ -3682,7 +3682,7 @@ async fn a_node_opens_nothing_without_a_grant_it_read() {
     let grants = async || volume_now(&e, "v1").await.unwrap().status;
     until("open under it", || async {
         let s = grants().await;
-        s.grants.first().is_some_and(|g| s.is_held_under(g))
+        s.is_open()
     })
     .await;
     change_volume(&e, "v1", |v| v.status.grants[0].ending = true).await;
@@ -3722,7 +3722,6 @@ async fn what_is_open_from_before_a_restore_is_not_given_to_the_next_use() {
         let i2 = instance(&e, "i2", "n1", &["v1"]).await;
         change_volume(&e, "v1", |v| {
             common::use_on(v, "n1", Some(i2));
-            v.status.held.clear();
         })
         .await;
         let i1_key = keys::instance(&scope(), &n("i1")).unwrap();
@@ -3750,11 +3749,12 @@ async fn what_is_open_from_before_a_restore_is_not_given_to_the_next_use() {
     }
 }
 
-/// Each way in which a volume that was open when grants came (`open` in its record, a mapping of
-/// which nothing is kept) goes on: in use, it gets its grant and is never closed; with no use, its
-/// node closes it and it may be used again; deleted, it goes. None stays open in the record for ever.
+/// A volume that is open on the node for a use of which nothing is known there, as one opened by an
+/// agent of before the grants, whose record has none either: it is closed before anything else, and
+/// while it does not close it is neither opened a second time, nor for another, nor deleted. Nothing
+/// is lost: it is formatted once, and opens again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_volume_open_when_grants_came_keeps_its_use_or_is_closed() {
+async fn a_volume_open_for_an_unknown_use_is_closed_before_anything_else() {
     for what in ["in use", "its instance gone", "detached", "deleted"] {
         let e = env(Vec::new(), false).await;
         let root = tempfile::TempDir::new().unwrap();
@@ -3774,9 +3774,8 @@ async fn a_volume_open_when_grants_came_keeps_its_use_or_is_closed() {
         let at = keys::volume(&scope(), &n("v1")).unwrap();
         change(&e, at, |v: &mut serde_json::Value| {
             let s = v["status"].as_object_mut().unwrap();
-            for field in ["epoch", "grants", "held"] {
-                s.remove(field);
-            }
+            s.remove("epoch");
+            s.remove("grants");
             s.insert("open".into(), json!(true));
             if what == "detached" || what == "deleted" {
                 s.remove("attached_to");
@@ -3787,40 +3786,47 @@ async fn a_volume_open_when_grants_came_keeps_its_use_or_is_closed() {
             }
         })
         .await;
+        let name = torngat_agent::storage::mapping(uid);
         crypt.state().uses.clear();
+        crypt.state().busy.insert(name.clone());
         let _agent = agent.restart();
+        let next = match what {
+            "in use" => Some(i1),
+            "deleted" => None,
+            _ => Some(instance(&e, "i2", "n1", &["v1"]).await),
+        };
 
+        until("told", || async {
+            message(&e, "v1")
+                .await
+                .contains("still open for its last use")
+        })
+        .await;
+        some_passes().await;
         let first = Some(VolumeUse::Instance(i1));
-        match what {
-            "in use" => {
-                until("granted", || async {
-                    let s = volume_now(&e, "v1").await.unwrap().status;
-                    s.grants.first().is_some_and(|g| s.is_held_under(g))
-                })
-                .await;
-                some_passes().await;
-                assert!(volume_now(&e, "v1").await.unwrap().status.is_open());
-                assert_eq!(opened_for(&crypt, uid), [first], "never closed");
-            }
-            "deleted" => {
+        assert_eq!(opened_for(&crypt, uid), [first], "{what}: open once");
+        assert!(crypt.state().open.contains_key(&name) && file.exists());
+        let s = volume_now(&e, "v1").await.unwrap().status;
+        assert!(!s.is_open(), "{what}: not under a grant");
+        assert_eq!(s.is_released(), next.is_none(), "{what}");
+
+        crypt.state().busy.remove(&name);
+        let want = match next {
+            None => {
                 until("gone", || async { volume_now(&e, "v1").await.is_none() }).await;
                 assert!(!file.exists());
+                vec![first, None]
             }
-            _ => {
-                until("released", || async {
-                    let s = volume_now(&e, "v1").await.unwrap().status;
-                    s.is_released() && s.attached_to.is_none()
-                })
-                .await;
-                let i2 = instance(&e, "i2", "n1", &["v1"]).await;
-                until("open for another", || async {
+            Some(user) => {
+                until("open again", || async {
                     volume_now(&e, "v1").await.unwrap().status.is_open()
                 })
                 .await;
-                let next = Some(VolumeUse::Instance(i2));
-                assert_eq!(opened_for(&crypt, uid), [first, None, next], "{what}");
+                vec![first, None, Some(VolumeUse::Instance(user))]
             }
-        }
+        };
+        assert_eq!(opened_for(&crypt, uid), want, "{what}");
+        assert_eq!(wipes_and_formats(&crypt), (0, 1), "{what}");
         e.store.shutdown().await.unwrap();
     }
 }

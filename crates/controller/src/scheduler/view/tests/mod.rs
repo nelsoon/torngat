@@ -21,7 +21,7 @@ use super::super::{
     read_nodes, schedule_once, store_outcome, tally,
 };
 use super::*;
-use crate::node_index::tests::{caller, ikey, instance, logged, n, node_uid, okey, store};
+use crate::node_index::tests::{caller, ikey, instance, logged, n, node_uid, okey, store, three};
 use crate::{Controller, keys};
 
 mod history;
@@ -492,36 +492,6 @@ async fn a_placement_is_decided_only_by_the_confirmed_leader() {
     task.abort();
     let _ = task.await;
     ctl.store.shutdown().await.unwrap();
-}
-
-/// Three voters on a slow election clock, so that only the test moves the lead.
-async fn three() -> (Vec<TempDir>, Vec<Store>) {
-    let net = TestNet::default();
-    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
-    let config = openraft::Config {
-        heartbeat_interval: 300,
-        election_timeout_min: 3000,
-        election_timeout_max: 6000,
-        ..default_config()
-    };
-    let mut stores = Vec::new();
-    for (i, d) in dirs.iter().enumerate() {
-        let id = i as u64 + 1;
-        let s = Store::open(d.path(), id, config.clone(), net.factory(id))
-            .await
-            .unwrap();
-        net.register(id, s.raft().clone());
-        stores.push(s);
-    }
-    stores[0]
-        .initialize(
-            (1..=3)
-                .map(|id| (id, torngat_store::Node::default()))
-                .collect(),
-        )
-        .await
-        .unwrap();
-    (dirs, stores)
 }
 
 /// The replica that leads and has committed an entry of its lead.

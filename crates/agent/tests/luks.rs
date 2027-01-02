@@ -541,7 +541,7 @@ async fn a_reader_s_device_is_read_only() {
         path: dev.to_owned(),
         read_only: true,
     };
-    let fill = VolumeUse::Fill(Uuid::from_u128(2));
+    let fill = VolumeUse::Read(Uuid::from_u128(2));
     let refused = c.open(&as_reader(&dev), &name, fill, &key).await;
     assert!(refused.unwrap_err().contains("can be written"));
 

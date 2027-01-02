@@ -50,7 +50,7 @@ pub struct Mapping {
     /// In bytes.
     pub size: u64,
     pub read_only: bool,
-    /// What it was opened for. `None`: opened before that was kept, or it cannot be read.
+    /// What it was opened for. `None`: unknown, as nothing that can be read is kept of it.
     pub used_for: Option<VolumeUse>,
 }
 
@@ -567,9 +567,9 @@ mod tests {
         let uid = Uuid::from_u128(1);
         assert_eq!(kept_use(&at, "a").await, None);
         keep_use(&at, "a", VolumeUse::Instance(uid)).await.unwrap();
-        keep_use(&at, "b", VolumeUse::Fill(uid)).await.unwrap();
+        keep_use(&at, "b", VolumeUse::Read(uid)).await.unwrap();
         assert_eq!(kept_use(&at, "a").await, Some(VolumeUse::Instance(uid)));
-        assert_eq!(kept_use(&at, "b").await, Some(VolumeUse::Fill(uid)));
+        assert_eq!(kept_use(&at, "b").await, Some(VolumeUse::Read(uid)));
         keep_use(&at, "a", VolumeUse::Import(uid)).await.unwrap();
         assert_eq!(kept_use(&at, "a").await, Some(VolumeUse::Import(uid)));
         std::fs::write(at.join("a"), "{").unwrap();

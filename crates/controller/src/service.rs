@@ -431,14 +431,28 @@ impl ControlService {
         }
     }
 
-    /// The answer of an accepted `Register`: this controller's numbers.
-    fn registered(&self) -> Response<RegisterResponse> {
+    /// The answer of an accepted `Register`: this controller's numbers, and the caller's uid.
+    fn registered(&self, me: &identity::Caller) -> Response<RegisterResponse> {
         let mine = self.ctl.control_protocol();
         Response::new(RegisterResponse {
             protocol: mine.own,
             protocol_oldest: mine.oldest,
+            node_uid: me.uid.to_string(),
         })
     }
+}
+
+/// What a node says a volume is granted for.
+fn volume_use(u: VolumeUse) -> Result<torngat_api::storage::VolumeUse, Status> {
+    use torngat_api::storage::VolumeUse as Use;
+    use volume_use::For;
+    let (of, uid): (fn(Uuid) -> Use, _) = match u.r#for {
+        Some(For::Instance(u)) => (Use::Instance, u),
+        Some(For::Import(u)) => (Use::Import, u),
+        Some(For::Read(u)) => (Use::Read, u),
+        None => return Err(bad("used_for")),
+    };
+    Uuid::parse_str(&uid).map(of).map_err(|_| bad("used_for"))
 }
 
 pub(crate) fn internal(e: impl std::fmt::Display) -> Status {
@@ -890,7 +904,7 @@ impl Control for ControlService {
             // its stored time while no administrator ended a wait since.
             if status == node.status || self.keeps_report_time(&me, &status, &node.status).await {
                 self.ctl.live.touch(&me);
-                return Ok(self.registered());
+                return Ok(self.registered(&me));
             }
             // One token per write proposed, a lost try included. Never refused: the node's first
             // write (it becomes `active`), and the one that takes the step ending the wait of a
@@ -916,7 +930,7 @@ impl Control for ControlService {
             {
                 Ok(_) => {
                     self.ctl.live.touch(&me);
-                    return Ok(self.registered());
+                    return Ok(self.registered(&me));
                 }
                 Err(StoreError::PreconditionFailed { .. }) => continue,
                 Err(e) => return Err(store_err(e)),
@@ -1086,10 +1100,7 @@ impl Control for ControlService {
             formatted: r.formatted,
             format_started: r.format_started,
             epoch: r.epoch,
-            used_for: match r.used_for.as_str() {
-                "" => None,
-                u => Some(Uuid::parse_str(u).map_err(|_| bad("used_for"))?),
-            },
+            used_for: r.used_for.map(volume_use).transpose()?,
             open: r.open,
             released: r.released,
             filled: r.filled,

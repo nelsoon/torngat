@@ -2,17 +2,17 @@
 //!
 //! One order each way, on every kind of storage:
 //! - to open: the grant is stored at the next epoch; the node reads it, asks for the key with that
-//!   epoch, opens the volume and reports it (`held`);
+//!   epoch, opens the volume and reports it (`open`);
 //! - to end: the grant is marked `ending`; the node reads that, closes the volume, detaches it and
 //!   reports both; only then is the grant removed, and the volume may be granted again.
 //!
 //! So nothing is granted elsewhere before the node that had it said that it holds nothing. There is
 //! no time limit: a node that does not answer keeps what it was granted. No storage refuses a node
-//! for an older epoch: the epoch and the uid of the use tell this program, and the node, which grant
+//! for an older epoch: the epoch and the use tell this program, and the node, which grant
 //! a report, a key request or an open volume belongs to.
 
-use torngat_api::storage::{Grant, Held, Volume, VolumePhase, VolumeStatus, VolumeUse};
-use torngat_store::Kv;
+use torngat_api::storage::{Grant, Volume, VolumePhase, VolumeStatus, VolumeUse};
+use torngat_seam::{Seam, View};
 use uuid::Uuid;
 
 use crate::disks::changed;
@@ -44,35 +44,60 @@ pub(crate) fn settle(s: &mut VolumeStatus, wanted: Wanted) -> bool {
     let Wanted::On { node_uid, used_for } = wanted else {
         return changed;
     };
-    // Open since before the grants, for this use: an open volume never changed its use, and its pool
-    // is on this node. So its node gets the grant that it would have had.
-    let before = s.open && s.grants.is_empty();
-    if !s.is_released() && !before {
+    if !s.is_released() {
         return changed;
     }
     s.epoch = s.epoch.saturating_add(1);
-    let grant = Grant {
+    s.grants.push(Grant {
         node_uid,
         mode: used_for.mode(),
         epoch: s.epoch,
         used_for,
+        open: false,
         ending: false,
-    };
-    if before {
-        s.open = false;
-        s.held = vec![Held::under(&grant)];
-    }
-    s.grants.push(grant);
+    });
     true
+}
+
+/// The most volumes whose grants one pass changes, so that a backlog holds up neither the rest of the
+/// pass nor the passes after it: the next one takes more.
+const PASS_CAP: usize = 256;
+
+/// The changes of grants of one pass.
+pub(crate) struct Settling<'a> {
+    seam: &'a Seam,
+    view: View,
+    left: usize,
+}
+
+impl<'a> Settling<'a> {
+    pub(crate) fn new(seam: &'a Seam) -> Self {
+        Self {
+            seam,
+            view: seam.view(),
+            left: PASS_CAP,
+        }
+    }
+
+    /// [`settle`] on the stored record of `v` ([`settle_volume`]), while this pass may still change some
+    /// and its replica takes itself for the leader. Returns how many it changed.
+    pub(crate) async fn settle(
+        &mut self,
+        v: &Volume,
+        wanted: Wanted,
+    ) -> Result<usize, ScheduleError> {
+        if self.left == 0 || !self.view.believes_leader() {
+            return Ok(0);
+        }
+        let changed = settle_volume(self.seam, v, wanted).await?;
+        self.left = self.left.saturating_sub(changed);
+        Ok(changed)
+    }
 }
 
 /// [`settle`] on the stored record of `v`, unless it changed its user since `v` was read, or is being
 /// deleted: its node closes it then, and there is nothing to grant. Returns how many it changed.
-pub(crate) async fn settle_volume(
-    kv: &impl Kv,
-    v: &Volume,
-    wanted: Wanted,
-) -> Result<usize, ScheduleError> {
+async fn settle_volume(seam: &Seam, v: &Volume, wanted: Wanted) -> Result<usize, ScheduleError> {
     let step = |v: &mut Volume| {
         v.metadata.delete_time.is_none()
             && matches!(v.status.phase, VolumePhase::Placed | VolumePhase::Ready)
@@ -83,7 +108,7 @@ pub(crate) async fn settle_volume(
     }
     let key = keys::volume(&v.metadata.scope, &v.metadata.name)?;
     let as_read = (v.metadata.uid, v.status.attached_to);
-    let written = modify(kv, &key, |cur: &mut Volume| {
+    let written = modify(seam, &key, |cur: &mut Volume| {
         if (cur.metadata.uid, cur.status.attached_to) != as_read || !step(cur) {
             return false;
         }
@@ -102,9 +127,9 @@ pub(crate) async fn settle_volume(
 pub(crate) struct Reported {
     /// The node that reports.
     pub node_uid: Uuid,
-    /// The grant that it read: its epoch, and the uid of what it is for. 0 and `None`: it read none.
+    /// The grant that it read: its epoch, and what it is for. 0 and `None`: it read none.
     pub epoch: u64,
-    pub used_for: Option<Uuid>,
+    pub used_for: Option<VolumeUse>,
     /// It has the volume open under that grant.
     pub open: bool,
     /// It read the grant as ending, and holds nothing of the volume.
@@ -115,26 +140,17 @@ pub(crate) struct Reported {
 /// taken from it. The number alone does not decide: after a restore it may come a second time, for
 /// another use.
 pub(crate) fn report(s: &mut VolumeStatus, r: &Reported) -> bool {
-    let at = s.grants.iter().position(|g| {
-        (g.node_uid, g.epoch, Some(g.used_for.uid())) == (r.node_uid, r.epoch, r.used_for)
-    });
+    let at = s
+        .grants
+        .iter()
+        .position(|g| (g.node_uid, g.epoch, Some(g.used_for)) == (r.node_uid, r.epoch, r.used_for));
     let Some(at) = at else {
-        let read_none = (r.epoch, r.used_for) == (0, None);
-        if read_none && !r.open {
-            s.open = false;
-        }
-        // One that read none and has nothing open says nothing of a grant.
-        return read_none && !r.open && !r.released;
+        // One that has nothing open and gives nothing back says nothing of a grant.
+        return !r.open && !r.released;
     };
-    let under = Held::under(&s.grants[at]);
-    if r.open {
-        if !s.held.contains(&under) {
-            s.held.push(under);
-        }
-        return true;
-    }
-    s.held.retain(|h| *h != under);
-    if r.released && s.grants[at].ending {
+    let grant = &mut s.grants[at];
+    grant.open = r.open;
+    if r.released && !r.open && grant.ending {
         s.grants.remove(at);
     }
     true
@@ -163,7 +179,7 @@ mod tests {
         Reported {
             node_uid,
             epoch,
-            used_for: Some(used_for),
+            used_for: Some(VolumeUse::Instance(used_for)),
             open,
             released,
         }
@@ -274,30 +290,90 @@ mod tests {
         assert!(!s.is_released());
     }
 
-    fn open_before_grants() -> VolumeStatus {
-        serde_json::from_str(r#"{"open": true}"#).unwrap()
+    /// What a node says of one use is not taken for another of the same uid: the import of an image
+    /// that it gives back is not the reading of that image.
+    #[test]
+    fn a_report_is_of_the_grant_s_whole_use() {
+        let mut s = VolumeStatus::default();
+        let node_uid = NODE;
+        let used_for = VolumeUse::Read(A);
+        settled(&mut s, Wanted::On { node_uid, used_for });
+        settled(&mut s, Wanted::Nothing);
+        let gives_back = |used_for| Reported {
+            used_for: Some(used_for),
+            ..says(NODE, 1, A, false, true)
+        };
+        assert!(!reported(&mut s, gives_back(VolumeUse::Import(A))));
+        assert!(!s.is_released());
+        assert!(reported(&mut s, gives_back(used_for)) && s.is_released());
     }
 
-    /// A volume open since before the grants: its use goes on under a grant, without being closed;
-    /// without a use, its node's closed report ends it. Neither stays for ever.
-    #[test]
-    fn a_volume_open_before_the_grants_gets_its_grant_or_is_closed() {
-        let mut s = open_before_grants();
-        assert!(settled(&mut s, on(NODE, A)));
-        assert!(s.is_held_under(&s.grants[0]) && s.epoch == 1);
-        assert!(!settled(&mut s, on(NODE, A)));
-        // And ends as any other: a report of before the grant is not taken for it.
-        settled(&mut s, Wanted::Nothing);
-        reported(&mut s, says_none(false));
-        assert!(!s.is_released());
-        reported(&mut s, says(NODE, 1, A, false, true));
-        assert!(s.is_released());
+    /// One pass changes the grants of no more volumes than its cap, and the next goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_changes_a_bounded_number_of_grants() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let seam = Seam::scheduling(store.clone());
+        let key = |i: usize| {
+            let name = torngat_api::Name::new(format!("v{i}")).unwrap();
+            keys::volume(&torngat_api::Scope::Platform, &name).unwrap()
+        };
+        for i in 0..4 {
+            let v = serde_json::json!({
+                "metadata": {"name": format!("v{i}"), "scope": {"kind": "platform"},
+                             "uid": Uuid::now_v7(), "generation": 1},
+                "spec": {"volume_type": "fast", "size_gib": 1},
+                "status": {"phase": "ready"},
+            });
+            let value = serde_json::to_vec(&v).unwrap();
+            let put = store.put(key(i), value, torngat_store::Precondition::None);
+            put.await.unwrap();
+        }
+        let pass = async |left| {
+            let mut settling = Settling {
+                left,
+                ..Settling::new(&seam)
+            };
+            let mut count = 0;
+            for i in 0..4 {
+                let v = store.get(&key(i)).await.unwrap().unwrap();
+                let v: Volume = serde_json::from_slice(&v.value).unwrap();
+                count += settling.settle(&v, on(NODE, A)).await.unwrap();
+            }
+            count
+        };
+        assert_eq!(pass(2).await, 2);
+        assert_eq!(pass(1).await, 1, "the next ones");
+        store.shutdown().await.unwrap();
+    }
 
-        let mut s = open_before_grants();
-        assert!(!settled(&mut s, Wanted::Nothing));
-        assert!(!reported(&mut s, says_none(true)) && s.is_open());
-        assert!(reported(&mut s, says_none(false)));
-        assert!(s.is_released());
+    /// A replica that does not take itself for the leader changes no grant; the one that leads does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_leader_changes_grants() {
+        use crate::node_index::tests::{settled_leader, three};
+        let (_dirs, stores) = three().await;
+        let leader = settled_leader(&stores, None).await;
+        let name = torngat_api::Name::new("v").unwrap();
+        let v: Volume = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "v", "scope": {"kind": "platform"}, "uid": A, "generation": 1},
+            "spec": {"volume_type": "fast", "size_gib": 1},
+            "status": {"phase": "ready"},
+        }))
+        .unwrap();
+        let key = keys::volume(&torngat_api::Scope::Platform, &name).unwrap();
+        let value = serde_json::to_vec(&v).unwrap();
+        let put = leader.put(key, value, torngat_store::Precondition::None);
+        put.await.unwrap();
+        let changed = async |s: &torngat_store::Store| {
+            let seam = Seam::scheduling(s.clone());
+            Settling::new(&seam).settle(&v, on(NODE, A)).await.ok()
+        };
+        for s in stores.iter().filter(|s| s.id() != leader.id()) {
+            assert_eq!(changed(s).await, Some(0));
+        }
+        assert_eq!(changed(&leader).await, Some(1));
+        for s in &stores {
+            s.shutdown().await.unwrap();
+        }
     }
 
     #[test]
@@ -310,10 +386,14 @@ mod tests {
         settled(&mut s, of(VolumeUse::Import(A)));
         assert_eq!(s.grants[0].mode, VolumeMode::Writer);
         // The same image, now read: the import's grant ends first.
-        settled(&mut s, of(VolumeUse::Fill(A)));
+        settled(&mut s, of(VolumeUse::Read(A)));
         assert!(s.grants.len() == 1 && s.grants[0].ending);
-        reported(&mut s, says(NODE, 1, A, false, true));
-        settled(&mut s, of(VolumeUse::Fill(A)));
+        let given_back = Reported {
+            used_for: Some(VolumeUse::Import(A)),
+            ..says(NODE, 1, A, false, true)
+        };
+        reported(&mut s, given_back);
+        settled(&mut s, of(VolumeUse::Read(A)));
         assert_eq!((s.grants[0].mode, s.epoch), (VolumeMode::Reader, 2));
     }
 }

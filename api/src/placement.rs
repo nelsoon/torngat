@@ -215,7 +215,7 @@ mod tests {
             "pool": {"name": "marker-pool", "uid": marker}, "size_bytes": 10_u64 << 30,
             "granted_bytes": 7_340_917_340_917_u64, "formatted": true, "open": true,
             "grants": [{"node_uid": marker, "mode": "writer", "epoch": 4, "for": {"instance": uid(1)},
-                        "ending": true}],
+                        "open": true, "ending": true}],
             "attached_to": uid(1)});
         check(PlacedVolume::from(v), want);
 
