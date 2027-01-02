@@ -36,6 +36,11 @@ node; without them no update can be made.
 (`--platform`). It takes the file's checksum before anything is sent, creates the image with it, sends the parts and
 finishes the upload ([how](cli.md#images)). The API is unchanged.
 
+## The store's log is kept in several files
+
+A controller's `log/` holds several files of about 64 MiB instead of one of up to 1 GiB, and a write of a large object
+no longer makes the store pause for seconds. There is nothing to do: the existing log is taken over as it is.
+
 ## The scheduler's state comes from the controller program
 
 `status.scheduler` of the leading controller's node keeps its values and their meaning

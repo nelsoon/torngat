@@ -11,3 +11,8 @@ Local changes:
 - WalLogStore::closing: a signal that fires once the last clone is being dropped, before the
   log's close (pending records synced, flush worker joined), to tell a store that holds no clone
   any more from one whose close is slow.
+- Payload: an entry remembers its encoded length, taken when it is encoded or decoded, so the
+  payload cache no longer encodes every entry it keeps to measure it. The bytes on disk are the
+  same. `raft_log::Config` is exported.
+- WalLogStore::limited_get_log_entries: a read for replication stops at 4 MiB.
+- WalLogStore::cached_entries: how many entries the payload cache holds.
