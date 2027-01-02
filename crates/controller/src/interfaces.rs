@@ -710,7 +710,8 @@ pub(crate) async fn assigned_networks(kv: &impl Kv, node: &Name) -> Result<Vec<u
 /// its instances are on, the provider networks they name and the egress ones, without their
 /// statuses, and its own NAT address (`me` is its uid): its entry in the egress network's
 /// allocation record (`record` gives a provider network's by its name) if that record is of that
-/// network, and nothing else of a record.
+/// network, and nothing else of a record. None with its labels: all of it is one object, of at
+/// most [`torngat_proto::sync::MAX_OBJECT_BYTES`].
 pub(crate) fn node_networks<'a>(
     networks: Vec<Network>,
     provider_networks: Vec<ProviderNetwork>,
@@ -734,14 +735,16 @@ pub(crate) fn node_networks<'a>(
     };
     out.networks.iter_mut().for_each(strip);
     out.provider_networks.iter_mut().for_each(strip);
+    (out.host_networks.iter_mut()).for_each(|h| h.metadata.labels.clear());
     serde_json::to_vec(&out)
 }
 
 /// What nodes do not get of a network or provider network: its status (a private network's
 /// allocations name other instances; a provider network's object holds none since #144 S2-4n, but
-/// one stored before may), etag and update time.
+/// one stored before may), labels, etag and update time.
 pub(crate) fn strip<S>(o: &mut Object<S, NetworkStatus>) {
     o.status = NetworkStatus::default();
+    o.metadata.labels.clear();
     o.metadata.etag = None;
     o.metadata.update_time = None;
 }
@@ -758,6 +761,7 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::{Value, json};
+    use torngat_api::meta::{MAX_LABEL_VALUE_LEN, MAX_LABELS};
 
     use super::*;
     use crate::Controller;
@@ -901,6 +905,61 @@ mod tests {
         interfaces_once(ctl.sched()).await.unwrap();
         assert_eq!(record(&store).await.unwrap(), given);
         store.shutdown().await.unwrap();
+    }
+
+    /// What a node is sent of networks is one object for all of them, so its size is what all their
+    /// projects put in it: no label is in it, and with the longest names and the most labels on
+    /// each, 1500 networks fit the bound of one object.
+    #[test]
+    fn a_node_is_sent_no_labels_and_many_networks_fit() {
+        const NETWORKS: usize = 1500;
+        let long = |i: usize| n(&format!("n{i:04}{}", "x".repeat(58)));
+        let scope = Scope::Project {
+            org: long(0),
+            project: long(1),
+        };
+        // A quote takes two bytes in JSON.
+        let value = "\"".repeat(MAX_LABEL_VALUE_LEN);
+        let labels: BTreeMap<String, String> = (0..MAX_LABELS)
+            .map(|i| (format!("{i:02}{}", "k".repeat(61)), value.clone()))
+            .collect();
+        torngat_api::meta::validate_labels(&labels).unwrap();
+        let time = "2027-01-01T00:00:00.123456789Z";
+        let meta = |name: &Name, scope: &Scope| {
+            json!({"name": name, "scope": scope, "uid": Uuid::now_v7(), "cell": "c0",
+                   "labels": labels, "generation": u32::MAX, "create_time": time,
+                   "update_time": time, "etag": "e"})
+        };
+        let platform = Scope::Platform;
+        let networks: Vec<Network> = (0..NETWORKS)
+            .map(|i| {
+                let spec = json!({"provider": {"network": long(2)}});
+                let o = json!({"metadata": meta(&long(i), &scope), "spec": spec});
+                serde_json::from_value(o).unwrap()
+            })
+            .collect();
+        let provider: ProviderNetwork = serde_json::from_value(json!({
+            "metadata": meta(&long(2), &platform),
+            "spec": {"physnet": "p", "pool": {"scope": "external", "cidr": "203.0.113.0/24",
+                "gateway": "203.0.113.1", "first": "203.0.113.10", "last": "203.0.113.20"}},
+        }))
+        .unwrap();
+        let host: HostNetwork = serde_json::from_value(json!({
+            "metadata": meta(&long(3), &platform),
+            "spec": {"node": "n1", "uplink": "eno2", "roles": ["provider"], "physnet": "p"},
+        }))
+        .unwrap();
+        let sent = node_networks(networks, vec![provider], vec![host], None, |_| None).unwrap();
+        let most = torngat_proto::sync::MAX_OBJECT_BYTES;
+        assert!(sent.len() <= most, "{} bytes, at most {most}", sent.len());
+        let got: NodeNetworks = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(got.networks.len(), NETWORKS);
+        let metas = (got.networks.iter().map(|o| &o.metadata))
+            .chain(got.provider_networks.iter().map(|o| &o.metadata))
+            .chain(got.host_networks.iter().map(|o| &o.metadata));
+        for m in metas {
+            assert!(m.labels.is_empty(), "{} has labels", m.name);
+        }
     }
 
     /// F: an address on a provider network is given in its record; the provider network's object
