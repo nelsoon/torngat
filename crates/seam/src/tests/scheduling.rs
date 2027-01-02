@@ -1077,7 +1077,7 @@ impl Operations for Counted {
 }
 
 impl PlatformKeyOperations for Counted {
-    fn volume_key(&self, _: Name, _: Uuid, _: Scope, _: Name, _: Uuid) -> KeyFuture<'_> {
+    fn volume_key(&self, _: Name, _: Uuid, _: Scope, _: Name, _: Uuid, _: u64) -> KeyFuture<'_> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async {
             VolumeKeyAnswer {
@@ -1294,7 +1294,7 @@ pub(super) async fn every_operation(
         (
             "volume_key",
             text(
-                seam.volume_key(name(), uid, Scope::Platform, n("v"), uid)
+                seam.volume_key(name(), uid, Scope::Platform, n("v"), uid, 1)
                     .await
                     .key,
             ),

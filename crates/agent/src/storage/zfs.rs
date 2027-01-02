@@ -31,7 +31,10 @@ use torngat_proto::storage::v1::attach_volume_response::Device;
 use torngat_proto::storage::v1::*;
 use uuid::Uuid;
 
-use super::driver::{Driver, Marked, number, pool_ids, run_tool, volume_uid, what, write_zeros};
+use super::crypt::kernel_read_only;
+use super::driver::{
+    Driver, Marked, number, pool_ids, reads_only, run_tool, volume_uid, what, write_zeros,
+};
 
 const ZFS: &str = "/usr/sbin/zfs";
 const ZPOOL: &str = "/usr/sbin/zpool";
@@ -386,18 +389,33 @@ impl Group {
         dev.to_str().map(str::to_owned)
     }
 
-    /// The volume's device, once udev made it.
-    async fn wait_device(&self, uid: Uuid) -> Result<String, Status> {
+    /// The volume's device, once udev made it and the kernel has it in the mode asked for.
+    ///
+    /// `zfs set readonly` changes the device's mode first and stores the property after that, and ZFS
+    /// reads the property again at each opening of a device that nobody has open. So an opening in
+    /// between (udev looks at a device after each write and each change of mode) puts the last mode
+    /// back, until the device is closed. Hence the check, made with the device held open: the mode
+    /// seen then cannot change any more, as every later reading is of the property now stored. The
+    /// flag alone, read without opening, can be right just before such an opening turns it back.
+    async fn device_in_mode(&self, uid: Uuid, read_only: bool) -> Result<String, Status> {
+        let mode = if read_only {
+            "readonly=on"
+        } else {
+            "readonly=off"
+        };
+        zfs(&["set", mode, &self.path(uid)]).await?;
         let deadline = tokio::time::Instant::now() + DEVICE_WAIT;
         loop {
-            if let Some(dev) = self.device(uid).await {
-                return Ok(dev);
-            }
+            let why = match self.device(uid).await {
+                None => "no device yet".to_owned(),
+                Some(dev) => match kernel_read_only(Path::new(&dev)).await {
+                    Ok(ro) if ro == read_only => return Ok(dev),
+                    Ok(_) => "still open in its last mode".to_owned(),
+                    Err(e) => e.to_string(),
+                },
+            };
             if tokio::time::Instant::now() >= deadline {
-                return Err(Status::unavailable(format!(
-                    "{}: no device yet",
-                    self.link(uid)
-                )));
+                return Err(Status::unavailable(format!("{}: {why}", self.link(uid))));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -649,7 +667,7 @@ impl Driver for ZfsDriver {
         }
         // The header first, so that what is left cannot be opened; refused while in use, so that a
         // volume in use is never wiped.
-        let dev = g.wait_device(uid).await?;
+        let dev = g.device_in_mode(uid, false).await?;
         zero_head(&dev, v.size.min(LUKS_HEADER_BYTES)).await?;
         // udev looks at a device once it was written and closed: busy for a moment.
         let deadline = tokio::time::Instant::now() + DEVICE_WAIT;
@@ -676,7 +694,7 @@ impl Driver for ZfsDriver {
         if g.volume(uid).await?.is_none() {
             return Err(Status::not_found("no such volume"));
         }
-        let path = g.wait_device(uid).await?;
+        let path = g.device_in_mode(uid, reads_only(&r)?).await?;
         Ok(AttachVolumeResponse {
             device: Some(Device::Block(BlockDevice { path })),
         })

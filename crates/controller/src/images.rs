@@ -19,17 +19,20 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 use tonic::Status;
-use torngat_api::image::{Image, ImageFormat, ImagePhase, image_of, image_volume, staging_volume};
+use torngat_api::image::{Image, ImageFormat, ImagePhase, image_volume, staging_volume};
 use torngat_api::node::Node;
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{
-    GIB, MAX_VOLUME_GIB, StoragePool, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeType,
+    GIB, Grant, MAX_VOLUME_GIB, StoragePool, Volume, VolumeOwner, VolumePhase, VolumeSpec,
+    VolumeType, VolumeUse,
 };
 use torngat_api::{Name, Scope};
+use torngat_seam::{Reach, reach};
 use torngat_store::{Condition, Kv, Operation, StoreError, Transaction};
 use uuid::Uuid;
 
 use crate::disks::{changed, create_volume, delete_volume, new_volume};
+use crate::grants::{Settling, Wanted};
 use crate::one_uid::Unused;
 use crate::scheduler::{ScheduleError, list_all};
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, unreadable, usable};
@@ -73,18 +76,19 @@ fn choose_node(
         .pools
         .iter()
         .filter_map(|p| pools.get(p))
-        .filter(|p| usable(p) && live(&p.spec.node))
-        .map(|p| {
+        .map(|p| (reach(p), p))
+        .filter(|(Reach::One { node, .. }, p)| usable(p) && live(node))
+        .map(|(Reach::One { node, .. }, p)| {
             let free = p
                 .status
                 .capacity_bytes
                 .saturating_sub(p.status.reserved_bytes());
-            (free, p)
+            (free, p, node)
         })
         // Room for at least the smallest volume.
-        .filter(|(free, p)| *free >= rounded(p, GIB))
-        .max_by_key(|(free, _)| *free)
-        .map(|(_, p)| p.spec.node.clone())
+        .filter(|(free, p, _)| *free >= rounded(p, GIB))
+        .max_by_key(|(free, ..)| *free)
+        .map(|(.., node)| node.clone())
 }
 
 /// One pass. Returns how many objects it changed.
@@ -110,17 +114,19 @@ pub async fn images_once(s: &Sched) -> Result<usize, ScheduleError> {
             Some((crate::node_refs::node_name(&k)?, read))
         })
         .collect();
-    // The pools a new import may go to (they are read for nothing else): on an open node, by its
-    // id (#181).
-    let pools: BTreeMap<Name, StoragePool> = all::<StoragePool>(kv, &keys::storage_pools()?)
+    let mut pools: BTreeMap<Name, StoragePool> = all::<StoragePool>(kv, &keys::storage_pools()?)
         .await?
         .ok_or_else(unreadable)?
         .into_iter()
-        .filter(|(p, _)| {
-            matches!(nodes.get(&p.spec.node), Some(Ok(n)) if n.open && p.status.node_uid == Some(n.uid))
-        })
         .map(|(p, _)| (p.metadata.name.clone(), p))
         .collect();
+    // Before the steps below: a record they make is for the next pass.
+    let mut count = grants(Settling::new(kv), &volumes, &images, &pools).await?;
+    // Those a new import may go to: on an open node, by its id (#181).
+    pools.retain(|_, p| {
+        let Reach::One { node, uid } = reach(p);
+        matches!(nodes.get(node), Some(Ok(n)) if n.open && uid == Some(n.uid))
+    });
     let types: BTreeMap<Name, VolumeType> = all::<VolumeType>(kv, &keys::volume_types()?)
         .await?
         .ok_or_else(unreadable)?
@@ -147,7 +153,6 @@ pub async fn images_once(s: &Sched) -> Result<usize, ScheduleError> {
                 v.is_some_and(|v| unused_volumes.has(&v.metadata))
             })
     };
-    let mut count = 0;
     for (image, stored) in images.iter().filter(|(i, _)| !left(i)) {
         let copying = being_copied(&volumes, image);
         let r = step(
@@ -556,72 +561,86 @@ pub(crate) async fn assigned_images(
     Ok((images, settings))
 }
 
-/// Whether `v` holds or stages an image that `node` imports now (by the node's id, #181): then the
-/// node may have its key.
-pub(crate) async fn importing_on(
-    kv: &impl Kv,
-    node: &crate::identity::Caller,
-    v: &Volume,
-) -> Result<bool, PlaceError> {
-    let (Some(VolumeOwner::Image { image }), Some(name)) =
-        (v.status.owner, image_of(&v.metadata.name))
-    else {
-        return Ok(false);
+/// Brings the grants of the images' volumes in line with what the images want ([`crate::grants`]): an
+/// image's two volumes are written while it is imported, on the node that imports it, and its volume
+/// is read while a volume on that node is to be filled from it. Returns how many it changed.
+async fn grants(
+    mut settling: Settling<'_>,
+    volumes: &[(Volume, torngat_store::Versioned)],
+    images: &[(Image, torngat_store::Versioned)],
+    pools: &BTreeMap<Name, StoragePool>,
+) -> Result<usize, ScheduleError> {
+    let unused = Unused::of::<Volume>(volumes.iter().map(|(v, _)| &v.metadata));
+    let unused_images = Unused::of::<Image>(images.iter().map(|(i, _)| &i.metadata));
+    let by_uid: BTreeMap<(&Scope, Uuid), &Image> = images
+        .iter()
+        .filter(|(i, _)| !unused_images.has(&i.metadata))
+        .map(|(i, _)| ((&i.metadata.scope, i.metadata.uid), i))
+        .collect();
+    let on = |v: &Volume| {
+        let r = v.status.pool.as_ref()?;
+        let p = pools.get(&r.name).filter(|p| p.metadata.uid == r.uid)?;
+        Some(reach(p))
     };
-    let Some((i, _)) = get::<Image>(kv, &keys::image(&v.metadata.scope, &name)?).await? else {
-        return Ok(false);
-    };
-    Ok(i.metadata.uid == image
-        && i.metadata.delete_time.is_none()
-        && i.status.phase == ImagePhase::Importing
-        && node.holds(i.status.node.as_ref(), i.status.node_uid))
-}
-
-/// Whether `v` holds a ready image that a volume on `node` (by the node's id, #181) is being filled
-/// from: then the node may have its key, to copy it.
-pub(crate) async fn filling_on(
-    kv: &impl Kv,
-    node: &crate::identity::Caller,
-    v: &Volume,
-) -> Result<bool, PlaceError> {
-    let (Some(VolumeOwner::Image { image }), Some(name)) =
-        (v.status.owner, image_of(&v.metadata.name))
-    else {
-        return Ok(false);
-    };
-    if image_volume(&name).as_ref() != Ok(&v.metadata.name) {
-        return Ok(false);
-    }
-    let Some((i, _)) = get::<Image>(kv, &keys::image(&v.metadata.scope, &name)?).await? else {
-        return Ok(false);
-    };
-    if i.metadata.uid != image
-        || i.metadata.delete_time.is_some()
-        || i.status.phase != ImagePhase::Ready
-    {
-        return Ok(false);
-    }
-    let volumes = all::<Volume>(kv, &keys::all_volumes()?)
-        .await?
-        .ok_or_else(unreadable)?;
+    // The volumes to be filled, by the one that they are filled from.
+    let mut fills: BTreeMap<Uuid, Vec<&Volume>> = BTreeMap::new();
     for (u, _) in volumes {
-        let fills = u.status.fill.is_some_and(|f| f.volume == v.metadata.uid)
-            && may_fill(&v.metadata.scope, &u.metadata.scope)
+        if let Some(f) = &u.status.fill
             && !u.status.filled
-            && u.metadata.delete_time.is_none();
-        let Some(pool) = u.status.pool.as_ref().filter(|_| fills) else {
-            continue;
-        };
-        let on = get::<StoragePool>(kv, &keys::storage_pool(&pool.name)?)
-            .await?
-            .is_some_and(|(p, _)| {
-                p.metadata.uid == pool.uid && node.holds(Some(&p.spec.node), p.status.node_uid)
-            });
-        if on {
-            return Ok(true);
+            && u.metadata.delete_time.is_none()
+        {
+            fills.entry(f.volume).or_default().push(u);
         }
     }
-    Ok(false)
+    let mut count = 0;
+    for (v, _) in volumes.iter().filter(|(v, _)| !unused.has(&v.metadata)) {
+        // Of a gone image: deleted, and its node closes it first.
+        let image = (v.status.owner)
+            .and_then(|o| o.image())
+            .and_then(|i| by_uid.get(&(&v.metadata.scope, i)));
+        let (Some(image), Some(place)) = (image, on(v)) else {
+            continue;
+        };
+        let Reach::One {
+            uid: Some(node), ..
+        } = place
+        else {
+            continue;
+        };
+        let used_on = |used_for| Wanted::On {
+            node_uid: node,
+            used_for,
+        };
+        let uid = image.metadata.uid;
+        let holds_it = image_volume(&image.metadata.name).as_ref() == Ok(&v.metadata.name);
+        let to_fill = || {
+            fills.get(&v.metadata.uid).is_some_and(|all| {
+                all.iter()
+                    .any(|u| may_fill(&v.metadata.scope, &u.metadata.scope) && on(u) == Some(place))
+            })
+        };
+        let wanted = if image.metadata.delete_time.is_some() {
+            // Granted no more. One that its node has open stays while a volume there is to be filled
+            // from it, so that a copy that runs is not cut; another may still begin under it.
+            let read = VolumeUse::Read(uid);
+            let open = |g: &Grant| g.open && g.used_for == read;
+            match v.status.grants.iter().any(open) && to_fill() {
+                true => used_on(read),
+                false => Wanted::Nothing,
+            }
+        } else {
+            let imports = (image.status.node.as_ref())
+                .zip(image.status.node_uid)
+                .is_some_and(|(name, id)| place.is_on(name, id));
+            match image.status.phase {
+                ImagePhase::Importing if imports => used_on(VolumeUse::Import(uid)),
+                ImagePhase::Ready if holds_it && to_fill() => used_on(VolumeUse::Read(uid)),
+                _ => Wanted::Nothing,
+            }
+        };
+        count += settling.settle(v, wanted).await?;
+    }
+    Ok(count)
 }
 
 /// Whether a volume of `volume` may be filled from an image of `image`: of its own project, or of the

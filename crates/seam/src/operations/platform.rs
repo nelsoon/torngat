@@ -39,7 +39,8 @@ pub type KeyFuture<'a> = Pin<Box<dyn Future<Output = VolumeKeyAnswer> + Send + '
 pub trait PlatformKeyOperations: Send + Sync {
     /// `Volume.Key` (`GetVolumeKey`): the key of volume `name` of `scope`, of uid `uid`, for node
     /// `node`, the caller of enrollment `caller` (the id of the identity that authenticated it),
-    /// if that node may have it now. Logged on the controller program's side, given or refused.
+    /// if that node has the volume's grant at `epoch` and this is its present one. Logged on the
+    /// controller program's side, given or refused.
     fn volume_key(
         &self,
         node: Name,
@@ -47,6 +48,7 @@ pub trait PlatformKeyOperations: Send + Sync {
         scope: Scope,
         name: Name,
         uid: Uuid,
+        epoch: u64,
     ) -> KeyFuture<'_>;
 }
 

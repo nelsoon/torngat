@@ -451,6 +451,7 @@ mod tests {
         let answer = RegisterResponse {
             protocol: 3,
             protocol_oldest: 2,
+            ..Default::default()
         };
         assert_eq!(answer.encode_to_vec(), b"\x08\x03\x10\x02");
         PreviousRegisterResponse::decode(answer.encode_to_vec().as_slice()).unwrap();

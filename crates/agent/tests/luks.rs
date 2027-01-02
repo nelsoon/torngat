@@ -7,17 +7,33 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/modes.rs"]
+mod modes;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use torngat_agent::storage::crypt::Header;
+use torngat_agent::storage::crypt::{Header, Mapping};
 use torngat_agent::storage::luks2::{self, Slots};
-use torngat_agent::storage::{Crypt, Cryptsetup, Driver, FileDriver, mapping};
+use torngat_agent::storage::{Attachment, Crypt, Cryptsetup, Driver, FileDriver, mapping};
+use torngat_api::storage::VolumeUse;
 use torngat_proto::storage::v1::attach_volume_response::Device;
 use torngat_proto::storage::v1::*;
 use uuid::Uuid;
 
 const MIB: u64 = 1 << 20;
+/// What the volumes here are opened for.
+const USE: VolumeUse = VolumeUse::Instance(Uuid::from_u128(1));
+
+/// A mapping of `size` bytes, opened for [`USE`].
+fn open(size: u64) -> Mapping {
+    Mapping {
+        size,
+        read_only: false,
+        used_for: Some(USE),
+    }
+}
+
 const RULE: &str = "59-torngat-volumes.rules";
 
 fn run(cmd: &str, args: &[&str]) -> String {
@@ -110,6 +126,8 @@ async fn attach(d: &FileDriver, pool: &Option<Pool>, uid: Uuid) -> PathBuf {
         .attach_volume(AttachVolumeRequest {
             pool: pool.clone(),
             uid: uid.to_string(),
+            mode: AttachMode::Writer.into(),
+            epoch: 1,
         })
         .await
         .unwrap();
@@ -156,8 +174,10 @@ async fn volumes_on_loop_devices() {
     let key = [7u8; 32];
     c.format(&dev, &key).await.unwrap();
     assert_eq!(c.header(&dev).await.unwrap(), Header::Luks);
-    c.open(&dev, &name, &key).await.unwrap();
-    assert_eq!(c.opened().await.unwrap().get(&name), Some(&(48 * MIB)));
+    c.open(&Attachment::writable(&dev), &name, USE, &key)
+        .await
+        .unwrap();
+    assert_eq!(c.opened().await.unwrap().get(&name), Some(&open(48 * MIB)));
 
     // What the tenant writes is not probed; the same with another name is (the rule is what
     // stops it).
@@ -177,15 +197,21 @@ async fn volumes_on_loop_devices() {
     .await
     .unwrap();
     c.resize(&name, &key).await.unwrap();
-    assert_eq!(c.opened().await.unwrap().get(&name), Some(&(112 * MIB)));
+    assert_eq!(c.opened().await.unwrap().get(&name), Some(&open(112 * MIB)));
 
     c.close(&name).await.unwrap();
     assert!(!c.opened().await.unwrap().contains_key(&name));
-    assert!(c.open(&dev, &name, &[8u8; 32]).await.is_err());
+    assert!(
+        c.open(&Attachment::writable(&dev), &name, USE, &[8u8; 32])
+            .await
+            .is_err()
+    );
 
     // The control: a mapping with another name is probed and linked.
     let control = format!("tgtest-{}", Uuid::now_v7().simple());
-    c.open(&dev, &control, &key).await.unwrap();
+    c.open(&Attachment::writable(&dev), &control, USE, &key)
+        .await
+        .unwrap();
     let linked = labelled(&control, "tgcontrol");
     c.close(&control).await.unwrap();
     assert!(
@@ -349,7 +375,10 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
         }
         let slots = c.key_slots(&dev).await.unwrap();
         let judged = luks2::judged(&h);
-        let completed = c.open(&dev, &name, &key).await.is_ok();
+        let completed = c
+            .open(&Attachment::writable(&dev), &name, USE, &key)
+            .await
+            .is_ok();
         if completed {
             c.close(&name).await.unwrap();
         }
@@ -386,7 +415,9 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
         cut += 1;
         assert_eq!(c.header(&dev).await.unwrap(), Header::Blank);
         c.format(&dev, &key).await.unwrap();
-        c.open(&dev, &name, &key).await.unwrap();
+        c.open(&Attachment::writable(&dev), &name, USE, &key)
+            .await
+            .unwrap();
         c.close(&name).await.unwrap();
     }
     assert!(
@@ -478,4 +509,84 @@ async fn real_headers_are_read_as_cryptsetup_wrote_them() {
     .await
     .unwrap();
     d.release_pool(ReleasePoolRequest { pool }).await.unwrap();
+}
+
+/// A volume opened to be read: nothing below its mapping changes, not even a damaged copy of its
+/// header, which `cryptsetup` repairs when it may write. The control: opened to be written, it does.
+#[tokio::test]
+#[ignore = "needs root and cryptsetup"]
+async fn a_reader_s_device_is_read_only() {
+    use std::os::unix::fs::FileExt;
+    let root = scratch();
+    std::fs::create_dir(root.path().join("data")).unwrap();
+    let (d, c) = (FileDriver::new(root.path(), 1 << 30, true), Cryptsetup);
+    let pool = pool();
+    let claim = ClaimPoolRequest { pool: pool.clone() };
+    d.claim_pool(claim).await.unwrap();
+    modes::an_attach_keeps_to_its_mode(&d, &pool).await;
+
+    let uid = Uuid::now_v7();
+    let (name, key) = (mapping(uid), [7u8; 32]);
+    let created = CreateVolumeRequest {
+        pool: pool.clone(),
+        uid: uid.to_string(),
+        size_bytes: 64 * MIB,
+    };
+    d.create_volume(created).await.unwrap();
+    let dev = attach(&d, &pool, uid).await;
+    let mut attached = Attached::new(&dev, &name);
+    c.format(&dev, &key).await.unwrap();
+    // A device that can be written is not opened to be read.
+    let as_reader = |dev: &Path| Attachment::Block {
+        path: dev.to_owned(),
+        read_only: true,
+    };
+    let fill = VolumeUse::Read(Uuid::from_u128(2));
+    let refused = c.open(&as_reader(&dev), &name, fill, &key).await;
+    assert!(refused.unwrap_err().contains("can be written"));
+
+    // The header's second copy, damaged.
+    let f = std::fs::OpenOptions::new().write(true).open(&dev).unwrap();
+    f.write_all_at(&[0xa5; 512], 0x4000).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let damaged = head(&dev);
+    let reader = modes::attach(&d, &pool, uid, AttachMode::Reader)
+        .await
+        .unwrap();
+    attached.disarm();
+    let mut attached = Attached::new(&reader, &name);
+    c.open(&as_reader(&reader), &name, fill, &key)
+        .await
+        .unwrap();
+    let opened = Mapping {
+        size: 48 * MIB,
+        read_only: true,
+        used_for: Some(fill),
+    };
+    assert_eq!(c.opened().await.unwrap().get(&name), Some(&opened));
+    let mapped = Path::new("/dev/mapper").join(&name);
+    assert!(!modes::takes_write(&mapped, 1), "the mapping takes a write");
+    c.close(&name).await.unwrap();
+    assert!(head(&reader) == damaged, "its header changed");
+
+    // The control.
+    let dev = attach(&d, &pool, uid).await;
+    attached.disarm();
+    let mut attached = Attached::new(&dev, &name);
+    c.open(&Attachment::writable(&dev), &name, USE, &key)
+        .await
+        .unwrap();
+    assert!(modes::takes_write(&mapped, 1));
+    c.close(&name).await.unwrap();
+    assert!(
+        head(&dev) != damaged,
+        "not repaired: the test proves nothing"
+    );
+    let detach = DetachVolumeRequest {
+        pool: pool.clone(),
+        uid: uid.to_string(),
+    };
+    d.detach_volume(detach).await.unwrap();
+    attached.disarm();
 }

@@ -177,6 +177,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         tracing::info!(controller = %connector.addr(), session = spoken, speaks = %theirs,
             "control protocol of this session (what this controller speaks)");
         kept.reported(&status);
+        // An older controller tells none: then no volume is granted to this node.
+        let me = uuid::Uuid::parse_str(&answer.node_uid).ok();
         // Renewed over this connection; used from the next one on.
         let _renewal = Aborting(tokio::spawn(keep_certificate_renewed(
             client.clone(),
@@ -420,7 +422,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             .map(|b| serde_json::from_slice::<Instance>(b))
                             .collect::<Result<Vec<_>, _>>()?;
                         let assigned = lists.storage.as_ref().and_then(|s| {
-                            storage::Assigned::decode(s, storage::Assigned::instances(&instances))
+                            storage::Assigned::decode(s, storage::Assigned::instances(&instances), me)
                                 .map(std::sync::Arc::new)
                         });
                         // Not held, or undecodable: the networks stay as they are.

@@ -396,7 +396,7 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
             let id = uuid::Uuid::now_v7();
             let before = given.calls();
             let answer = seam
-                .volume_key(n("n1"), id, torngat_api::Scope::Platform, n("v"), id)
+                .volume_key(n("n1"), id, torngat_api::Scope::Platform, n("v"), id, 1)
                 .await;
             assert!(matches!(
                 answer.key,
@@ -946,7 +946,7 @@ async fn the_customers_program_s_handle_has_no_volume_key_and_no_backup() {
     // The volume's key asked on `node_facing`, the backup on `operators`.
     let ask = async |node_facing: &Seam, operators: &Seam| {
         let scope = torngat_api::Scope::Platform;
-        let key = node_facing.volume_key(n("n1"), id, scope, n("v"), id);
+        let key = node_facing.volume_key(n("n1"), id, scope, n("v"), id, 1);
         let key = key.await.key;
         [key.map(drop), operators.make_backup().await.map(drop)]
     };
@@ -990,7 +990,7 @@ async fn the_operators_program_s_handle_has_the_backup_and_no_volume_key() {
     let id = uuid::Uuid::now_v7();
     let ask = async |seam: &Seam| {
         let scope = torngat_api::Scope::Platform;
-        let key = seam.volume_key(n("n1"), id, scope, n("v"), id).await.key;
+        let key = seam.volume_key(n("n1"), id, scope, n("v"), id, 1).await.key;
         key.map(drop)
     };
     let operators = serving.for_operators();

@@ -4,6 +4,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/modes.rs"]
+mod modes;
+
 use std::io::{Read, Seek, SeekFrom};
 use std::process::Command;
 
@@ -121,6 +124,8 @@ async fn attach(d: &LvmDriver, p: &Option<Pool>, uid: Uuid) -> String {
         .attach_volume(AttachVolumeRequest {
             pool: p.clone(),
             uid: uid.to_string(),
+            mode: AttachMode::Writer.into(),
+            epoch: 1,
         })
         .await
         .unwrap();
@@ -229,6 +234,8 @@ async fn volumes_in_a_volume_group() {
         .attach_volume(AttachVolumeRequest {
             pool: p.clone(),
             uid: w.to_string(),
+            mode: AttachMode::Writer.into(),
+            epoch: 1,
         })
         .await;
     assert_eq!(err.map_err(code).unwrap_err(), Code::FailedPrecondition);
@@ -534,4 +541,17 @@ async fn a_volume_group_on_md_raid() {
     let tags = run("lvm", &["vgs", "--noheadings", "-o", "vg_tags", &bad_vg]);
     assert_eq!(tags, "", "a refused group is not marked");
     println!("ok: a group on an array on a volume of an instance is refused");
+}
+
+#[tokio::test]
+#[ignore = "needs root and lvm2"]
+async fn a_reader_s_device_is_read_only() {
+    let g = Group::new();
+    let (d, p) = (LvmDriver, pool(&g, Uuid::now_v7(), Uuid::now_v7()));
+    let claim = ClaimPoolRequest { pool: p.clone() };
+    d.claim_pool(claim).await.unwrap();
+    modes::an_attach_keeps_to_its_mode(&d, &p).await;
+    d.release_pool(ReleasePoolRequest { pool: p })
+        .await
+        .unwrap();
 }

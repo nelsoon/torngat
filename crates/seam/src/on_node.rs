@@ -48,6 +48,30 @@ const MEMBER_REMOVAL: &str = "a removal of a member role that is not over (its n
 const MEMBER_REMOVAL_UNREAD: &str =
     "a removal of a member role that cannot be told (a cleared mark that cannot be read)";
 
+/// From where a pool's volumes can be opened: every reader of a pool's node asks [`reach`], and
+/// matches on what it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach<'a> {
+    /// From one node, by its name and id (#181). Without the id, the pool is on no node.
+    One { node: &'a Name, uid: Option<Uuid> },
+}
+
+impl Reach<'_> {
+    /// Whether the node of this name and id reaches it: both, the id deciding.
+    pub fn is_on(&self, name: &Name, id: Uuid) -> bool {
+        let Reach::One { node, uid } = self;
+        *uid == Some(id) && *node == name
+    }
+}
+
+/// From where the volumes of `pool` can be opened.
+pub fn reach(pool: &StoragePool) -> Reach<'_> {
+    Reach::One {
+        node: &pool.spec.node,
+        uid: pool.status.node_uid,
+    }
+}
+
 /// Rows read per page of a listing.
 const PAGE: usize = 100;
 
@@ -107,7 +131,7 @@ pub async fn on_node(kv: &impl Kv, n: &Name) -> Result<Vec<&'static str>, OpErro
     };
     let pools = Prefix::new("platform", ["storagepools"])?;
     if any(kv, &pools, |p: &StoragePool| {
-        on(Some(&p.spec.node), p.status.node_uid)
+        uid.is_some_and(|u| reach(p).is_on(n, u))
     })
     .await?
     {

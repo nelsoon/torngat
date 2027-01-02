@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -10,13 +9,14 @@ use torngat_api::compute::{Instance, Runtime as RuntimeKind};
 use uuid::Uuid;
 
 use crate::hub::{AttachError, ConsoleIo};
+use crate::storage::Attachment;
 
 /// A disk for an instance: one of its volumes, open on this node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Disk {
     pub volume: Uuid,
     /// The decrypted device.
-    pub path: PathBuf,
+    pub attachment: Attachment,
     /// The instance boots from it.
     pub boot: bool,
     /// Its size in bytes, as the node last saw it.

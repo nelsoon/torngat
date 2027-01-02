@@ -87,7 +87,8 @@ async fn volume(e: &Env, scope: &Scope, name: &str, pool: &StoragePool, attached
         json!({}),
     );
     put(&e.store, keys::instance(scope, &n(&user)).unwrap(), &i).await;
-    let attached_to = attached.then(|| i["metadata"]["uid"].clone());
+    let attached_to: Option<Uuid> =
+        attached.then(|| serde_json::from_value(i["metadata"]["uid"].clone()).unwrap());
     let v = object(
         name,
         scope,
@@ -96,6 +97,8 @@ async fn volume(e: &Env, scope: &Scope, name: &str, pool: &StoragePool, attached
             "phase": "placed",
             "pool": {"name": pool.metadata.name, "uid": pool.metadata.uid},
             "attached_to": attached_to,
+            "epoch": 1,
+            "grants": common::grants(pool.spec.node.as_str(), attached_to),
         }),
     );
     let v: Volume = serde_json::from_value(v).unwrap();
@@ -118,6 +121,7 @@ async fn ask(e: &Env, node: &str, v: &Volume) -> VolumeKeyAnswer {
             v.metadata.scope.clone(),
             v.metadata.name.clone(),
             v.metadata.uid,
+            v.status.epoch,
         )
         .await
 }
@@ -223,13 +227,13 @@ async fn the_operation_refuses_in_the_order_the_endpoint_did() {
     );
     v.metadata.delete_time = None;
     // Row 8: no instance uses it.
-    v.status.attached_to = None;
+    common::use_on(&mut v, "n1", None);
     save(&e, &v).await;
     assert_eq!(
         refusal(ask(&e, "n1", &v).await),
         refused("no instance uses the volume")
     );
-    v.status.attached_to = user;
+    common::use_on(&mut v, "n1", user);
     // Row 9: formatted, or its format started, without a key record.
     v.status.formatted = true;
     save(&e, &v).await;
@@ -255,7 +259,7 @@ async fn the_operation_refuses_in_the_order_the_endpoint_did() {
     );
     set_phase(&e, "n1", "active").await;
     // Being deleted and not attached: row 7.
-    w.status.attached_to = None;
+    common::use_on(&mut w, "n1", None);
     save(&e, &w).await;
     assert_eq!(
         refusal(ask(&e, "n1", &w).await),
@@ -285,6 +289,53 @@ async fn the_operation_refuses_in_the_order_the_endpoint_did() {
         before,
         "the tombstone alone, as it was"
     );
+    e.store.shutdown().await.unwrap();
+}
+
+/// The key of a volume goes only to the node that has its grant, asked with the grant's epoch, and
+/// not once the grant ends: a node that read an older grant, or none, gets nothing, and nothing is
+/// written for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_goes_only_to_a_grant_of_this_epoch() {
+    let e = env_with(Vec::new(), false, false).await;
+    set_phase(&e, "n1", "active").await;
+    let p = pool(&e, "n1-data", "n1", true).await;
+    let mut v = volume(&e, &web(), "a", &p, true).await;
+    v.status.epoch = 2;
+    v.status.grants[0].epoch = 2;
+    save(&e, &v).await;
+    let asked = async |epoch| {
+        let mut with = v.clone();
+        with.status.epoch = epoch;
+        ask(&e, "n1", &with).await
+    };
+    let changed = refused("the volume's grant has changed");
+    for epoch in [0, 1, 3] {
+        assert_eq!(refusal(asked(epoch).await), changed, "{epoch}");
+    }
+    let mut ends = v.clone();
+    ends.status.grants[0].ending = true;
+    save(&e, &ends).await;
+    assert_eq!(refusal(asked(2).await), changed, "ending");
+    // Attached, but not granted; and granted to another node, or at another epoch than the volume's.
+    let none = refused("no instance uses the volume");
+    let mut not = v.clone();
+    not.status.grants.clear();
+    save(&e, &not).await;
+    assert_eq!(refusal(asked(2).await), none, "not granted");
+    not = v.clone();
+    not.status.grants[0].node_uid = node_uid("n2");
+    save(&e, &not).await;
+    assert_eq!(refusal(asked(2).await), none, "another node's");
+    not = v.clone();
+    not.status.grants[0].epoch = 1;
+    save(&e, &not).await;
+    for epoch in [1, 2] {
+        assert_eq!(refusal(asked(epoch).await), none, "an older grant");
+    }
+    assert!(key_records(&e).await.is_empty(), "no record made");
+    save(&e, &v).await;
+    assert_eq!(given(asked(2).await).0, 2, "the control");
     e.store.shutdown().await.unwrap();
 }
 
@@ -479,7 +530,7 @@ async fn a_tombstone_written_between_the_read_and_the_write_gives_no_key() {
         v.metadata.uid,
     );
     let call = tokio::spawn(async move {
-        seam.volume_key(n("n1"), node_uid("n1"), scope, name, uid)
+        seam.volume_key(n("n1"), node_uid("n1"), scope, name, uid, 1)
             .await
     });
     reached.await.unwrap();
@@ -557,7 +608,7 @@ async fn a_serving_program_that_writes_the_attachment_gets_the_key() {
         .await
         .unwrap();
     let mut attached = v.clone();
-    attached.status.attached_to = Some(Uuid::now_v7());
+    common::use_on(&mut attached, "n1", Some(Uuid::now_v7()));
     let at = keys::volume(&web(), &n("a")).unwrap();
     seam.put(
         at,
@@ -573,6 +624,7 @@ async fn a_serving_program_that_writes_the_attachment_gets_the_key() {
             web(),
             n("a"),
             v.metadata.uid,
+            1,
         )
         .await;
     assert_eq!(given(got).0, 2, "the key, made for it");
@@ -715,7 +767,7 @@ async fn end_project_key(e: &Env, uid: Uuid) {
 fn asked(e: &Env, v: &Volume) -> tokio::task::JoinHandle<VolumeKeyAnswer> {
     let (seam, m) = (e.ctl.seam.clone(), v.metadata.clone());
     tokio::spawn(async move {
-        seam.volume_key(n("n1"), node_uid("n1"), m.scope, m.name, m.uid)
+        seam.volume_key(n("n1"), node_uid("n1"), m.scope, m.name, m.uid, 1)
             .await
     })
 }

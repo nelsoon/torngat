@@ -2112,13 +2112,15 @@ async fn pool_of(three: &Three, name: &str, node: &str) -> serde_json::Value {
 async fn volume_in(three: &Three, name: &str, pool: &serde_json::Value) -> Uuid {
     // A key is made only in a project that is there.
     torngat_apiserver::testing::write_project(&three.leader().await, "acme", "web").await;
-    let uid = Uuid::now_v7();
+    let (uid, user) = (Uuid::now_v7(), Uuid::now_v7());
+    let node = pool["spec"]["node"].as_str().unwrap();
     let o = json!({
         "metadata": {"name": name, "scope": scope(), "uid": uid, "generation": 1},
         "spec": {"volume_type": "fast", "size_gib": 1},
         "status": {"phase": "placed",
                    "pool": {"name": pool["metadata"]["name"], "uid": pool["metadata"]["uid"]},
-                   "attached_to": Uuid::now_v7()},
+                   "attached_to": user, "epoch": 1,
+                   "grants": common::grants(node, Some(user))},
     });
     three
         .write(
@@ -2138,6 +2140,7 @@ async fn pull_key(c: &mut ControlClient, name: &str, uid: Uuid) -> Result<Vec<u8
         project: "web".into(),
         name: name.into(),
         uid: uid.to_string(),
+        epoch: 1,
     })
     .await
     .map(|r| r.into_inner().key)

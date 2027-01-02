@@ -1153,6 +1153,8 @@ message VolumeKeyRequest {
   string node = 1;
   bytes caller = 2;
   VolumeRequest volume = 3;
+  // The epoch of the grant that the node read.
+  uint64 epoch = 4;
 }
 
 message VolumeKeyAnswer {

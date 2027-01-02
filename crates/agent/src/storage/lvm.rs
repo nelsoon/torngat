@@ -22,7 +22,7 @@ use torngat_proto::storage::v1::*;
 use uuid::Uuid;
 
 use super::driver::{
-    Driver, Marked, healthy, number, pool_ids, run_tool, volume_uid, what, write_zeros,
+    Driver, Marked, healthy, number, pool_ids, reads_only, run_tool, volume_uid, what, write_zeros,
 };
 use super::md::{self, Sysfs};
 use crate::qemu::SYSTEMCTL;
@@ -68,6 +68,9 @@ struct Lv {
     lv_tags: String,
     lv_active: String,
     lv_dm_path: String,
+    /// `writeable`, or `read-only` with what made it so.
+    #[serde(default)]
+    lv_permissions: String,
 }
 
 impl Lv {
@@ -79,6 +82,9 @@ impl Lv {
     }
     fn active(&self) -> bool {
         !self.lv_active.is_empty()
+    }
+    fn read_only(&self) -> bool {
+        self.lv_permissions.starts_with("read-only")
     }
 }
 
@@ -202,7 +208,11 @@ async fn own_arrays(vg: &str) -> Result<Vec<String>, Status> {
 async fn lvs(vg: &str) -> Result<Vec<Lv>, Status> {
     let mut a = vec!["lvs"];
     a.extend(JSON);
-    a.extend(["-o", "lv_name,lv_size,lv_tags,lv_active,lv_dm_path", vg]);
+    a.extend([
+        "-o",
+        "lv_name,lv_size,lv_tags,lv_active,lv_dm_path,lv_permissions",
+        vg,
+    ]);
     report(&a, "lv").await
 }
 
@@ -282,10 +292,25 @@ impl Group {
 
     /// Activates it; its device.
     async fn activate(&self, lv: &Lv) -> Result<String, Status> {
+        self.activated(lv, &[]).await
+    }
+
+    /// Activates it so that the kernel refuses writes to its device. Nothing of that is stored in the
+    /// group: the next activation is as usual again.
+    async fn activate_read_only(&self, lv: &Lv) -> Result<String, Status> {
+        let list = format!("activation/read_only_volume_list=[\"{}\"]", self.at(lv));
+        self.activated(lv, &["--config", &list]).await
+    }
+
+    async fn activated(&self, lv: &Lv, how: &[&str]) -> Result<String, Status> {
         if !lv.lv_dm_path.starts_with("/dev/") {
             return Err(Status::internal("lvm: no device path"));
         }
-        lvm(&["lvchange", "--activate=y", &self.at(lv)]).await?;
+        let at = self.at(lv);
+        let mut args = vec!["lvchange", "--activate=y"];
+        args.extend(how);
+        args.push(&at);
+        lvm(&args).await?;
         Ok(lv.lv_dm_path.clone())
     }
 
@@ -525,7 +550,16 @@ impl Driver for LvmDriver {
         if lv.has(ZEROING) {
             return Err(Status::failed_precondition("the volume is not made yet"));
         }
-        let path = g.activate(&lv).await?;
+        let read_only = reads_only(&r)?;
+        // An activation does not change the mode of an active one.
+        if lv.active() && lv.read_only() != read_only {
+            g.deactivate(&lv).await?;
+        }
+        let path = if read_only {
+            g.activate_read_only(&lv).await?
+        } else {
+            g.activate(&lv).await?
+        };
         Ok(AttachVolumeResponse {
             device: Some(Device::Block(BlockDevice { path })),
         })

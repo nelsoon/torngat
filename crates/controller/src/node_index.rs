@@ -80,7 +80,7 @@ use torngat_members::leader::{Current, Follow, Lead, Wants};
 use torngat_seam::allocations::Allocations;
 use torngat_seam::holds::{self, Suspended};
 use torngat_seam::record::{self, Scoped};
-use torngat_seam::{Seam, Toward};
+use torngat_seam::{Reach, Seam, Toward, reach};
 #[cfg(test)]
 use torngat_store::Store;
 use torngat_store::{
@@ -744,13 +744,16 @@ impl World {
             }
             Kind::Pool => {
                 let row = value.map(|v| {
-                    unit(decode::<StoragePool>(v).map(|p| Pool {
-                        node: p.spec.node,
-                        node_uid: p.status.node_uid,
-                        claimed: p.status.claimed,
-                        uid: p.metadata.uid,
-                        bytes: v.into(),
-                        rev: revision,
+                    unit(decode::<StoragePool>(v).map(|p| {
+                        let Reach::One { node, uid } = reach(&p);
+                        Pool {
+                            node: node.clone(),
+                            node_uid: uid,
+                            claimed: p.status.claimed,
+                            uid: p.metadata.uid,
+                            bytes: v.into(),
+                            rev: revision,
+                        }
                     }))
                 });
                 let row = self.noted(key, revision, row);

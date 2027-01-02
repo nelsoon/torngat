@@ -1171,7 +1171,7 @@ async fn a_storage_report_that_gives_back_is_sent_while_held_back() {
     put(&e, i1_key.clone(), &i1).await;
     until("open, as the controller has it", within, || async {
         let s = volume_now().await.unwrap().status;
-        s.open && s.formatted
+        s.is_open() && s.formatted
     })
     .await;
 
@@ -1188,7 +1188,7 @@ async fn a_storage_report_that_gives_back_is_sent_while_held_back() {
     change(&e, i1_key, |i: &mut Value| i["spec"]["disks"] = json!([])).await;
     until("closed and released", within, || async {
         let s = volume_now().await.unwrap().status;
-        !s.open && s.attached_to.is_none()
+        !s.is_open() && s.attached_to.is_none()
     })
     .await;
     // Deleted: its blocks, then the object.

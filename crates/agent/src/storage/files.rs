@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tonic::Status;
@@ -13,12 +14,15 @@ use torngat_proto::storage::v1::attach_volume_response::Device;
 use torngat_proto::storage::v1::*;
 use uuid::Uuid;
 
-use super::driver::Driver;
+use super::driver::{Driver, reads_only};
 
 const MARK: &str = ".torngat-pool";
 const SUFFIX: &str = ".img";
 /// Sizes are rounded up to this, like LVM extents.
 pub const ALLOCATION_UNIT: u64 = 4 << 20;
+/// How long a loop device told to go may stay: whoever has it open (udev looks at each new one)
+/// keeps it until they close it.
+const GONE_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub struct FileDriver {
@@ -28,6 +32,29 @@ pub struct FileDriver {
     loop_devices: bool,
     /// Attached files, without loop devices.
     attached: Mutex<BTreeSet<PathBuf>>,
+    /// Where `losetup` is looked for instead of `PATH`: a test's own.
+    tools: Option<std::ffi::OsString>,
+}
+
+/// A loop device, as the kernel has it.
+struct Loop {
+    dev: String,
+    read_only: bool,
+    /// Detached already, and there only until its last user closes it.
+    leaving: bool,
+}
+
+/// A line of `losetup --list --output NAME,RO,AUTOCLEAR`. One that is not whole is of a device that
+/// went while it was read: taken as leaving.
+fn loop_of(line: &str) -> Option<Loop> {
+    let mut columns = line.split_whitespace();
+    let dev = columns.next()?.to_owned();
+    let (read_only, leaving) = (columns.next(), columns.next());
+    Some(Loop {
+        dev,
+        read_only: read_only == Some("1"),
+        leaving: leaving != Some("0"),
+    })
 }
 
 impl FileDriver {
@@ -38,6 +65,7 @@ impl FileDriver {
             capacity,
             loop_devices,
             attached: Mutex::default(),
+            tools: None,
         }
     }
 
@@ -102,24 +130,75 @@ impl FileDriver {
         Ok(())
     }
 
-    /// Loop devices of `file`.
-    async fn loops(file: &Path) -> Result<Vec<String>, Status> {
-        let out = losetup(
-            &["--list", "--noheadings", "--output", "NAME", "--associated"],
-            file,
-        )
-        .await?;
-        Ok(out
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect())
+    async fn losetup(&self, args: &[&str], file: &Path) -> Result<String, Status> {
+        let out = tokio::process::Command::new("losetup")
+            .args(args)
+            .arg(file)
+            .envs(self.tools.iter().map(|t| ("PATH", t)))
+            .output()
+            .await
+            .map_err(io)?;
+        if !out.status.success() {
+            return Err(Status::internal(format!(
+                "losetup: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Loop devices of `file`, also those that are leaving.
+    async fn loops(&self, file: &Path) -> Result<Vec<Loop>, Status> {
+        let columns = "NAME,RO,AUTOCLEAR";
+        let args = [
+            "--list",
+            "--noheadings",
+            "--output",
+            columns,
+            "--associated",
+        ];
+        let out = self.losetup(&args, file).await?;
+        Ok(out.lines().filter_map(loop_of).collect())
+    }
+
+    /// Detaches the loop devices of `file`, but one that is attached in the mode `keep`, which is the
+    /// answer. Returns once the others are gone: `losetup --detach` does not wait for a device that
+    /// someone has open, and `losetup --find --nooverlap` gives such a one out again, in its old mode.
+    async fn detach_loops(
+        &self,
+        file: &Path,
+        keep: Option<bool>,
+    ) -> Result<Option<String>, Status> {
+        let deadline = tokio::time::Instant::now() + GONE_WAIT;
+        let mut failed = None;
+        let mut pause = Duration::from_millis(20);
+        loop {
+            let (kept, others): (Vec<_>, Vec<_>) = self
+                .loops(file)
+                .await?
+                .into_iter()
+                .partition(|l| !l.leaving && keep == Some(l.read_only));
+            let Some(other) = others.first() else {
+                return Ok(kept.into_iter().next().map(|l| l.dev));
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(failed.unwrap_or_else(|| {
+                    Status::unavailable(format!("{} is still in use", other.dev))
+                }));
+            }
+            // Told once: its number may be another file's by the next time.
+            for l in others.iter().filter(|l| !l.leaving) {
+                // It may have gone since it was listed: the next list tells.
+                failed = self.losetup(&["--detach"], Path::new(&l.dev)).await.err();
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(1));
+        }
     }
 
     async fn is_attached(&self, file: &Path) -> Result<bool, Status> {
         if self.loop_devices {
-            Ok(!Self::loops(file).await?.is_empty())
+            Ok(!self.loops(file).await?.is_empty())
         } else {
             Ok(self.attached().contains(file))
         }
@@ -134,26 +213,20 @@ fn io(e: std::io::Error) -> Status {
     Status::internal(e.to_string())
 }
 
+/// Stands for what the kernel does with a device, where the volume is the file itself.
+async fn set_writable(file: &Path, writable: bool) -> Result<(), Status> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if writable { 0o600 } else { 0o400 };
+    let permissions = std::fs::Permissions::from_mode(mode);
+    tokio::fs::set_permissions(file, permissions)
+        .await
+        .map_err(io)
+}
+
 fn rounded(bytes: u64) -> u64 {
     bytes
         .div_ceil(ALLOCATION_UNIT)
         .saturating_mul(ALLOCATION_UNIT)
-}
-
-async fn losetup(args: &[&str], file: &Path) -> Result<String, Status> {
-    let out = tokio::process::Command::new("losetup")
-        .args(args)
-        .arg(file)
-        .output()
-        .await
-        .map_err(io)?;
-    if !out.status.success() {
-        return Err(Status::internal(format!(
-            "losetup: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 impl Driver for FileDriver {
@@ -253,8 +326,8 @@ impl Driver for FileDriver {
         f.set_len(want).await.map_err(io)?;
         f.sync_all().await.map_err(io)?;
         if self.loop_devices {
-            for dev in Self::loops(&file).await? {
-                losetup(&["--set-capacity"], Path::new(&dev)).await?;
+            for l in self.loops(&file).await? {
+                self.losetup(&["--set-capacity"], Path::new(&l.dev)).await?;
             }
         }
         Ok(GrowVolumeResponse { size_bytes: want })
@@ -289,15 +362,22 @@ impl Driver for FileDriver {
         if tokio::fs::metadata(&file).await.is_err() {
             return Err(Status::not_found("no such volume"));
         }
+        let read_only = reads_only(&r)?;
         let path = if self.loop_devices {
-            match Self::loops(&file).await?.into_iter().next() {
+            match self.detach_loops(&file, Some(read_only)).await? {
                 Some(dev) => dev,
-                None => losetup(&["--find", "--show", "--nooverlap"], &file)
-                    .await?
-                    .trim()
-                    .to_owned(),
+                None => {
+                    let mut args = vec!["--find", "--nooverlap"];
+                    args.extend(read_only.then_some("--read-only"));
+                    self.losetup(&args, &file).await?;
+                    // Whatever it attached: only a device that the kernel has in this mode is given.
+                    self.detach_loops(&file, Some(read_only))
+                        .await?
+                        .ok_or_else(|| Status::internal("no loop device in the mode asked for"))?
+                }
             }
         } else {
+            set_writable(&file, !read_only).await?;
             self.attached().insert(file.clone());
             file.to_string_lossy().into_owned()
         };
@@ -313,10 +393,9 @@ impl Driver for FileDriver {
             return Ok(DetachVolumeResponse {});
         }
         if self.loop_devices {
-            for dev in Self::loops(&file).await? {
-                losetup(&["--detach"], Path::new(&dev)).await?;
-            }
+            self.detach_loops(&file, None).await?;
         } else {
+            set_writable(&file, true).await?;
             self.attached().remove(&file);
         }
         Ok(DetachVolumeResponse {})
@@ -418,6 +497,8 @@ mod tests {
         let at = AttachVolumeRequest {
             pool: p.clone(),
             uid: v.to_string(),
+            mode: AttachMode::Writer.into(),
+            epoch: 1,
         };
         let Some(Device::Block(b)) = d.attach_volume(at).await.unwrap().device else {
             unreachable!()
@@ -462,5 +543,101 @@ mod tests {
             .await
             .unwrap();
         assert!(!root.path().join("data").join(MARK).exists());
+    }
+
+    /// A driver on a fake `losetup` (`tests/support/losetup`), whose devices stay `lists` more lists
+    /// after they were detached, with a claimed pool and a volume in it.
+    async fn on_fake_loops(root: &Path, lists: &str) -> (FileDriver, Option<Pool>, Uuid) {
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/losetup");
+        std::os::unix::fs::symlink(fake, root.join("losetup")).unwrap();
+        std::fs::write(root.join("stays"), lists).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        let mut d = FileDriver::new(root, 100 * MIB, true);
+        d.tools = Some(format!("{}:/usr/bin:/bin", root.display()).into());
+        let (p, v) = (pool("c1"), Uuid::now_v7());
+        let claim = ClaimPoolRequest { pool: p.clone() };
+        d.claim_pool(claim).await.unwrap();
+        d.create_volume(create(&p, v, 32 * MIB)).await.unwrap();
+        (d, p, v)
+    }
+
+    /// Attaches the volume: whether the fake has the device given read-only.
+    async fn attached(
+        d: &FileDriver,
+        p: &Option<Pool>,
+        v: Uuid,
+        mode: AttachMode,
+    ) -> Result<bool, Status> {
+        let request = AttachVolumeRequest {
+            pool: p.clone(),
+            uid: v.to_string(),
+            mode: mode.into(),
+            epoch: 1,
+        };
+        let Some(Device::Block(b)) = d.attach_volume(request).await?.device else {
+            unreachable!()
+        };
+        let state = std::fs::read_to_string(&b.path).unwrap();
+        let mut words = state.split_whitespace();
+        let (read_only, leaving) = (words.next().unwrap(), words.next().unwrap());
+        assert_eq!(leaving, "0", "the device given goes away: {state}");
+        Ok(read_only == "1")
+    }
+
+    /// `losetup --detach` returns while someone (udev) still has the device open, and a device that
+    /// is leaving is given out again, as it was.
+    #[tokio::test]
+    async fn a_loop_device_that_is_slow_to_go_is_waited_for() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (d, p, v) = on_fake_loops(root.path(), "3").await;
+        let (writer, reader) = (AttachMode::Writer, AttachMode::Reader);
+        let detach = DetachVolumeRequest {
+            pool: p.clone(),
+            uid: v.to_string(),
+        };
+        for (mode, detached) in [
+            (writer, false),
+            (reader, false),
+            (reader, false),
+            (writer, false),
+            (reader, true),
+            (writer, true),
+            (writer, true),
+        ] {
+            if detached {
+                d.detach_volume(detach.clone()).await.unwrap();
+            }
+            let read_only = attached(&d, &p, v, mode).await.unwrap();
+            assert_eq!(read_only, mode == reader, "{mode:?}");
+        }
+        // Detached means gone: it is deleted at once.
+        d.detach_volume(detach).await.unwrap();
+        let delete = DeleteVolumeRequest {
+            pool: p,
+            uid: v.to_string(),
+        };
+        d.delete_volume(delete).await.unwrap();
+    }
+
+    /// One that stays is an error, of the detach and of an attach in either mode.
+    #[tokio::test(start_paused = true)]
+    async fn a_loop_device_that_stays_is_neither_given_nor_called_detached() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (d, p, v) = on_fake_loops(root.path(), "-1").await;
+        assert!(!attached(&d, &p, v, AttachMode::Writer).await.unwrap());
+        let detach = DetachVolumeRequest {
+            pool: p.clone(),
+            uid: v.to_string(),
+        };
+        let stays = d.detach_volume(detach.clone()).await.unwrap_err();
+        assert_eq!(stays.code(), Code::Unavailable);
+        for mode in [AttachMode::Reader, AttachMode::Writer] {
+            let stays = attached(&d, &p, v, mode).await.unwrap_err();
+            assert_eq!(stays.code(), Code::Unavailable, "{mode:?}");
+        }
+        // Closed at last.
+        std::fs::write(root.path().join("stays"), "0").unwrap();
+        d.detach_volume(detach).await.unwrap();
+        assert!(attached(&d, &p, v, AttachMode::Reader).await.unwrap());
     }
 }

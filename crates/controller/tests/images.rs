@@ -15,7 +15,7 @@ use tonic::transport::Channel;
 use torngat_api::Scope;
 use torngat_api::image::{Image, ImageFormat, ImagePhase};
 use torngat_api::operation::{Operation, OperationVerb};
-use torngat_api::storage::{StoragePool, Volume, VolumeOwner, VolumePhase};
+use torngat_api::storage::{StoragePool, Volume, VolumeOwner, VolumePhase, VolumeUse};
 use torngat_controller::keys;
 use torngat_proto::v1::control_client::ControlClient;
 use torngat_proto::v1::{ImageReport, PoolReport, VolumeKeyRequest, VolumeReport};
@@ -168,6 +168,7 @@ async fn key(c: &mut Client, v: &Volume) -> Result<Vec<u8>, Code> {
         project,
         name: v.metadata.name.to_string(),
         uid: v.metadata.uid.to_string(),
+        epoch: v.status.epoch,
     })
     .await
     .map(|r| r.into_inner().key)
@@ -229,7 +230,7 @@ async fn a_platform_image_is_imported_and_deleted() {
     until("staging placed", || async {
         volume_now(&e, &p, "debian-staging")
             .await
-            .is_some_and(|v| v.status.phase == VolumePhase::Placed)
+            .is_some_and(|v| v.status.phase == VolumePhase::Placed && !v.status.grants.is_empty())
     })
     .await;
     let staging = volume_now(&e, &p, "debian-staging").await.unwrap();
@@ -922,6 +923,19 @@ async fn the_agent_imports_images() {
             .unwrap();
     }
     assert_eq!(head, disk, "the boot disk does not hold the image");
+    // The image's volume was written by its import, and only read to fill the boot disk.
+    let opened = |uid: Uuid| -> Vec<_> {
+        let name = torngat_agent::storage::mapping(uid);
+        let history = crypt.state().history.clone();
+        let of = history.into_iter().filter(|(at, _)| *at == name);
+        of.filter_map(|(_, used)| used).collect()
+    };
+    let of_image = opened(target.metadata.uid);
+    let (import, fill) = (good.metadata.uid, VolumeUse::Read(good.metadata.uid));
+    assert_eq!(of_image.first(), Some(&(VolumeUse::Import(import), false)));
+    assert_eq!(of_image.last(), Some(&(fill, true)));
+    let user = VolumeUse::Instance(web.metadata.uid);
+    assert_eq!(opened(boot.metadata.uid), [(user, false)]);
     until("told", || async {
         inst("other").await.status.message.as_deref() == Some("image bad failed")
     })
@@ -1078,6 +1092,27 @@ async fn an_image_volume_s_key_is_given_only_for_a_fill() {
     let vkey = keys::volume(&good.metadata.scope, &good.metadata.name).unwrap();
     let ikey = keys::image(&Scope::Platform, &n("debian")).unwrap();
     let time = Some(time::OffsetDateTime::now_utc());
+    let source = async || {
+        let v = volume_now(&e, &from.metadata.scope, from.metadata.name.as_str());
+        v.await.unwrap()
+    };
+    // A pass, with what the node says then of a grant that ends: it holds nothing.
+    let pass = async |c: &mut Client| {
+        torngat_controller::images_once(e.ctl.sched())
+            .await
+            .unwrap();
+        let v = source().await;
+        if let Some(g) = v.status.grants.iter().find(|g| g.ending) {
+            let released = VolumeReport {
+                epoch: g.epoch,
+                used_for: Some(common::said(g.used_for)),
+                released: true,
+                created: true,
+                ..volume_report(&v)
+            };
+            c.report_volume(released).await.unwrap();
+        }
+    };
     for what in [
         "filled",
         "being deleted",
@@ -1088,7 +1123,12 @@ async fn an_image_volume_s_key_is_given_only_for_a_fill() {
     ] {
         put(&e.store, vkey.clone(), &good).await;
         put(&e.store, ikey.clone(), &img).await;
+        // A failed image's volume is deleted by the pass.
+        let at = keys::volume(&from.metadata.scope, &from.metadata.name).unwrap();
+        put(&e.store, at, &from).await;
         // The control before each: being filled from it.
+        pass(&mut n1).await;
+        let from = source().await;
         let got = key(&mut n1, &from).await;
         assert_eq!(got.map(|k| k.len()), Ok(32), "before: {what}");
         assert_eq!(key(&mut n2, &from).await, Err(Code::PermissionDenied));
@@ -1106,6 +1146,7 @@ async fn an_image_volume_s_key_is_given_only_for_a_fill() {
         }
         put(&e.store, vkey.clone(), &v).await;
         put(&e.store, ikey.clone(), &i).await;
+        pass(&mut n1).await;
         assert_eq!(key(&mut n1, &from).await, no, "{what}");
     }
     e.store.shutdown().await.unwrap();

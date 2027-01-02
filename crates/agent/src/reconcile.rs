@@ -594,7 +594,7 @@ mod tests {
         .unwrap();
         let disk = runtime::Disk {
             volume: Uuid::now_v7(),
-            path: "/dev/none".into(),
+            attachment: crate::storage::Attachment::writable("/dev/none"),
             boot: false,
             size: 1 << 30,
             throttle: Default::default(),

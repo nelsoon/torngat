@@ -30,6 +30,26 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A volume says which node may open it
+
+The record of a volume has `epoch` and `grants` in its status, in place of `open`: a grant says which node may open the
+volume, for what, and whether it has it open ([storage](storage.md)). `torngat placement volumes -o json` shows `grants`
+beside `open`, which keeps its meaning.
+
+**Stop the instances that have a disk before this update, or stop and start each of them once after it.** A volume that was
+opened before the update is not taken over: its node closes it first, and cannot while its instance runs. The instance keeps
+running with its disks, but its volume says `it is still open for its last use here`, a disk that is added to it or grown
+does not reach it, and its volumes cannot be used again until it was stopped. Nothing is lost, and no volume is opened
+twice or deleted while it is open.
+
+**Update the controllers first, then the nodes.** An updated controller gives no volume's key to a node that is not updated
+yet, and a node that is updated opens volumes only for an updated controller. Until both are updated:
+
+- an instance that stops does not start again until its node is updated;
+- a disk that is added to an instance, or grown, does not reach it;
+- a volume whose instance is gone is not used again, nor deleted;
+- an import of an image does not wait: it fails after 15 minutes. Import no image until the nodes are updated.
+
 ## `torngat image upload`
 
 `torngat image upload NAME FILE --type TYPE` makes an image from a file on your machine, also a platform image

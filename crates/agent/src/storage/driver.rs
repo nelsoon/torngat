@@ -1,10 +1,11 @@
 //! The storage driver contract (`proto/storage.proto`) as an in-process trait.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tonic::Status;
-use torngat_api::storage::StorageDriver;
+use torngat_api::storage::{StorageDriver, VolumeMode};
 use torngat_proto::storage::v1::*;
 
 /// A storage driver. See `proto/storage.proto` for what each call must do; the requests and answers
@@ -52,6 +53,67 @@ pub trait Driver: Send + Sync + 'static {
         _: ScrubPoolRequest,
     ) -> impl Future<Output = Result<ScrubPoolResponse, Status>> + Send {
         async { Err(Status::unimplemented("this driver does not scrub")) }
+    }
+}
+
+/// A volume attached to this node, as its driver gives it, the encryption opens it and QEMU has it.
+/// Only block devices: what a node cannot encrypt under the guest is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attachment {
+    Block {
+        path: PathBuf,
+        /// The kernel refuses writes to it.
+        read_only: bool,
+    },
+}
+
+impl Attachment {
+    /// A block device to read and write.
+    pub fn writable(path: impl Into<PathBuf>) -> Self {
+        Self::Block {
+            path: path.into(),
+            read_only: false,
+        }
+    }
+
+    /// What a driver answered to an attach in `mode`.
+    pub fn answered(r: AttachVolumeResponse, mode: VolumeMode) -> Result<Self, String> {
+        match r.device {
+            Some(attach_volume_response::Device::Block(b)) if b.path.starts_with('/') => {
+                Ok(Self::Block {
+                    path: b.path.into(),
+                    read_only: mode == VolumeMode::Reader,
+                })
+            }
+            // Kinds that a newer driver may answer with.
+            _ => Err("the driver answered with an unknown kind of device".into()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        let Self::Block { path, .. } = self;
+        path
+    }
+
+    pub fn read_only(&self) -> bool {
+        let Self::Block { read_only, .. } = self;
+        *read_only
+    }
+}
+
+pub(super) fn attach_mode(mode: VolumeMode) -> AttachMode {
+    match mode {
+        VolumeMode::Writer => AttachMode::Writer,
+        VolumeMode::Reader => AttachMode::Reader,
+    }
+}
+
+/// Whether an attach is for reading only.
+pub(super) fn reads_only(r: &AttachVolumeRequest) -> Result<bool, Status> {
+    match r.mode() {
+        AttachMode::Writer => Ok(false),
+        AttachMode::Reader => Ok(true),
+        AttachMode::Unspecified => Err(Status::invalid_argument("no mode to attach in")),
     }
 }
 

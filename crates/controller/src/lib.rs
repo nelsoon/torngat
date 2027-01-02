@@ -16,6 +16,7 @@ pub mod boot;
 pub mod controller_keys;
 mod deletes;
 mod disks;
+mod grants;
 mod housekeeping;
 pub mod identity;
 mod images;

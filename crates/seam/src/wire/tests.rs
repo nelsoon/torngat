@@ -979,8 +979,8 @@ mod operations {
             let volume = (scope, n("v"), uid);
             assert_eq!(round(volume.clone()), volume);
             assert_eq!(
-                round((n("n1"), uid, volume.clone())),
-                (n("n1"), uid, volume)
+                round((n("n1"), uid, volume.clone(), 7)),
+                (n("n1"), uid, volume, 7)
             );
         }
         let record = RenewalTokenRecord {
@@ -1166,11 +1166,13 @@ mod operations {
             node: "n1".into(),
             caller: Uuid::now_v7().as_bytes().to_vec(),
             volume,
+            epoch: 1,
         };
         assert!(
-            <(Name, Uuid, (Scope, Name, Uuid))>::from_wire(asked(Some(volume.clone()))).is_err()
+            <(Name, Uuid, (Scope, Name, Uuid), u64)>::from_wire(asked(Some(volume.clone())))
+                .is_err()
         );
-        assert!(<(Name, Uuid, (Scope, Name, Uuid))>::from_wire(asked(None)).is_err());
+        assert!(<(Name, Uuid, (Scope, Name, Uuid), u64)>::from_wire(asked(None)).is_err());
         let unset_kind = v1::VolumeRequest {
             scope: Some(v1::Scope { kind: None }),
             ..volume.clone()

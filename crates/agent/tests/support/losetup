@@ -1,0 +1,58 @@
+#!/bin/sh
+# A losetup for the tests of crates/agent/src/storage/files.rs: run through a link, beside which its
+# devices are kept, a file loopN each: "<read-only> <leaving> <lists left> <backing file>".
+# Like the kernel, it keeps a device that was detached while someone has it open: for as many more
+# lists as the file `stays` says, -1 for ever; 0 there also lets go of those that stay. Like
+# losetup, --nooverlap gives a device of the same file out again, as it is, and it stays then.
+set -eu
+dir=$(dirname "$0")
+for last; do :; done
+stays=$(cat "$dir/stays")
+
+case "$1" in
+--list)
+  [ "$4" = NAME,RO,AUTOCLEAR ]
+  for dev in "$dir"/loop[0-9]*; do
+    [ -e "$dev" ] || continue
+    read -r ro leaving left file <"$dev"
+    [ "$file" = "$last" ] || continue
+    if [ "$leaving" = 1 ]; then
+      if [ "$left" = 0 ] || [ "$stays" = 0 ]; then
+        rm "$dev"
+        continue
+      fi
+      echo "$ro 1 $((left - 1)) $file" >"$dev"
+    fi
+    echo "$dev $ro $leaving"
+  done
+  ;;
+--detach)
+  if [ ! -e "$last" ]; then
+    echo "losetup: $last: detach failed: No such device or address" >&2
+    exit 1
+  fi
+  read -r ro leaving left file <"$last"
+  [ "$leaving" = 1 ] || echo "$ro 1 $stays $file" >"$last"
+  ;;
+--find)
+  new=0
+  case " $* " in *" --read-only "*) new=1 ;; esac
+  for dev in "$dir"/loop[0-9]*; do
+    [ -e "$dev" ] || continue
+    read -r ro leaving left file <"$dev"
+    [ "$file" = "$last" ] || continue
+    if [ "$ro" = 1 ] && [ "$new" = 0 ]; then
+      echo "losetup: $last: overlapping read-only loop device exists" >&2
+      exit 1
+    fi
+    echo "$ro 0 0 $file" >"$dev"
+    exit 0
+  done
+  n=0
+  while [ -e "$dir/loop$n" ]; do n=$((n + 1)); done
+  echo "$new 0 0 $last" >"$dir/loop$n"
+  ;;
+*)
+  exit 2
+  ;;
+esac

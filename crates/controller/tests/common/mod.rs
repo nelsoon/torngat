@@ -455,6 +455,38 @@ pub fn node_uid(name: &str) -> uuid::Uuid {
     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes())
 }
 
+/// The grants of a volume that the instance `user` uses on `node`, at epoch 1: what the disks pass
+/// makes, for a test that runs none. None without a user.
+#[allow(dead_code)]
+pub fn grants(node: &str, user: Option<uuid::Uuid>) -> serde_json::Value {
+    let grant = |user| {
+        serde_json::json!({"node_uid": node_uid(node), "mode": "writer", "epoch": 1,
+                           "for": {"instance": user}})
+    };
+    user.map(grant).into_iter().collect()
+}
+
+/// What a volume is granted for, as a node's report says it.
+#[allow(dead_code)]
+pub fn said(used_for: torngat_api::storage::VolumeUse) -> torngat_proto::v1::VolumeUse {
+    use torngat_api::storage::VolumeUse as Use;
+    use torngat_proto::v1::volume_use::For;
+    let of = match used_for {
+        Use::Instance(u) => For::Instance(u.to_string()),
+        Use::Import(u) => For::Import(u.to_string()),
+        Use::Read(u) => For::Read(u.to_string()),
+    };
+    torngat_proto::v1::VolumeUse { r#for: Some(of) }
+}
+
+/// `v` used by the instance `user` on `node`, or by none: attached, and with its [`grants`].
+#[allow(dead_code)]
+pub fn use_on(v: &mut torngat_api::storage::Volume, node: &str, user: Option<uuid::Uuid>) {
+    v.status.attached_to = user;
+    v.status.epoch = 1;
+    v.status.grants = serde_json::from_value(grants(node, user)).unwrap();
+}
+
 /// An enrolled node in `phase`: its credentials.
 pub async fn node_cfg(e: &Env, name: &str, phase: &str) -> torngat_agent::AgentConfig {
     let issued = e.ca.issue_node(&n(name)).unwrap();

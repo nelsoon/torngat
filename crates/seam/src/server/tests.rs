@@ -2009,8 +2009,9 @@ impl crate::PlatformKeyOperations for Fake {
         scope: torngat_api::Scope,
         name: Name,
         uid: uuid::Uuid,
+        epoch: u64,
     ) -> crate::KeyFuture<'_> {
-        let asked = format!("key {node} {caller} {scope:?} {name} {uid}");
+        let asked = format!("key {node} {caller} {scope:?} {name} {uid} {epoch}");
         Box::pin(async move {
             crate::VolumeKeyAnswer {
                 writes: 1,
@@ -2232,18 +2233,18 @@ async fn every_operation_crosses_the_socket_with_its_arguments_and_answer() {
             .await;
         }
         let key = c
-            .volume_key(n("n2"), uid, project.clone(), n("v"), uid)
+            .volume_key(n("n2"), uid, project.clone(), n("v"), uid, 1)
             .await;
         let shown = alike(
             Some(&f),
             async { key },
-            h.volume_key(n("n2"), uid, project.clone(), n("v"), uid),
+            h.volume_key(n("n2"), uid, project.clone(), n("v"), uid, 1),
         )
         .await;
         assert!(shown.starts_with("VolumeKeyAnswer { writes: 1"), "{shown}");
         if refused.is_none() {
             let key = c
-                .volume_key(n("n2"), uid, project.clone(), n("v"), uid)
+                .volume_key(n("n2"), uid, project.clone(), n("v"), uid, 1)
                 .await;
             assert_eq!(*key.key.unwrap().expose(), KEY);
         }
@@ -2321,8 +2322,8 @@ async fn every_refusal_of_an_operation_crosses_the_socket_as_itself() {
         assert_eq!(shown, format!("{:?}", Err::<(), _>(e())));
         let shown = alike(
             Some(&f),
-            c.volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid),
-            h.volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid),
+            c.volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid, 1),
+            h.volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid, 1),
         )
         .await;
         assert_eq!(
@@ -2667,7 +2668,7 @@ async fn a_volume_key_whose_answer_is_lost_is_charged_two_writes() {
     let ask = {
         let c = c.clone();
         tokio::spawn(async move {
-            c.volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid)
+            c.volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid, 1)
                 .await
         })
     };
@@ -2684,7 +2685,7 @@ async fn a_volume_key_whose_answer_is_lost_is_charged_two_writes() {
     // Answered, it counts what the operation counted.
     let given = once_reconnected(async || {
         let given = c
-            .volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid)
+            .volume_key(n("n2"), uid, torngat_api::Scope::Platform, n("v"), uid, 1)
             .await;
         given.key.map(|key| (given.writes, *key.expose()))
     })

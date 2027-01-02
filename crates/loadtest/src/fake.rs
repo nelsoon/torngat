@@ -456,6 +456,8 @@ impl Control for Fake {
         Ok(tonic::Response::new(RegisterResponse {
             protocol: torngat_proto::CONTROL_PROTOCOL,
             protocol_oldest: torngat_proto::CONTROL_PROTOCOL_OLDEST,
+            // Its nodes have no volumes.
+            node_uid: String::new(),
         }))
     }
 

@@ -53,8 +53,8 @@ use crate::network::{
     PoolScope, ProviderNetwork, ProviderNetworkSpec,
 };
 use crate::storage::{
-    Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
-    VolumeStatus, VolumeType, VolumeTypeSpec,
+    Burst, DiskLimits, Fill, Grant, Limit, PoolRef, Volume, VolumeMode, VolumeOwner, VolumePhase,
+    VolumeSpec, VolumeStatus, VolumeType, VolumeTypeSpec, VolumeUse,
 };
 use crate::suspension::{
     ENFORCED, Resumed, SuspendedInstances, Suspension, SuspensionChange, SuspensionDeletes,
@@ -155,12 +155,18 @@ pub const VOLUME_SHOWN: &[&str] = &[
 ];
 
 pub const VOLUME_HIDDEN: &[&str] = &[
+    "status.epoch",
     "status.fill.size_bytes",
     "status.fill.volume",
     "status.format_started",
     "status.formatted",
     "status.granted_bytes",
-    "status.open",
+    "status.grants[].ending",
+    "status.grants[].epoch",
+    "status.grants[].for.instance",
+    "status.grants[].mode",
+    "status.grants[].node_uid",
+    "status.grants[].open",
     "status.pool.name",
     "status.pool.uid",
 ];
@@ -1084,7 +1090,15 @@ pub fn volume() -> Volume {
             formatted: true,
             format_started: true,
             attached_to: Some(Uuid::from_u128(1)),
-            open: true,
+            epoch: 4,
+            grants: vec![Grant {
+                node_uid: marker_uid(),
+                mode: VolumeMode::Writer,
+                epoch: 4,
+                used_for: VolumeUse::Instance(Uuid::from_u128(1)),
+                open: true,
+                ending: true,
+            }],
             owner: Some(VolumeOwner::Instance {
                 instance: Uuid::from_u128(1),
                 delete_with_it: true,

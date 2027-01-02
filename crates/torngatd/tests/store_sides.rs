@@ -234,6 +234,7 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/controller/src/controller_keys.rs", &[Controller]),
     ("crates/controller/src/deletes.rs", &[Scheduling]),
     ("crates/controller/src/disks.rs", &[Scheduling]),
+    ("crates/controller/src/grants.rs", &[Scheduling]),
     // The controller's own loop (#144 S2-4b): the passes that stay with the keys, on its store.
     ("crates/controller/src/housekeeping.rs", &[Controller]),
     ("crates/controller/src/images.rs", &[Scheduling]),
@@ -321,17 +322,7 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "warn_expiring_once",
         &[Controller],
     ),
-    // Images: the report handler is the serving program's; the volume key reads what imports.
-    (
-        "crates/controller/src/images.rs",
-        "filling_on",
-        &[Op("Volume.Key")],
-    ),
-    (
-        "crates/controller/src/images.rs",
-        "importing_on",
-        &[Op("Volume.Key")],
-    ),
+    // Images: the report handler is the serving program's.
     (
         "crates/controller/src/images.rs",
         "report_image",

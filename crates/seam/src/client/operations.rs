@@ -345,9 +345,10 @@ impl PlatformKeyOperations for Client {
         scope: Scope,
         name: Name,
         uid: Uuid,
+        epoch: u64,
     ) -> KeyFuture<'_> {
         Box::pin(async move {
-            let request = (node, caller, (scope, name, uid)).to_wire();
+            let request = (node, caller, (scope, name, uid), epoch).to_wire();
             let place = match self.call_place().await {
                 Ok(p) => p,
                 // Nothing sent.

@@ -40,7 +40,8 @@ service VolumeDriver {
   // Overwrites the first 16 MiB (the LUKS2 header), discards the blocks where the storage can, and
   // removes the volume.
   rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
-  // Makes the volume usable on this node.
+  // Makes the volume usable on this node, in the mode asked. One attached in the other mode changes
+  // to this one: its caller closed it first.
   rpc AttachVolume(AttachVolumeRequest) returns (AttachVolumeResponse);
   rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
 }
@@ -163,9 +164,22 @@ message DeleteVolumeRequest {
 }
 message DeleteVolumeResponse {}
 
+// How the node uses a volume.
+enum AttachMode {
+  // Refused (INVALID_ARGUMENT).
+  ATTACH_MODE_UNSPECIFIED = 0;
+  // It reads and writes.
+  ATTACH_MODE_WRITER = 1;
+  // It only reads: the kernel refuses writes to the device it is given.
+  ATTACH_MODE_READER = 2;
+}
 message AttachVolumeRequest {
   Pool pool = 1;
   string uid = 2;
+  AttachMode mode = 3;
+  // The epoch of the volume's grant, for a driver that can tell its storage which turn this is.
+  // Nothing is promised by it: no driver here uses it, and no storage refuses an older one.
+  uint64 epoch = 4;
 }
 message AttachVolumeResponse {
   // More kinds will follow, such as a disk that QEMU opens itself. The agent refuses kinds it does

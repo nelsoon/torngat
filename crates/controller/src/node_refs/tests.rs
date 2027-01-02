@@ -238,7 +238,9 @@ async fn a_record_and_an_identity_of_two_uids_serve_no_one() {
             "metadata": {"name": "v1", "scope": project(), "uid": volume_uid, "generation": 1},
             "spec": {"volume_type": "t", "size_gib": 1},
             "status": {"phase": "ready", "pool": {"name": "p1", "uid": pool_uid},
-                       "attached_to": instance_uid("a")},
+                       "attached_to": instance_uid("a"), "epoch": 1,
+                       "grants": [{"node_uid": c.uid, "mode": "writer", "epoch": 1,
+                                   "for": {"instance": instance_uid("a")}}]},
         }),
     )
     .await;
@@ -248,7 +250,7 @@ async fn a_record_and_an_identity_of_two_uids_serve_no_one() {
     );
     let given = ctl
         .seam
-        .volume_key(c.name.clone(), c.uid, project(), n("v1"), volume_uid)
+        .volume_key(c.name.clone(), c.uid, project(), n("v1"), volume_uid, 1)
         .await;
     let Err(e) = given.key.map_err(crate::service::op_status) else {
         panic!("a volume key was given");

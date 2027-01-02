@@ -8,9 +8,11 @@
 //! - A volume is attached (`status.attached_to`) to the one instance that lists it, once that
 //!   instance has a node: placed on that node first if it was not placed yet. Local volumes bind
 //!   instances to their node, so the scheduler takes them into account ([`Needs`]).
+//! - Its node may open it only once it is granted to it (`crate::grants`), which is done once the
+//!   instance is on that node.
 //! - A volume is released when its instance is gone or no longer lists it, and only once its node
-//!   closed it (`status.open`): the instance's VM may still be stopping. An instance being deleted
-//!   is not gone: it is removed only once its node reported it stopped (`crate::deletes`).
+//!   closed it and gave its grant back: the instance's VM may still be stopping. An instance being
+//!   deleted is not gone: it is removed only once its node reported it stopped (`crate::deletes`).
 //! - If an instance or volume does not decode, nothing is released or deleted.
 
 use std::collections::{BTreeMap, HashMap};
@@ -21,12 +23,15 @@ use torngat_api::image::{Image, ImagePhase, image_volume};
 use torngat_api::meta::Cell;
 use torngat_api::storage::{
     Fill, GIB, StoragePool, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus, VolumeType,
+    VolumeUse,
 };
 use torngat_api::{Name, Object, ObjectMeta, Scope};
 use torngat_seam::record::Record;
+use torngat_seam::{Reach, reach};
 use torngat_store::{Condition, Key, Kv, Operation, Precondition, StoreError, Transaction};
 use uuid::Uuid;
 
+use crate::grants::{Settling, Wanted, settle};
 use crate::one_uid::Unused;
 use crate::scheduler::ScheduleError;
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, usable};
@@ -192,8 +197,9 @@ impl World {
     /// The node a pool is on, by name and id (#181), if its record under that name holds the
     /// pool's `node_uid`.
     fn pool_node<'a>(&self, p: &'a StoragePool) -> Option<(&'a Name, Uuid)> {
-        let u = p.status.node_uid?;
-        (self.nodes.get(&p.spec.node) == Some(&Ok(u))).then_some((&p.spec.node, u))
+        let Reach::One { node, uid } = reach(p);
+        let u = uid?;
+        (self.nodes.get(node) == Some(&Ok(u))).then_some((node, u))
     }
 
     /// The node an instance is on, by name and id (#181), if its record under that name holds
@@ -240,8 +246,8 @@ fn refusal(v: &Volume, inst: &Instance, boot: Option<&Name>) -> Option<String> {
     if v.status.attached_to.is_some_and(|u| u != me) {
         return Some(format!("volume {n} is used by another instance"));
     }
-    // Released, but its node has not closed it yet.
-    if v.status.open && v.status.attached_to.is_none() {
+    // Its instance is gone, but its node has not closed it yet.
+    if !v.status.is_released() && v.status.attached_to.is_none() {
         return Some(format!("volume {n} is still open on its node"));
     }
     None
@@ -402,9 +408,7 @@ pub(crate) async fn attach(
             .await
             .map_err(err)?
             .filter(|(p, _)| p.metadata.uid == pool.uid)
-            .is_some_and(|(p, _)| {
-                crate::node_refs::is_on(Some(&p.spec.node), p.status.node_uid, node)
-            });
+            .is_some_and(|(p, _)| reach(&p).is_on(node.0, node.1));
         if !on {
             return Err(format!("volume {name} is on another node"));
         }
@@ -421,6 +425,11 @@ pub(crate) async fn attach(
                 return false;
             }
             v.status.attached_to = Some(me);
+            // Already there: its node may open it at once.
+            if w.instance_node(inst) == Some(node) {
+                let (node_uid, used_for) = (node.1, VolumeUse::Instance(me));
+                settle(&mut v.status, Wanted::On { node_uid, used_for });
+            }
             v.metadata.etag = None;
             true
         })
@@ -514,6 +523,7 @@ async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleE
         }
     }
 
+    let mut settling = Settling::new(&s.seam);
     let volumes = w.volumes.values().flat_map(BTreeMap::values);
     for v in volumes.filter(|v| !w.unused.volumes.has(&v.metadata)) {
         let of = |u: Uuid| by_uid.get(&(&v.metadata.scope, u));
@@ -522,12 +532,18 @@ async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleE
                 .volumes(&i.metadata.name)
                 .is_ok_and(|names| names.contains(&v.metadata.name))
         };
-        // Released once its node closed it.
-        if let Some(u) = v.status.attached_to
-            && !of(u).is_some_and(|all| all.iter().any(lists))
-            && !v.status.open
-        {
-            count += changed(release(&s.seam, &v.metadata.scope, &v.metadata.name, u).await)?;
+        if let Some(u) = v.status.attached_to {
+            let user = of(u).and_then(|all| all.iter().copied().find(|i| lists(i)));
+            count += match user {
+                // Released once its node closed it and gave its grant back.
+                None if v.status.is_released() => {
+                    changed(release(&s.seam, &v.metadata.scope, &v.metadata.name, u).await)?
+                }
+                user => match wanted(&w, v, user) {
+                    Some(wanted) => settling.settle(v, wanted).await?,
+                    None => 0,
+                },
+            };
         }
         if let Some(VolumeOwner::Instance {
             instance,
@@ -545,6 +561,20 @@ async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleE
     }
     w.instances.retain(|i| !waiting.contains(&i.metadata.uid));
     Ok((w, count))
+}
+
+/// What is wanted of the grants of `v`, which is attached to an instance: `user`, if it is there and
+/// lists it. `None`: they stay as they are. An instance being deleted gets none, and keeps what it has
+/// until it is gone: its node stops it first. Nor does one whose node cannot be told now lose any.
+fn wanted(w: &World, v: &Volume, user: Option<&Instance>) -> Option<Wanted> {
+    let Some(inst) = user.filter(|i| i.status.node.is_some()) else {
+        return Some(Wanted::Nothing);
+    };
+    let (node, place) = (w.instance_node(inst)?, w.node_of(v)?);
+    (node == place && inst.metadata.delete_time.is_none()).then_some(Wanted::On {
+        node_uid: node.1,
+        used_for: VolumeUse::Instance(inst.metadata.uid),
+    })
 }
 
 /// Makes the boot volume, or keeps it in line with the instance (size, `keep`). `None`: it is to
@@ -706,8 +736,8 @@ async fn release(
     user: Uuid,
 ) -> Result<Option<Volume>, PlaceError> {
     modify(kv, &keys::volume(scope, name)?, |v: &mut Volume| {
-        // Opened meanwhile by a node that still had the instance listing it.
-        if v.status.attached_to != Some(user) || v.status.open {
+        // Granted meanwhile, to a node that the instance is on.
+        if v.status.attached_to != Some(user) || !v.status.is_released() {
             return false;
         }
         v.status.attached_to = None;
@@ -1490,6 +1520,13 @@ mod tests {
         serde_json::from_value(project()).unwrap()
     }
 
+    /// The status of a volume that the node of `pool` has a grant of, for the instance `by`.
+    fn granted(pool: &StoragePool, by: Uuid, open: bool) -> serde_json::Value {
+        json!({"epoch": 1, "attached_to": by,
+               "grants": [{"node_uid": pool.status.node_uid, "mode": "writer", "epoch": 1,
+                           "for": {"instance": by}, "open": open}]})
+    }
+
     fn vkey(name: &str) -> torngat_store::Key {
         keys::volume(&scope(), &n(name)).unwrap()
     }
@@ -1572,6 +1609,12 @@ mod tests {
             .unwrap();
         let other = keys::instance(&system, &n("a")).unwrap();
         fx.put(other, serde_json::to_vec(&i).unwrap()).await;
+        fx.pass().await;
+        // Its grant ends, and its node gives it back.
+        let mut v: Volume = fx.read(vkey("data")).await.unwrap();
+        assert!(v.status.grants.iter().all(|g| g.ending));
+        v.status.grants.clear();
+        fx.put(vkey("data"), serde_json::to_vec(&v).unwrap()).await;
         fx.pass().await;
         assert_eq!(fx.user_of("data").await, None);
         fx.store.shutdown().await.unwrap();
@@ -1771,16 +1814,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_volume_is_attached_only_on_its_instance_s_node() {
         let fx = Fx::new().await;
+        let mut closing = granted(&fx.pools[0], Uuid::now_v7(), true);
+        closing["attached_to"] = json!(null);
         for (name, pool, status) in [
             ("here", 0, json!({})),
             ("there", 1, json!({})),
             ("waits", 0, json!({})),
-            (
-                "used",
-                0,
-                json!({"attached_to": Uuid::now_v7(), "open": true}),
-            ),
-            ("closing", 0, json!({"open": true})),
+            ("used", 0, granted(&fx.pools[0], Uuid::now_v7(), true)),
+            ("closing", 0, closing),
             ("failed", 0, json!({"phase": "failed"})),
             ("placing", 0, json!({"phase": "placing"})),
             ("images", 0, json!({"owner": {"image": Uuid::now_v7()}})),
@@ -1906,27 +1947,55 @@ mod tests {
         fx.store.shutdown().await.unwrap();
     }
 
-    /// A volume whose instance is gone, or no longer lists it, is released only once its node
-    /// reports it closed: also by a pass that read it closed and writes after it was opened.
+    /// A volume whose instance is gone, or no longer lists it, is released only once its node gave its
+    /// grant back, which ends at once: also one that the node does not have open yet, as it may be
+    /// opening it, and also by a pass that read it before it was granted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_volume_is_released_only_once_closed() {
         let fx = Fx::new().await;
         let user = fx.instance("app", &[], Some("node-1")).await.metadata.uid;
-        for (what, by) in [("gone", Uuid::now_v7()), ("not listing it", user)] {
-            fx.volume(
-                "data",
-                &fx.pools[0],
-                json!({"attached_to": by, "open": true}),
-            )
-            .await;
-            fx.pass().await;
-            assert_eq!(fx.user_of("data").await, Some(by), "{what}, open");
-            release(&fx.store, &scope(), &n("data"), by).await.unwrap();
-            assert_eq!(fx.user_of("data").await, Some(by), "{what}, opened since");
-            fx.volume("data", &fx.pools[0], json!({"attached_to": by}))
-                .await;
-            fx.pass().await;
-            assert_eq!(fx.user_of("data").await, None, "{what}, closed");
+        for (gone, by) in [("gone", Uuid::now_v7()), ("not listing it", user)] {
+            for open in [true, false] {
+                let what = format!("{gone}, open: {open}");
+                let status = granted(&fx.pools[0], by, open);
+                fx.volume("data", &fx.pools[0], status).await;
+                release(&fx.store, &scope(), &n("data"), by).await.unwrap();
+                assert_eq!(fx.user_of("data").await, Some(by), "{what}: granted since");
+                fx.pass().await;
+                fx.pass().await;
+                let v: Volume = fx.read(vkey("data")).await.unwrap();
+                assert_eq!(v.status.attached_to, Some(by), "{what}");
+                let grants = v.status.grants.iter().map(|g| (g.ending, g.open));
+                assert_eq!(grants.collect::<Vec<_>>(), [(true, open)], "{what}");
+                let given_back = json!({"epoch": 1, "attached_to": by});
+                fx.volume("data", &fx.pools[0], given_back).await;
+                fx.pass().await;
+                assert_eq!(fx.user_of("data").await, None, "{what}: given back");
+            }
+        }
+        fx.store.shutdown().await.unwrap();
+    }
+
+    /// An instance that is on its node already gets the grant of its volume in the write that
+    /// attaches it; one that is still to be put there gets none yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_volume_attached_to_an_instance_on_its_node_is_granted_at_once() {
+        let fx = Fx::new().await;
+        let node_uid = fx.pools[0].status.node_uid.unwrap();
+        for on in [Some("node-1"), None] {
+            fx.volume("data", &fx.pools[0], json!({})).await;
+            let i = fx.instance("app", &["data"], on).await;
+            let s = fx.ctl.sched();
+            let w = World::read(&s.seam).await.unwrap().unwrap();
+            attach_all(s, &w, &i, (&n("node-1"), node_uid))
+                .await
+                .unwrap();
+            let v: Volume = fx.read(vkey("data")).await.unwrap();
+            assert_eq!(v.status.attached_to, Some(i.metadata.uid));
+            let grants = v.status.grants.iter();
+            let grants: Vec<_> = grants.map(|g| (g.node_uid, g.used_for, g.epoch)).collect();
+            let want = on.map(|_| (node_uid, VolumeUse::Instance(i.metadata.uid), 1));
+            assert_eq!(grants, Vec::from_iter(want));
         }
         fx.store.shutdown().await.unwrap();
     }

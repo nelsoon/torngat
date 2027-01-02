@@ -26,13 +26,30 @@ fn without(mut v: Value, hidden: &[&str]) -> Value {
     v
 }
 
+/// Takes the field at `path` out of `v`, and what is empty then. `[]`: of each item of a list.
 fn remove(v: &mut Value, path: &str) {
-    let (parent, field) = path.rsplit_once('.').unwrap();
-    if let Some(Value::Object(o)) = v.pointer_mut(&format!("/{}", parent.replace('.', "/")))
-        && o.remove(field).is_some()
-        && o.is_empty()
-    {
-        remove(v, parent);
+    let (first, rest) = path.split_once('.').unwrap_or((path, ""));
+    let (field, items) = match first.strip_suffix("[]") {
+        Some(field) => (field, true),
+        None => (first, false),
+    };
+    let Some(at) = v.get_mut(field) else { return };
+    let empty = match at {
+        _ if rest.is_empty() => true,
+        Value::Array(all) if items => {
+            all.iter_mut().for_each(|item| remove(item, rest));
+            all.retain(|item| *item != serde_json::json!({}));
+            all.is_empty()
+        }
+        Value::Object(_) => {
+            let had = *at != serde_json::json!({});
+            remove(at, rest);
+            had && *at == serde_json::json!({})
+        }
+        _ => false,
+    };
+    if empty && let Value::Object(o) = v {
+        o.remove(field);
     }
 }
 
@@ -787,6 +804,8 @@ fn named(kind: &str) -> Vec<(&'static str, Named)> {
             ("status.attached_to", ByTheServer),
             ("status.fill.image", ByTheServer),
             ("status.fill.volume", ByTheServer),
+            ("status.grants[].for.instance", ByTheServer),
+            ("status.grants[].node_uid", ByTheServer),
             ("status.owner.image", ByTheServer),
             ("status.owner.instance", ByTheServer),
             ("status.pending_operation", ByTheServer),
@@ -834,13 +853,17 @@ fn names_nothing(kind: &str) -> &'static [&'static str] {
         "Volume" => &[
             "spec.delete_protection",
             "spec.size_gib",
+            "status.epoch",
             "status.fill.size_bytes",
             "status.filled",
             "status.format_started",
             "status.formatted",
             "status.granted_bytes",
+            "status.grants[].ending",
+            "status.grants[].epoch",
+            "status.grants[].mode",
+            "status.grants[].open",
             "status.message",
-            "status.open",
             "status.owner.delete_with_it",
             "status.phase",
             "status.size_bytes",
